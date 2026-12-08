@@ -49,7 +49,8 @@ set_property -dict {PACKAGE_PIN V18 IOSTANDARD LVCMOS33} [get_ports rgmii_rx_clk
 set_property -dict {PACKAGE_PIN F15 IOSTANDARD LVCMOS33} [get_ports sys_rst_n]
 
 # eth_phy_rst_n -> JL2121 PHY hardware reset (ETH_RESET), active-low.
-# Driven from sys_rst_n in RTL; the PHY must leave reset for the RX clock to run.
+# Held low for 10 ms by clk_rst_gen (board_clk) after the debounced reset key;
+# the PHY must leave reset for the RX clock to run.
 set_property -dict {PACKAGE_PIN R14 IOSTANDARD LVCMOS33} [get_ports eth_phy_rst_n]
 
 # The board's system clock is a 200 MHz DIFFERENTIAL pair (SYS_CLK_P R4 /

@@ -1,107 +1,62 @@
-# Running Simulations in Vivado
+# Building the Bitstream
 
-CommonTrader's testbenches run on Vivado's **`xsim`** simulator, verified on
-**Vivado 2025.2**. There are two ways to drive it — pick by what you need:
+Synthesis → implementation → bitstream for `commontrader_top` on the AX7A200B.
+Simulation (including the Vivado GUI flow) is in [`../sim/README.md`](../sim/README.md).
 
-| You want… | Use | Speed |
-|---|---|---|
-| Pass/fail regression | command-line scripts (`sim/*.sh`) | fast, scriptable |
-| Interactive waveforms in the IDE | Vivado project + the Tcl helpers here | slower, GUI |
-
-Both use the *same* `xvlog → xelab → xsim` on the *same* sources; the GUI just
-adds the Project Manager and a waveform viewer on top.
-
-## Prerequisites
-
-- AMD/Xilinx **Vivado 2025.2** with `xvlog` / `xelab` / `xsim` on `PATH`
-  (run from the Vivado shell, or `source settings64.sh` first). -> `C:\AMDDesignTools\2025.2\Vivado\settings64.sh` is where mine was located
-- Only for the `replay` bench — generate its stimulus once:
-  `python sim/csv_to_itch.py --events 400 --out sim/replay`
-
----
-
-## Option A — command line (recommended for regression)
-
-No project needed. From the repo root:
-
-```bash
-./sim/run_xsim.sh order_book                 # one bench
-./sim/run_xsim.sh order_book_crv +SEED=42    # one bench, with a plusarg
-./sim/run_xsim.sh order_book --gui           # build, then open the xsim waveform GUI
-./sim/run_all_tb.sh --sim xsim               # all 12 benches, pass/fail table
-./sim/regression_crv.sh                      # both CRV benches across seeds 1..20
+```
+constraints/commontrader_pins.xdc      pin locations, I/O standards
+constraints/commontrader_timing.xdc    clocks, clock-domain crossings, RGMII pin timing, CDC waivers
+constraints/bitstream_drc_waivers.xdc  empty (kept because the project lists it)
+create_sim_sets.tcl, run_bench.tcl     GUI simulation helpers
+scripts/compile_alpha_engine.tcl       out-of-context alpha engine build (Compile API)
+bitstream/commontrader_top.bit         last released bitstream
 ```
 
-All 12 benches pass this way (**173,400 checks, 0 failures** in the default-seed
-run). See `sim/README.md` for the bench list and the full plusarg table.
+The project file (`CAPSTONE.xpr`), run directories and `report_*` folders are
+gitignored.
 
----
+## 1. Before you run synthesis
 
-## Option B — Vivado GUI project flow
-
-Vivado's Project Manager runs **one testbench per "simulation set."** That is why
-the default `sim_1` only ever elaborates a single file. Two Tcl helpers make the
-whole bench suite usable from the GUI.
-
-> In the **Tcl Console**, `source` needs the *full* path, and the `{ }` braces
-> matter — they keep the space in `…/UW Programming/…` from breaking the path.
-
-### 1. One-time — create a simulation set per bench
-
-With the CAPSTONE project open:
-
-```tcl
-source {<project-root>/vivado/create_sim_sets.tcl}
-```
-
-Creates `sim_cdc_fifo`, `sim_order_book`, `sim_replay`, … one per bench (read from
-`sim/benches.sh`), each with the correct top module. Switch between them with the
-dropdown at the top of the **Sources** panel. Non-destructive and re-runnable.
-
-### 2. Each session — run a bench with the helper
-
-```tcl
-source {<project-root>/vivado/run_bench.tcl}
-
-run_bench sim_order_book                            ;# run to $finish
-run_bench sim_order_book_crv {SEED=42 NTXN=50000}   ;# with plusargs
-run_bench sim_replay                                ;# data files handled for you
-run_bench sim_order_book_crv {SEED=7} 20us          ;# bounded 20 us run
-run_all_bench                                       ;# every bench + pass/fail table
-```
-
-`run_bench <simset> {plusargs} {runtime}` configures the set and launches it.
-`run_all_bench` is the project-flow equivalent of `run_all_tb.sh`.
-
-### Why the helpers exist — Vivado 2025.2 quirks they hide
-
-- **The default run stops at 1000 ns.** The helper sets
-  `xsim.simulate.runtime = -all` so the bench runs to `$finish`. (This persists on
-  the set, so the GUI **Run Behavioral Simulation** button honours it afterward.)
-- **Plusargs** go in as `-testplusarg NAME=value` — the helper builds them.
-- **`replay`'s data files.** The project runs xsim from a deep build dir, so the
-  bench's relative `sim/replay_*.hex` paths won't resolve. `run_bench` auto-supplies
-  the correct paths back to `sim/`.
-
-Doing it by hand instead of the helper:
-
-```tcl
-set fs [get_filesets sim_order_book_crv]
-set_property -name {xsim.simulate.runtime}           -value {-all}                 -objects $fs
-set_property -name {xsim.simulate.xsim.more_options} -value {-testplusarg SEED=42} -objects $fs
-launch_simulation -simset $fs
-```
-
----
-
-## Files in this folder
-
-| File | Purpose |
+| Check | Why |
 |---|---|
-| `create_sim_sets.tcl` | one-time: build one simulation set per bench |
-| `run_bench.tcl` | `run_bench` / `run_all_bench` — run a bench (or all) to `$finish`, with plusargs |
-| `CAPSTONE.xpr` | the Vivado project |
-| `constraints/` | timing / pin constraints |
+| Part is `xc7a200tfbg484-2` (Settings → General) | `-1L` is the 0.9 V part: wrong timing models |
+| Top is `commontrader_top` | otherwise a testbench gets synthesized |
+| `-verilog_define SYNTHESIS` in synth_design More Options | **the one people forget.** Without it you get the simulation models (no MMCM, no real clock) |
+| Both XDC files in `constrs_1` | no constraints, no meaningful timing |
 
-Full bench list, plusarg reference, and SystemVerilog portability rules:
-**`sim/README.md`**.
+```tcl
+set_property -name {STEPS.SYNTH_DESIGN.ARGS.MORE OPTIONS} -value {-verilog_define SYNTHESIS} -objects [get_runs synth_1]
+set_property top commontrader_top [current_fileset]
+```
+
+## 2. After implementation: what to check
+
+Open the implemented design and run:
+
+```tcl
+report_timing_summary      ;# WNS >= 0 and WHS >= 0 on every clock, 0 failing endpoints
+report_clocks              ;# rgmii_rx_clk 8 ns, board_clk 5 ns, core_clk_unbuf 4.444 ns
+report_cdc                 ;# no Critical (FIFO reads and reset flops are waived)
+report_bus_skew            ;# 4 Gray-pointer buses within 4.0 ns
+report_utilization         ;# well under 80 % (NF-3); last build ~7 %
+report_timing -from [get_ports {rgmii_rxd[*] rgmii_rx_ctl}] -delay_type min_max   ;# RX pins
+report_timing -to   [get_ports {rgmii_txd[*] rgmii_tx_ctl}] -delay_type min_max   ;# TX pins
+```
+
+Also search the logs: `latch` (must be 0), `Common 17-55` (a constraint matched
+nothing), `Vivado_Tcl 4-926` (a waiver failed).
+
+| You see | It means |
+|---|---|
+| no 225 MHz clock | `SYNTHESIS` define missing |
+| CDC Critical | a new crossing without a synchroniser, or a waiver didn't apply |
+| WNS < 0 | list paths with `report_timing -max_paths 200 -slack_lesser_than 0` first. Last build's worst path was `portfolio_state` at +0.006 ns, so look there ([TODO.md](../TODO.md) item 8). Then pipeline the cone, or try `Performance_ExplorePostRoutePhysOpt` |
+| RX hold or setup failing | change `RX_IDELAY_TAPS` in `commontrader_top.sv` (78 ps per tap) |
+
+Timing history and the current numbers: [`../rtl/README.md`](../rtl/README.md#timing).
+
+## 3. Bitstream and programming
+
+**Generate Bitstream**, then Hardware Manager → Open Target → Program Device.
+LED1 should start blinking once a second (needs a gigabit link). Then follow
+[`../setup/README.md`](../setup/README.md).

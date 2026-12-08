@@ -41,7 +41,7 @@
 //       compared on the 16-bit wrapping timestamp (291 us range). For gaps
 //       longer than 291 us the outcome depends on where in the wrap the next
 //       order lands. On the board that is not reproducible; here it is fixed
-//       by the simulated gaps. See docs/known_limitations.md.
+//       by the simulated gaps. See TODO.md, "Alpha rate limit uses a wrapping timestamp".
 //   Reset. The real reset timers run (about 22 ms of simulated time before the
 //   first frame), so this bench is slower than the others.
 //   Headers the kernel writes (IP Identification, UDP source port) follow

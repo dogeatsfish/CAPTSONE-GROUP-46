@@ -19,7 +19,7 @@
 // The kernel adds the headers the SW does not write. They are built here the
 // way Linux sends a UDP datagram: Ethernet II, IPv4 with DF set, TTL 64 and an
 // incrementing Identification, UDP with its checksum. Source MAC/IP/port are
-// the host's; the addresses match docs/connection-test.md.
+// the host's; the addresses match setup/README.md.
 //
 // Outputs (the formats commontrader_replay_tb already reads with $readmemh):
 //   <out_prefix>frames.hex  one byte per line, all frames back to back, from the
@@ -57,7 +57,7 @@
 
 namespace {
 
-// Addresses (docs/connection-test.md, setup/net_setup.sh, tx_mac_core.sv).
+// Addresses (setup/README.md, setup/net_setup.sh, tx_mac_core.sv).
 constexpr uint8_t  FPGA_MAC[6] = {0x00, 0x0A, 0x35, 0x01, 0x02, 0x03};
 constexpr uint8_t  HOST_MAC[6] = {0x8C, 0x51, 0x09, 0x20, 0x8A, 0x75}; // top DST_MAC default
 constexpr uint32_t HOST_IP     = 0xC0A80002;   // 192.168.0.2

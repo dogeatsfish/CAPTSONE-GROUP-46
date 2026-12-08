@@ -3,7 +3,7 @@
 //
 //   a_tvalid_idle   s_axis_tvalid only while the FSM is in IDLE. s_axis_tready
 //                   is tied high, so an update arriving in any other state is
-//                   lost. This is known limitation L5: a Replace makes the parser
+//                   lost. This is TODO.md "Replace loses the new order": a Replace makes the parser
 //                   emit DELETE and ADD on consecutive cycles and the ADD is
 //                   dropped. It only fires with +REPLACE_PCT in integration_crv.
 //   a_busy_bound    book_busy[a] falls within 8 cycles of rising
@@ -30,7 +30,7 @@ module order_book_array_sva
 
   a_tvalid_idle: assert property (disable iff (!core_rst_n || core_rst_sync)
       s_axis_tvalid |-> in_idle)
-    else $error("[SVA-FAIL] order_book_array.a_tvalid_idle: update presented outside IDLE (lost; L5)");
+    else $error("[SVA-FAIL] order_book_array.a_tvalid_idle: update presented outside IDLE (lost; see TODO.md: Replace loses the new order)");
 
   for (genvar a = 0; a < NUM_ASSETS; a++) begin : g_asset
     a_busy_bound: assert property (disable iff (!core_rst_n || core_rst_sync)

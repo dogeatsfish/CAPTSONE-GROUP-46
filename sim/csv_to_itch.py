@@ -15,7 +15,7 @@ Writes : <out>_frames.hex   one byte per line, all frames concatenated
 The .hex files are consumed by $readmemh in tb/top/commontrader_replay_tb.sv,
 which xsim reads with $readmemh.
 
-The mapping decisions encoded here are documented in docs/hw_sw_interface.md.
+The mapping decisions encoded here are documented in rtl/README.md (Wire format).
 The two that are NOT settled are surfaced as command-line options rather than
 buried, so changing them is a flag and not an edit:
 

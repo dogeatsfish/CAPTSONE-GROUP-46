@@ -3,7 +3,7 @@
 #
 # These downgrade *bitstream-blocking* DRCs to warnings for signals that are
 # intentionally not routed to board pins. Keep this file SEPARATE from the pin
-# constraints so the waiver is obvious and easy to remove. See docs/reports/DRC_fix.md.
+# constraints so the waiver is obvious and easy to remove.
 #
 # Add to the implementation run's constraint set (constrs_1), or attach as a
 # write_bitstream pre-hook (Vivado GUI: impl run > write_bitstream > tcl.pre).

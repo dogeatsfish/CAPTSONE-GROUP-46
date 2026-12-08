@@ -25,7 +25,8 @@
 // needs to de-assert.
 //
 // TIMING PIPELINE (closure history; the runs below targeted the original 250 MHz
-//   -- the core clock is now 225 MHz -- see docs/reports/timing_closure.md)
+//   -- the core clock is now 225 MHz -- see rtl/README.md, Timing; the round
+//   reports themselves are in git history)
 //   The first synthesis run failed timing by -6.7 ns: SEARCH resolved the
 //   asset/side mux + 16 parallel 32-bit comparators + a serial 16-level
 //   priority cascade in ONE cycle, and WRITE_COMMIT read a variable-indexed

@@ -60,14 +60,14 @@ What to run, in what order, and how to tell a pass from a failure.
 
 Outside `sw/`, mostly hardware-side:
 
-- [Host ↔ FPGA link setup and connection test](../../docs/connection-test.md) —
+- [Host ↔ FPGA link setup and connection test](../../setup/README.md) —
   wiring the host to the board, configuring the NIC, verifying the link.
-- [Testing the board from scratch](../../docs/board-test-checklist.md) — the
+- [Testing the board from scratch](../../setup/README.md) — the
   cold-start sequence, bitstream through to live trades.
-- [HW ↔ SW interface](../../docs/hw_sw_interface.md) and
-  [transport gaps](../../docs/hw_sw_transport_gaps.md) — the wire contract
+- [HW ↔ SW interface](../../rtl/README.md#wire-format) and
+  [transport gaps](../../rtl/README.md#how-the-software-side-matches) — the wire contract
   between the engine and the RTL.
-- [Known limitations](../../docs/known_limitations.md).
+- [Known limitations](../../TODO.md).
 
 ## Quick reference
 

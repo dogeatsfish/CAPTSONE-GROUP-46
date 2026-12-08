@@ -17,7 +17,7 @@
 // FS-7 (alpha engine), FS-8 (sandbox interface)
 //------------------------------------------------------------------------------
 // PIPELINE (FS-7 budget = 4 cycles, this uses all 4 -- TIMING, see
-// docs/timing_closure.md):
+// rtl/README.md, Timing):
 //   cycle 0 : tob_updated[i] pulses. A priority selector picks one asset.
 //   cycle 1 : S0 -- selected operands and accumulator snapshots REGISTERED
 //             (pure mux, no arithmetic).

@@ -51,13 +51,13 @@
 //   order_book_array treats a MODIFY/DELETE for a missing price as a hit on the
 //   insertion point and overwrites or removes a live level. +STALE_REFS=1 lifts
 //   this restriction; the model then expects the intended no-op, so the bench
-//   fails on the current RTL (docs/known_limitations.md L6).
+//   fails on the current RTL (TODO.md, "Modify/delete of a missing price clobbers a level").
 //
 //   Replace (+REPLACE_PCT, default 0): the parser emits its DELETE and ADD
 //   beats on consecutive cycles, but the book only accepts in IDLE and its
 //   s_axis_tready is tied high, so the ADD beat is lost. Default 0 until that
 //   is fixed; any non-zero value fails on the current RTL
-//   (docs/known_limitations.md L5).
+//   (TODO.md, "Replace loses the new order").
 //
 // ERROR FRAMES (phase A, +ERR_PCT percent of packets, default 20)
 //   E_FCS       bad Ethernet FCS. The RX MAC is cut-through, so the messages
@@ -82,7 +82,7 @@
 //   per ~284 ns, bucket depth 16) so phase C produces a real order burst. The
 //   board default refills one token per ms, which would stop orders after the
 //   first 16. RISK_RATE_TOKENS stays at 16: the gateway's bucket arithmetic
-//   only holds up to 31 (docs/known_limitations.md L7).
+//   only holds up to 31 (TODO.md, "Token bucket breaks at 32+ tokens").
 //
 //------------------------------------------------------------------------------
 // CHECKS (every compare below adds to the check count)

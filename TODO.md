@@ -1,270 +1,301 @@
-# TODO
+# Things to Work On
 
-Known gaps, tracked in one place instead of scattered across Discord/in-code
-comments/the design doc. Not a replacement for GitHub Issues if the team wants
-those later — just a starting checklist. Update this as items land or new
-gaps are found; a stale TODO list is worse than none.
+Every open problem and planned piece of work. The table is the overview; each
+item below it has the same four parts:
 
-As of the HW integration merge (PR #16), the hardware team maintains much more
-rigorous tracking of their own than this file did — `docs/known_limitations.md`
-(pinned-by-testbench defect tracking), `docs/hw_sw_interface.md`, and
-`docs/hw_sw_transport_gaps.md` (both explicitly addressed to the software lead)
-are now authoritative for their scope. This file defers to them rather than
-duplicating; see below for the summary and what to actually do about it.
+- **Problem**: what is wrong or missing, and who notices.
+- **Fix**: the cheapest known way to deal with it.
+- **Check**: how you know it's done (usually a test that fails today).
+- **Owner**: who picks it up.
 
-## HW <-> SW integration — the real next thing (`docs/hw_sw_*.md`)
+When you finish an item, delete it. Code comments refer to items by **title**,
+not number, so renumbering is safe; if you rename an item, grep for the old
+title.
 
-**Read `docs/hw_sw_transport_gaps.md` and `docs/hw_sw_interface.md` in full —
-this section is a pointer, not a substitute.** Written explicitly for
-"software lead." Bottom line: the FPGA and the online simulation
-(`sw/engine/runner/src/online_simulation.cpp` etc.) have never actually
-been connected, and the two sides were built against assumptions that were
-never reconciled. Of 11 identified transport gaps, most are flagged as
-blockers:
+| # | Item | Area | Owner |
+|---|---|---|---|
+| 0 | [Replace loses the new order](#0-replace-loses-the-new-order) | HW bug | HW |
+| 1 | [Modify/delete of a missing price clobbers a level](#1-modifydelete-of-a-missing-price-clobbers-a-level) | HW bug | HW |
+| 2 | [Token bucket breaks at 32+ tokens](#2-token-bucket-breaks-at-32-tokens) | HW bug | HW |
+| 3 | [Alpha rate limit uses a wrapping timestamp](#3-alpha-rate-limit-uses-a-wrapping-timestamp) | HW bug | HW |
+| 4 | [Orders can leave before a bad frame is detected](#4-orders-can-leave-before-a-bad-frame-is-detected) | HW bug | HW |
+| 5 | [Parser takes 7 cycles, FS-2 says 1](#5-parser-takes-7-cycles-fs-2-says-1) | HW spec | HW |
+| 6 | [Board test of this branch](#6-board-test-of-this-branch) | HW test | HW |
+| 7 | [RGMII timing margin](#7-rgmii-timing-margin) | HW timing | HW |
+| 8 | [Timing margin, then 250 MHz](#8-timing-margin-then-250-mhz) | HW timing | HW |
+| 9 | [Testbench gaps](#9-testbench-gaps) | HW test | HW |
+| 10 | [Bigger order book and engine](#10-bigger-order-book-and-engine) | HW feature | HW |
+| 11 | [Configurable markets and strategy](#11-configurable-markets-and-strategy) | HW feature | HW |
+| 12 | [Leaner CDC FIFOs](#12-leaner-cdc-fifos) | HW feature | HW |
+| 13 | [PCIe register file and OUCH ingress](#13-pcie-register-file-and-ouch-ingress) | HW feature | Owen |
+| 14 | [Small hardware cleanups](#14-small-hardware-cleanups) | HW cleanup | HW |
+| 15 | [Symbol identity](#15-symbol-identity) | HW ↔ SW | SW + HW |
+| 16 | [Price range](#16-price-range) | HW ↔ SW | both |
+| 17 | [Latency trailer is ignored](#17-latency-trailer-is-ignored) | HW ↔ SW | SW |
+| 18 | [Order acknowledgements](#18-order-acknowledgements) | HW ↔ SW | team |
+| 19 | [Online mode on native Windows](#19-online-mode-on-native-windows) | SW | SW |
+| 20 | [Compile API is synthesis-only](#20-compile-api-is-synthesis-only) | SW | SW |
+| 21 | [Database tables not populated](#21-database-tables-not-populated) | SW | SW |
+| 22 | [UI: depth ladder and order blotter](#22-ui-depth-ladder-and-order-blotter) | SW | Nikola |
+| 23 | [`DatabaseL1Reader` is a stub](#23-databasel1reader-is-a-stub) | SW | SW |
+| 24 | [No CI for the RTL](#24-no-ci-for-the-rtl) | process | team |
+| 25 | [Most Python code has no tests](#25-most-python-code-has-no-tests) | process | SW |
+| 26 | [CODEOWNERS is placeholders](#26-codeowners-is-placeholders) | process | team |
 
-- [ ] **The fundamental question to settle first, per the doc itself:** was
-      `OnlineSimulation` ever intended to talk to the real FPGA, or is it a
-      pure-software demo (TCP client) with the board integration being
-      separate, not-yet-written host code? Everything else follows from the
-      answer. Needs a team decision, not a code change.
-- [ ] OUCH order entry: FPGA emits **UDP**, `OnlineSimulation` listens
-      **TCP**, on mismatched ports (50001 vs 26001) — a UDP datagram cannot
-      reach a TCP listener at all.
-- [ ] The `'O'` Enter Order message is a completely different format on each
-      side: RTL's is real OUCH 5.0 (47 B, integer price, ASCII ticker,
-      big-endian), `protocol.cpp`'s is a custom 26-byte encoding with
-      IEEE-754 double price/size. Same story for `'A'` Add Order: **same
-      length (36 B) on both sides but a different byte layout** — silently
-      corrupts rather than rejecting.
-- [ ] `protocol.cpp`'s `'C'` Cancel (20 B) doesn't match either RTL message;
-      per `hw_sw_interface.md` it must map to ITCH `'D'` Delete, not `'X'`
-      Cancel (a `C`→`X` mapping happens to work today by accident, and would
-      silently start producing wrong results the moment a partial cancel is
-      emitted).
-- [ ] `OnlineSimulation` broadcasts ITCH to `127.0.0.1` (loopback — can never
-      reach a NIC/cable) and omits the MoldUDP64 header the RTL parser
-      hard-strips 20 bytes for. `sim/csv_to_itch.py` (new in PR #16) is a
-      working reference encoder with the correct framing — port it rather
-      than re-deriving the format.
-- [ ] The FPGA has no ingress path for OUCH acknowledgements at all — it's
-      fire-and-forget. Any design assuming the client acks orders needs
-      rethinking (or that's simply out of scope, per the fundamental
-      question above).
-- [ ] `tx_mac_core`'s `DST_MAC` is a placeholder (`AA:BB:CC:DD:EE:FF`) that
-      belongs to no real device — real NICs silently drop non-matching
-      frames in hardware. HW-side fix (broadcast MAC for bring-up is the
-      recommended first step), but affects whether SW can ever receive
-      anything real to test against.
-- [ ] **Symbol identity is OPEN**: `cmd_L1_to_L3.py`'s CSV output has no
-      symbol column at all (single unnamed instrument, max 2 concurrent live
-      orders), but the RTL maintains 5 independent per-asset books. Someone
-      needs to decide: add a real symbol column to the SW pipeline (correct,
-      requires pipeline work), or accept that only 1 of 5 books is ever
-      exercised. `sim/csv_to_itch.py` currently round-robins symbols as a
-      test-harness choice, which is explicitly called out as not the same
-      thing as a product decision.
-- [ ] **Numeric scaling is OPEN**: the RTL's 4-implied-decimal price scaling
-      only has 1.43x headroom against the observed data's price range
-      (uint32, $301k observed vs. ~$429k theoretical ceiling) — not
-      comfortable. Needs either a confirmed bound on price range or a
-      smaller scale factor; `PRICE_W` is a shared `ct_pkg` parameter, so this
-      isn't a local edit.
-- [ ] Confirmed independently (matches what was already tracked here):
-      `online_simulation.cpp` is POSIX-only, won't build natively on
-      Windows. Still not worth a Winsock2 port — see the Software Engine
-      section below, this was already decided and the reasoning holds
-      regardless of the transport-format issues above.
+Two things look like bugs but are **by design**: the risk gateway allows
+**1,000 orders/s** sustained (1 token per ms, burst of 16), so don't quote the
+1 Gb/s wire ceiling as the order rate; and orders approved while the TX path is
+busy are dropped and counted (`order_drop_count`, LED3), because the gateway
+has no back-pressure.
 
-## Hardware (`rtl/`)
+---
 
-Resolved by PR #16 (verify against `docs/known_limitations.md` if in doubt,
-don't re-derive here): `commontrader_top.sv`'s MMCM/RX+TX CDC
-FIFO/TX MAC instantiation, XDC pin/timing constraints
-(`vivado/constraints/`), and the TX CDC FIFO overflow defect (`known_limitations.md`
-L1, now pinned by a regression test).
+## Hardware bugs
 
-- [x] Confirmed actual Vivado `-part` string for the Alinx AX7A200B: Victor
-      confirmed `xc7a200tfbg484-2` (independently corroborated — it's in the
-      header comment of the new `commontrader_pins.xdc`). Updated in
-      `vivado/scripts/compile_alpha_engine.tcl` and re-verified with a real
-      OOC synthesis run.
-- [ ] `pre_trade_risk_gateway.sv`'s Blacklist + CRC-drop checks are **still
-      not implemented** (confirmed unchanged in PR #16's diff) — this is now
-      formally tracked as `known_limitations.md` L3, with a pinning
-      testbench (`commontrader_top_tb` check T9) that will need its
-      expectation flipped once these land. Per Victor: don't chase this
-      further right now, HW team is aware.
-- [ ] `known_limitations.md` L4 (approved orders can be dropped without
-      backpressure once the rate limiter isn't the binding constraint) and
-      L2 (sustained order rate is ~1000/s by design, not the wire's 1.09M/s
-      ceiling) are both informational/by-design per that doc — no action,
-      just don't misquote the wire ceiling as the system's throughput in
-      anything user-facing.
+### 0. Replace loses the new order
+- **Problem:** the parser turns an ITCH Replace (`U`) into DELETE + ADD on
+  back-to-back cycles, but the order book only accepts an update when idle. The
+  ADD is dropped, so the old price level disappears and the new one never
+  appears. Not hit today: the SW sends only `A` and `X`.
+- **Fix:** make the parser wait for `book_busy` before the ADD (fits the
+  21-cycle budget), or add a one-entry buffer in the book. Needs a build.
+- **Check:** `./sim/run_all_tb.sh integration_crv +REPLACE_PCT=20` passes
+  (today: P1 fails and SVA `a_tvalid_idle` fires).
+- **Owner:** HW.
 
-## Software engine (`sw/engine/`)
+### 1. Modify/delete of a missing price clobbers a level
+- **Problem:** MODIFY and DELETE reuse ADD's search. If the price isn't in the
+  book they hit whatever level sits at the insertion point. Happens when an
+  order was pushed past level 16 and later cancelled, or when two orders share
+  a price. Not hit by today's feed (at most 2 live orders).
+- **Fix:** do nothing on MODIFY/DELETE without an exact match (`cmp_exact`).
+  Shared prices need per-level order counts.
+- **Check:** `./sim/run_all_tb.sh integration_crv +STALE_REFS=1` passes.
+- **Owner:** HW.
 
-- [ ] **Re-check `CT_NO_ONLINE_SIM` on Windows.** `network/include/socket_compat.h`
-      now wraps the Winsock/POSIX differences and the Makefile already links
-      `-lws2_32` for the Windows CLI build, so `OnlineSimulation` may well
-      compile natively there -- but the `pymodule` Windows branch still
-      excludes it and nobody has tested the claim. Flipping it is a one-line
-      change; it needs someone on a Windows box to confirm. Historical note
-      on the original decision follows, which no longer holds now that Docker
-      is gone:
+### 2. Token bucket breaks at 32+ tokens
+- **Problem:** `pre_trade_risk_gateway.sv` keeps the bucket in 5 bits. With
+  `RATE_TOKENS` ≥ 32 the limiter misbehaves (32 or 64: one order per refill;
+  1000: almost no limit). The board uses 16, but `replay` uses 1000 to "turn
+  the limiter off" and doesn't get that.
+- **Fix:** size the arithmetic from `$clog2(RATE_TOKENS)`; or add an
+  elaboration check `RATE_TOKENS <= 31` and give `replay` ≤ 31 tokens with a
+  faster refill.
+- **Check:** a `risk_gateway_tb` case with `RATE_TOKENS = 32` (doesn't exist yet).
+- **Owner:** HW.
 
-  - [x] ~~Port `online_simulation.cpp`/`.h` to Winsock2 for native Windows
-      builds~~ — **was decided against.** `sw/Dockerfile` fully covers this: the
-      container compiles `online_simulation.cpp` in with no
-      `CT_NO_ONLINE_SIM` restriction at all (real Linux, real POSIX
-      sockets), so anyone needing `OnlineSimulation` on a Windows/macOS host
-      just runs the service in Docker. Not worth a real Winsock2 port for
-      the marginal case of the bare CLI harnesses (`make test-online`/
-      `make socket-test`) running natively on Windows outside the container.
-      Independently confirmed by `docs/hw_sw_transport_gaps.md` #10/#11.
-      **Caveat found 2026-08-02:** this holds for loopback online-mode
-      testing (container talking to itself), but NOT for `online_target =
-      "hardware"` against the real board -- Docker Desktop's networking is
-      an isolated VM, so a Dockerized backend never reaches the host's
-      physical NIC/static-ARP setup, and the board's replies never reach the
-      container. `sw/dev.sh` works around it by running the service
-      natively on macOS/Linux/WSL2 instead, but that still leaves native
-      Windows with zero hardware-target path (`CT_NO_ONLINE_SIM` at compile
-      time, container or not). Worth revisiting if native-Windows
-      hardware-target support actually matters for the team.
-- [x] `engine_sim.cpython-314-darwin.so` was committed to git — resolved via
-      PR #15 (merged), which removed it along with 3 other stray compiled
-      test binaries (`socket_test`, `stress_orderbook`, `test_online`) that
-      shouldn't have been tracked either. Also added a VS Code Dev Container
-      (`sw/.devcontainer/`) for engine development. That container was
-      removed on 2026-11-19 along with the rest of the Docker setup — the
-      engine builds natively on macOS and Linux, and WSL2 covers Windows.
-- [ ] `sw/data_pipeline/src/cmd_L1_to_L3.py` needs a symbol column added if
-      the team decides that way on the "Symbol identity" item above — see
-      the HW<->SW integration section. Directly affects whether FS-15's DB
-      schema (`db.py`) ever needs a symbol/asset column too.
+### 3. Alpha rate limit uses a wrapping timestamp
+- **Problem:** `alpha_engine_core.sv` checks `(now - last_trade) > RATE_LIMIT`
+  on a 16-bit counter that wraps every 291 µs. A trade that comes
+  k × 291 µs + 0–111 µs after the previous one is blocked: about 38 % of
+  eligible orders at `SCALE=1.0`, at random.
+- **Fix:** a per-asset cooldown counter (load `RATE_LIMIT` on a trade, allow at
+  0). Needs a build (timing-critical cone).
+- **Check:** a rate-limit test in `alpha_engine_tb` (none today);
+  `board_mirror`'s golden file will change.
+- **Owner:** HW.
 
-## Compile API (`sw/service/api/`, `vivado/scripts/compile_alpha_engine.tcl`)
+### 4. Orders can leave before a bad frame is detected
+- **Problem:** the gateway drops orders for 64 cycles after `rx_error` or
+  `parser_error`. That catches the order from a frame's last message, but an
+  order from an earlier message in the same frame may already be sent. Not hit
+  today: the SW sends one message per frame.
+- **Fix:** hold orders while an RX frame is in flight (holding until the frame
+  ends would break FS-1).
+- **Check:** an `integration_crv` case with corrupt multi-message frames (none yet).
+- **Owner:** HW.
 
-- [x] No UI existed for the `/compile` (Alpha Engine hardware synthesis)
-      endpoint at all — `compile_manager.py`/`CompileRequest` backed a route
-      nothing in the frontend called. Added
-      `sw/ui/src/pages/AlphaEngineCompilerPage.jsx` (third routed page,
-      mirrors the Strategy Compiler's edit/run/stream-log pattern), source
-      editor pre-filled with the shipped `alpha_engine_core.sv`. Requires
-      Vivado on the host running the API — confirmed it fails cleanly (SSE
-      `error` event, no crash) when Vivado isn't installed.
-- [ ] Currently out-of-context (OOC) synthesis + report only — no full
-      bitstream generation, no DFX partial reconfiguration, no JTAG board
-      flash. The top-level completeness blocker is now resolved (PR #16),
-      so a full-chip build flow is more realistic to attempt than it was —
-      but this hasn't been built yet, just unblocked.
-- [ ] Once attempting a full-chip build, revisit whether NF-3's 80%
-      device-wide utilization budget should be checked automatically here
-      (not meaningful for the current OOC-only flow, which only synthesizes
-      the sandbox module in isolation).
+### 5. Parser takes 7 cycles, FS-2 says 1
+- **Problem:** last ITCH byte → book update is 7 cycles (order-table BRAM read,
+  a register stage, two arithmetic stages). Add orders don't need the table
+  but take the same path.
+- **Fix:** restate FS-2, or add a ~2-cycle path for Add orders only.
+- **Check:** `parser` bench P-i prints the latency per message type.
+- **Owner:** HW.
 
-## Containerization — removed
+## Hardware testing and timing
 
-- [x] **Removed 2026-11-19.** `sw/Dockerfile`, `sw/docker-compose.yml`,
-      `sw/.dockerignore` and `sw/dev.ps1` are gone. The image only ever
-      served one purpose -- giving a Windows host a way to run the backend
-      without a local `g++` -- and it could never reach the board anyway
-      (Docker Desktop's networking is an isolated VM). The backend now runs
-      natively everywhere via `sw/dev.sh` on macOS, Linux or WSL2.
-      `sw/.devcontainer/` went with it: the engine builds natively on macOS
-      and Linux, and WSL2 covers Windows, so a second Dockerfile nobody ran
-      was pure upkeep.
-- [ ] Windows hosts now need either WSL2 (recommended -- `dev.sh` works
-      there, including against the board with `networkingMode=mirrored`) or
-      MSYS2/MinGW for a native `g++` + `make`. `make pymodule` already has a
-      Windows branch and builds an offline-only module there; see the
-      open item under "Software engine" about whether `CT_NO_ONLINE_SIM` is
-      still needed now that `socket_compat.h` exists.
+### 6. Board test of this branch
+- **Problem:** several things are verified only in simulation or STA:
+  recovery after a cable unplug (the link watchdog in `clk_rst_gen.sv`),
+  `DST_MAC` with a second network card, the RGMII pin constraints, and the
+  full chain against `board_mirror`.
+- **Fix:** follow `setup/README.md`; pull and replug the cable and check LED1
+  and trades; capture with `tcpdump`, decode with `sim/tools/ouch_decode`, and
+  compare with `sim/board_mirror/golden.txt`.
+- **Check:** all of the above work on the board; write down what didn't.
+- **Owner:** HW.
 
-## Database logging (FS-15, `sw/service/api/src/db.py`)
+### 7. RGMII timing margin
+- **Problem:** the pin constraints use preliminary JL2121 datasheet numbers and
+  assume matched board traces. RX hold margin is 0.200 ns at IDELAY tap 8.
+  If they're wrong, most received frames fail CRC (`rx_error`).
+- **Fix:** set `RX_IDELAY_TAPS` to 11 (`commontrader_top.sv:41`, 0.469 /
+  0.405 ns, the most balanced) on the next build; sweep around it if the board
+  still shows errors.
+- **Check:** STA on the next build; no `rx_error` on the board.
+- **Owner:** HW.
 
-- [x] `runs`/`fills`/`metrics` tables — one row per completed run, its
-      executed trades, and its PnL samples. Wired into the blocking
-      `/simulate` and `/simulate/online` endpoints only.
-- [ ] `book_snapshots`, `orders`, `order_events` (the other three tables in
-      the design doc's schema) aren't populated — they need per-tick L2 book
-      depth and full order-lifecycle events (submit/ack/cancel/reject), which
-      `engine_sim.SimulationResult` doesn't currently expose (only `trades`
-      and `pnl_curve`). Getting that data means extending the C++ matching
-      engine / pybind11 bindings (`orderbook.cpp`, `bindings.cpp`) — needs
-      buy-in from whoever owns that code before touching it.
-- [x] Wired into the SSE streaming path (`/simulate/online/stream` in
-      `stream_manager.py`) — `StreamSession._run` now calls the same
-      best-effort `db.log_run` as the blocking endpoints once the engine
-      thread finishes.
-- [ ] `db.py` opens a fresh connection per call under a single process-wide
-      lock, sized for the end-of-run bulk-write case (one INSERT batch per
-      completed run). If per-tick streaming writes get added (previous
-      bullet), revisit against the design doc's batched-commit policy
-      (every 200 records / 50 ms) — the current approach doesn't scale to
-      that write volume.
-- [ ] See the symbol-identity item above — if the data pipeline gains a real
-      symbol column, this schema likely needs one too.
+### 8. Timing margin, then 250 MHz
+- **Problem:** the worst path is +0.006 ns (`portfolio_state.sv:134-141`,
+  position update), so the next RTL change may fail timing. The spec asked for
+  250 MHz; the design runs at 225.
+- **Fix:** register `net_position` and `quantity` one stage earlier (one more
+  cycle of portfolio latency). For 250 MHz: a placement block for
+  `u_order_book`, then a placer directive sweep.
+- **Check:** WNS ≥ +0.1 ns on two builds; or WNS ≥ 0 at 250 MHz.
+- **Owner:** HW.
 
-## UI (`sw/ui/`)
+### 9. Testbench gaps
+- **Problem:** these bugs pass the bench's own checks; only the SVA checkers
+  catch them. `cdc_fifo`: write when full, read when empty. `parser`:
+  `parser_error` on the wrong cycle. `order_book`: `book_busy` stuck,
+  `tob_updated` on the wrong asset. `risk_gateway`: output data from the wrong
+  pipeline stage; the bucket never saturates. `tx_gen`: `tlast` while idle.
+  `clk_rst_gen`: reset released off the clock edge. `alpha_engine_tb` has no
+  cash-gate or rate-limit test.
+- **Fix:** add a directed check for each to its bench.
+- **Check:** a copy of the RTL with that bug fails the bench's own summary
+  line, not just SVA.
+- **Owner:** HW.
 
-- [x] Online mode's "live" telemetry was never actually wired up — it POSTed
-      to the blocking `/simulate/online` and just waited for the whole run,
-      same as offline mode, even though `/simulate/online/stream` (SSE) was
-      fully built on the backend. Rewired `OnlineDemoPage`'s Online mode to
-      use the existing stream instead; the "complete" SSE event now also
-      carries the full `trades`/`pnl_curve`/`metrics` (previously just
-      `total_trades`/`compute_time_us`) so the rest of the page (PnL chart,
-      results, blotter) renders the same way it does for offline mode.
-- [x] Added a live L1 top-of-book readout (`TopOfBook.jsx`) driven by
-      `best_bid`/`best_ask`, now threaded through
-      `OrderBook::get_l1_state()` -> `OnlineSimulation::SampleCallback` (new
-      second arg) -> pybind11 -> `stream_manager.py`'s `"pnl"` SSE event.
-      Team decision: L1 only, not the full FS-18 L2/L3 ladder or an
-      order-lifecycle blotter (New/Partial/Filled/Cancelled/Rejected) —
-      those remain unbuilt and are still Nikola's territory; don't start
-      them without syncing first.
-- [x] Found and fixed while testing the above: `_resolve_data_file` in
-      `routes.py` resolved relative filenames against the *service*
-      directory, not `DATA_DIR` — so selecting anything from the dataset
-      dropdown (which sends bare filenames straight from `/datasets`) 404'd,
-      across every mode (offline, online, and the new stream), not just
-      online. Pre-existing bug, unrelated to this round of changes; now
-      tries `DATA_DIR` first and falls back to the old service-relative
-      behavior for an explicit path.
+## Hardware features
 
-## Testing / verification gaps
+### 10. Bigger order book and engine
+- **Problem:** 5 assets × 16 levels, 1024 tracked orders (`ct_pkg.sv:27-30`).
+  The book is ~10k flip-flops; the chip is 6.5 % used.
+- **Fix:** raise `NUM_ASSETS` to 8 and check timing; move the book to block or
+  distributed RAM if flip-flops or routing run out.
+- **Check:** CRV benches pass at the new size, timing met.
+- **Owner:** HW.
 
-- [x] `sim/` now has run scripts for all 8 RTL testbenches (PR #16 added the
-      2 that were missing: `risk_gateway`, `rx_mac`), plus a proper
-      regression harness (`sim/regression_crv.sh`, `sim/run_all_tb.sh`,
-      `sim/README.md` documents the xsim flow). Per Victor: team-wide regressions are all passing,
-      and there's a bitstream with timing closed.
-- [ ] `.github/workflows/ci.yml`'s RTL lint is still `workflow_dispatch`
-      (manual) only, so nothing runs automatically on push/PR — worth
-      wiring an automatic job at some point even though the manual
-      regressions are passing today.
-- [ ] Zero automated Python tests anywhere in the repo (no `test_*.py`
-      for `routes.py`/`db.py`/`compile_manager.py`/`stream_manager.py`/
-      `data_pipeline`). Everything on the software side has only ever been
-      manually smoke-tested ad hoc — no CI job covers it.
+### 11. Configurable markets and strategy
+- **Problem:** tickers are hardcoded in two places
+  (`portfolio_state.sv:32-40`, `alpha_engine_core.sv:124-128`), and the pair
+  strategy trades assets 0/1 (`PAIR_A`, `PAIR_B`).
+- **Fix:** one symbol table in `ct_pkg`, later a register (needs item 13).
+- **Check:** changing markets needs no RTL edit outside `ct_pkg`.
+- **Owner:** HW.
 
-## Process / tracking
+### 12. Leaner CDC FIFOs
+- **Problem:** two clock-crossing FIFOs (`commontrader_top.sv:268` RX, 32
+  entries; `:484` TX, 128) add latency and logic.
+- **Fix:** run the parser front end in the RX clock domain, shrink the FIFOs,
+  or use a different crossing. Changes reset sequencing in `clk_rst_gen.sv`.
+- **Check:** same benches pass; per-packet latency measured before and after.
+- **Owner:** HW.
 
-- [ ] `.github/CODEOWNERS` still has placeholder usernames
-      (`@owner-alpha`, `@owner-rxmac`, etc.) — never filled in with real
-      GitHub handles, so it doesn't actually auto-assign reviewers. It's
-      also **path-stale**: it references `/sw/market_sim/`,
-      `/sw/matching_engine/`, `/sw/api/`, none of which match the real
-      layout (`sw/engine/`, `sw/service/api/`, `sw/data_pipeline/`).
-- [x] ~~`README.md`'s "Subsystem Owners" table is empty~~ — per Victor,
-      team-wide consensus is this table is irrelevant and not worth filling
-      in. Leaving it as-is rather than doing unrequested work.
-- [ ] `sw/data_pipeline/src/cmd_L1_to_L3.py`'s `DatabaseL1Reader` class is
-      an unimplemented stub (`read_ticks` is just `pass`) — low priority on
-      its own, since the pipeline only actually uses `CSVL1Reader` in
-      practice, but now entangled with the symbol-identity decision above
-      if the pipeline gets real rework.
-- [x] ~~Docker install instructions in the root `README.md`~~ — removed
-      along with the Docker setup itself (see "Containerization" above);
-      the README now documents the native backend only.
+### 13. PCIe register file and OUCH ingress
+- **Problem:** risk limits and the kill switch can't be changed from the host
+  (FS-10), and the board can't receive OUCH acknowledgements (FS-22/23).
+- **Fix:** Owen's design. The limits are already gateway parameters, and the
+  parser's UDP port check (`cut_through_parser.sv`, PACKET FILTER) is where an
+  ingress path branches off.
+- **Check:** Owen's call.
+- **Owner:** Owen.
+
+### 14. Small hardware cleanups
+- **Problem:** loose ends: the empty `vivado/constraints/bitstream_drc_waivers.xdc`
+  (and its project entry); the RX MAC matches preamble bytes without checking
+  `sdr_data_valid` (harmless today); the gateway's `RATE_PERIOD` default
+  (225_000) could be `CORE_CLK_HZ / 1000`; `sw/ui/src/lib/defaultAlphaEngineSource.js`
+  holds an old copy of `alpha_engine_core.sv`.
+- **Fix:** delete, gate, derive, regenerate.
+- **Check:** benches still pass.
+- **Owner:** HW (the UI copy with SW).
+
+## HW ↔ SW
+
+### 15. Symbol identity
+- **Problem:** the SW sends every message with Stock Locate 1, so only the MSFT
+  book is used and the pair strategy (assets 0/1) never sees asset 0. The
+  market-data CSV has no symbol column.
+- **Fix:** add a symbol column in `sw/data_pipeline/src/cmd_L1_to_L3.py` mapped
+  to locates 0–4, or item 11. The DB schema (FS-15) may need it too.
+- **Check:** `replay` and `board_mirror` run with real symbols.
+- **Owner:** SW pipeline + HW.
+
+### 16. Price range
+- **Problem:** prices travel as uint32 × 10⁴, so the maximum is $429,496. The
+  data peaks at $301,000; a higher price wraps silently.
+- **Fix:** bound the feed, or change the scale (`PRICE_W` is shared by every block).
+- **Check:** the SW rejects or clamps out-of-range prices.
+- **Owner:** both.
+
+### 17. Latency trailer is ignored
+- **Problem:** every board order carries 2 bytes of latency after the OUCH
+  message (FS-12); the SW decodes the 47-byte message and drops them.
+- **Fix:** read the trailer in `OnlineSimulation` and show it in the UI.
+- **Check:** the UI shows per-order board latency.
+- **Owner:** SW.
+
+### 18. Order acknowledgements
+- **Problem:** the SW sends a reply for every order; the board drops it at its
+  port filter. Nothing reconciles `UserRefNum`.
+- **Fix:** decide whether acks are in scope; the RTL side is item 13.
+- **Check:** a team decision written here.
+- **Owner:** team.
+
+## Software
+
+### 19. Online mode on native Windows
+- **Problem:** the `pymodule` Windows build excludes `online_simulation.cpp`
+  (`CT_NO_ONLINE_SIM`), so Windows users need WSL2. `socket_compat.h` now wraps
+  Winsock, so the exclusion may no longer be needed.
+- **Fix:** try the build without it on Windows.
+- **Check:** `make pymodule` with online support builds and runs on Windows.
+- **Owner:** SW.
+
+### 20. Compile API is synthesis-only
+- **Problem:** `sw/service/src/compile_manager.py` /
+  `vivado/scripts/compile_alpha_engine.tcl` do out-of-context synthesis and a
+  report only: no full bitstream, partial reconfiguration or JTAG flash.
+- **Fix:** add a full-chip flow; check NF-3 (< 80 % utilization) in it.
+- **Check:** a student strategy reaches the board from the UI.
+- **Owner:** SW.
+
+### 21. Database tables not populated
+- **Problem:** `book_snapshots`, `orders` and `order_events` in
+  `sw/service/src/db.py` stay empty: `engine_sim.SimulationResult` doesn't expose
+  book depth or order lifecycle events. `db.py` also opens a connection per
+  call, which won't keep up with per-tick writes.
+- **Fix:** extend `orderbook.cpp` / `bindings.cpp` (agree with their owner
+  first); batch writes (design doc: every 200 records or 50 ms).
+- **Check:** a run fills all six tables.
+- **Owner:** SW.
+
+### 22. UI: depth ladder and order blotter
+- **Problem:** the L2/L3 ladder (FS-18) and an order-lifecycle blotter aren't built.
+- **Fix:** sync with Nikola before starting.
+- **Check:** both show live data in an online run.
+- **Owner:** Nikola.
+
+### 23. `DatabaseL1Reader` is a stub
+- **Problem:** `read_ticks` in `cmd_L1_to_L3.py` is `pass`; only `CSVL1Reader` is used.
+- **Fix:** implement it or delete it (tied to item 15 if the pipeline is reworked).
+- **Check:** no stub left.
+- **Owner:** SW.
+
+## Process
+
+### 24. No CI for the RTL
+- **Problem:** xsim needs a Vivado install, which GitHub runners don't have.
+- **Fix:** a self-hosted runner; until then run `./sim/run_all_tb.sh` before
+  pushing RTL changes.
+- **Check:** PRs touching `rtl/` or `tb/` show an RTL check.
+- **Owner:** team.
+
+### 25. Most Python code has no tests
+- **Problem:** only the bindings are tested (`sw/service/tests/test_bindings.py`,
+  in software CI). `routes.py`, `db.py`, `compile_manager.py`,
+  `stream_manager.py` and `sw/data_pipeline` have none.
+- **Fix:** pytest cases for the routes and the DB first.
+- **Check:** software CI runs them.
+- **Owner:** SW.
+
+### 26. CODEOWNERS is placeholders
+- **Problem:** `.github/CODEOWNERS` lists `@owner-alpha` and friends, and paths
+  that no longer exist (`/sw/market_sim/`, `/sw/api/`).
+- **Fix:** fill in real usernames and paths, or delete the file.
+- **Check:** PRs get reviewers assigned automatically.
+- **Owner:** team.

@@ -292,7 +292,7 @@ module cut_through_parser_tb
   //--------------------------------------------------------------------------
   localparam logic [63:0] STOCK = 64'h4141_504C_2020_2020;   // "AAPL    "
 
-  // FS-2 measured latency (spec asks 1 cycle; documented in known_limitations)
+  // FS-2 measured latency (spec asks 1 cycle; TODO.md, "Parser takes 7 cycles, FS-2 says 1")
   // Cycles from the edge sampling the message's last byte to the edge at which
   // m_axis_tvalid is first seen high for that message.
   // (Resolve pipeline: R_IDLE, R_WAIT, R_WAIT2, R_WAIT3, R_WAIT4, R_EMIT1 + the
@@ -602,7 +602,7 @@ module cut_through_parser_tb
     itch_delete(16'd99, 64'd5);
     finalize_packet();
     send_packet();
-    // pins known limitation: ref table is direct-indexed by ref[9:0], no collision detection (docs/known_limitations.md)
+    // pins known limitation: ref table is direct-indexed by ref[9:0], no collision detection (TODO.md)
     check_int("P-h update count (Delete resolves)", cap_n, 3);
     expect_upd(0, "P-h.add-5",    8'd6, SIDE_BID, 32'd4000000, 32'd111, MSG_ADD);
     expect_upd(1, "P-h.add-1029", 8'd7, SIDE_ASK, 32'd4100000, 32'd222, MSG_ADD);
@@ -664,7 +664,7 @@ module cut_through_parser_tb
 
     $display("  measured FS-2 latency (cycles): A=%0d E=%0d X=%0d D=%0d U=%0d",
              lat_a, lat_e, lat_x, lat_d, lat_u);
-    // FS-2 measured latency (spec asks 1 cycle; documented in known_limitations)
+    // FS-2 measured latency (spec asks 1 cycle; TODO.md, "Parser takes 7 cycles, FS-2 says 1")
     check_int("P-i FS-2 latency A", lat_a, LAT_A);
     check_int("P-i FS-2 latency E", lat_e, LAT_E);
     check_int("P-i FS-2 latency X", lat_x, LAT_X);

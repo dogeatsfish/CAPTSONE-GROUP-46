@@ -1,49 +1,44 @@
 # CommonTrader
 
-FPGA-based high-frequency trading teaching platform.
-ECE 498A/B Capstone — Group 2026.46
-Target: AMD Artix-7 XC7A200T (Alinx AX7A200B)
+An FPGA trading platform for teaching high-frequency trading.
+ECE 498A/B Capstone, Group 2026.46. Board: Alinx AX7A200B (AMD Artix-7 XC7A200T).
 
-## Repository Structure
+```
+  market simulator (sw/)                FPGA board (rtl/)
+ +-----------------------+   ITCH    +----------------------------------------+
+ | historical / synthetic | -------> | parse -> order book -> strategy ->     |
+ | market data, matching  |  UDP over | risk checks -> order out               |
+ | engine, FastAPI, UI    | <------- |   all in hardware                      |
+ +-----------------------+   OUCH    +----------------------------------------+
+```
+
+The host streams market data over Ethernet; the FPGA keeps an order book,
+runs a trading strategy, checks every order against risk limits and sends
+orders back. Students write the strategy (`rtl/alpha_engine/`).
+
+## Repository
 
 | Path | Contents |
 |---|---|
-| `rtl/` | SystemVerilog sources, one directory per subsystem |
-| `rtl/common/` | Shared interface definitions and parameters |
-| `tb/` | Testbenches (mirrors `rtl/`) |
-| `sim/` | Simulation harness — see [`sim/README.md`](sim/README.md) for the verification flow |
-| `vivado/` | Tcl build scripts and XDC constraints |
-| `sw/` | Market simulation, matching engine, FastAPI backend, React UI |
-| `docs/` | Design documents and reference material |
+| `rtl/` | SystemVerilog design, one folder per block; [`rtl/README.md`](rtl/README.md): how it works, wire format, timing |
+| `tb/` | testbenches, plus `tb/sva/` (assertions) and `tb/common/` (shared test code) |
+| `sim/` | scripts that run the testbenches ([`sim/README.md`](sim/README.md)) |
+| `vivado/` | constraints and the bitstream build ([`vivado/README.md`](vivado/README.md)) |
+| `setup/` | network setup scripts; [`setup/README.md`](setup/README.md): running on the board |
+| `sw/` | market simulation, matching engine, FastAPI backend, React UI ([`sw/docs/`](sw/docs/README.md)) |
+| `TODO.md` | known problems and planned work |
 
-## Important
+## Quick start
 
-**Do not commit Vivado project files.** The project is regenerated from the Tcl
-scripts in `vivado/`. Only sources, constraints, and build scripts are tracked.
-
-## Board Status LEDs
-
-The four carrier-board user LEDs (BANK15, 3.3V) indicate the following system statuses:
-
-| LED | Pin | Name | Description |
-|---|---|---|---|
-| **LED1** | `L13` | Heartbeat | Blinks at ~1Hz when the core clock is running and MMCM is locked. |
-| **LED2** | `M13` | Kill Switch | Lights up solid when the hardware kill switch (KEY1, `L19`) is pressed. |
-| **LED3** | `K14` | Order Dropped | Flashes for ~100ms whenever an order is dropped by the Pre-Trade Risk Gateway. |
-| **LED4** | `K13` | TX Overflow | Latches ON if the outbound TX FIFO overflows. Cleared only by a hard reset. |
-
-## Getting Started
-
-```bash
-git clone <repo-url>
-cd commontrader
-```
-
-Run the RTL regression locally before pushing (needs Vivado xsim on `PATH`):
+**Simulate the hardware** (needs Vivado 2025.2's xsim on `PATH`; there is no
+RTL CI, so run this before pushing RTL changes):
 
 ```bash
 ./sim/run_all_tb.sh
 ```
+
+**Build the bitstream:** [`vivado/README.md`](vivado/README.md).
+**Run on the board:** [`setup/README.md`](setup/README.md).
 
 ### Running the engine + FastAPI service
 
@@ -73,69 +68,33 @@ compiles the online/hardware path off `Windows_NT`, and the engine needs
 `g++`. Use WSL2 (with `networkingMode=mirrored` in `.wslconfig` if you also
 want to reach the board) and run `dev.sh` from there.
 
-**Testing against the real board?** Run `sw/dev.sh` on macOS, Linux, or WSL2
-and work through [`docs/connection-test.md`](docs/connection-test.md) first --
-the host NIC needs a static IP and a static ARP entry before anything reaches
-the board. For the full cold-start sequence (bitstream → link → board →
-software), see [`docs/board-test-checklist.md`](docs/board-test-checklist.md).
+**Testing against the real board?** Work through
+[`setup/README.md`](setup/README.md) first -- the host NIC needs a
+static IP and a static ARP entry before anything reaches the board.
 
-## Subsystem Owners
+## Board LEDs
 
-| Subsystem | Owner |
-|---|---|
-| RX MAC Core | |
-| Cut-through Stream Parser | |
-| Order Book Array | |
-| Alpha Engine Core | |
-| Pre-Trade Risk Gateway | |
-| Outbound TX Generator | |
-| Market Simulation | |
-| Matching Engine | |
-| FastAPI Backend | |
-| UI | |
+| LED | Pin | Meaning |
+|---|---|---|
+| LED1 | L13 | blinks once a second: core clock running (needs a gigabit link) |
+| LED2 | M13 | kill key (KEY1, L19) held. The kill latches until reset |
+| LED3 | K14 | flashes 100 ms when an approved order is dropped because the TX path is busy |
+| LED4 | K13 | TX FIFO overflowed (should never light); cleared by reset |
 
-## Branching
+## Working on the repo
 
-- `main` is always buildable and is protected.
-- Branch off `main`: `name/short-description`
-- Open a PR, get one approval, merge, delete the branch.
-- Keep branches short-lived.
-
-## Branching and Pull Requests
-
-`main` is protected — you can't push to it directly. All work goes through a branch and a pull request.
-
-**1. Start from the latest `main`:**
-```bash
-git checkout main
-git pull
-```
-
-**2. Make your branch:**
-```bash
-git checkout -b yourname/what-youre-doing
-```
-
-**3. Work, and commit as you go:**
-```bash
-git add .
-git commit -m "What you did"
-```
-
-**4. Push:**
-```bash
-git push -u origin yourname/what-youre-doing
-```
-
-**5. Open the PR** — click the link the push prints, or use the banner on GitHub. Wait for the green CI check and one approval, then **Merge** and **Delete branch**.
-
-**6. Clean up:**
-```bash
-git checkout main
-git pull
-```
-
-### Notes
-- Keep branches and PRs small and short-lived.
-- `rtl/common/ct_pkg.sv` and `rtl/top/commontrader_top.sv` are shared by everyone — flag any changes to them in your PR description.
+- `main` is protected. Branch as `yourname/what-youre-doing`, open a PR, get one
+  approval (and the software CI check if you touched `sw/`), merge, delete the branch.
+- Keep branches small and short-lived.
+- `rtl/common/ct_pkg.sv` and `rtl/top/commontrader_top.sv` are shared by
+  everyone: call out changes to them in the PR.
+- Don't commit Vivado project or run files (`vivado/*.xpr`, run folders,
+  reports); they're gitignored.
 - Stuck? Ask in the group chat before running anything with `--force` in it.
+
+```bash
+git checkout main && git pull
+git checkout -b yourname/what-youre-doing
+# ... work, git add, git commit ...
+git push -u origin yourname/what-youre-doing      # then open the PR from the printed link
+```

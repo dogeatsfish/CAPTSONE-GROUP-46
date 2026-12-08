@@ -468,7 +468,7 @@ module commontrader_top
   // while it is high (u_tx_gen.fifo_has_room). Excess orders are then dropped
   // cleanly at the gateway boundary (order_drop_count) instead of being truncated
   // mid-frame on the wire. (Previously the depth alone was load-bearing and a
-  // second order 308-920 ns behind the first overran the FIFO -- L1.)
+  // second order 308-920 ns behind the first overran the FIFO; fixed by the start gate.)
   //
   // DEPTH must be >= one frame: the generator starts only with >= TX_FRAME_BYTES
   // free and then writes up to TX_FRAME_BYTES, so peak occupancy is bounded by

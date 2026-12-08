@@ -8,7 +8,7 @@
 // The frames and the reference top-of-book are produced by sim/csv_to_itch.py
 // from sw/data_pipeline/data/synthetic_mbo_stream.csv. That script owns every
 // HW/SW mapping decision (symbol assignment, A -> ITCH Add, X -> ITCH Cancel,
-// price scaling); they are documented in docs/hw_sw_interface.md.
+// price scaling); they are documented in rtl/README.md (Wire format).
 //
 // WHAT THIS COVERS THAT THE OTHER BENCHES DO NOT
 //   The directed integration bench proves one hand-built packet produces one
