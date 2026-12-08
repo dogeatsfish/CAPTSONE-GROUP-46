@@ -112,41 +112,18 @@ module portfolio_state
         div_state[i] <= IDLE;
       end
     end else begin
-      // Default: dividers run
+      // Default: dividers run (the shift/subtract datapath is in the
+      // no-reset block below; this block owns the state and the result).
       for (int i = 0; i < NUM_ASSETS; i++) begin
-        if (div_state[i] == DIVIDE) begin
-          if (div_count[i] == 0) begin
-            assets[i].avg_entry_price <= div_quot[i];
-            div_state[i] <= IDLE;
-          end else begin
-            // Shift and subtract
-            automatic logic [63:0] next_rem;
-            next_rem = (div_rem[i] << 1) | {63'd0, div_num[i][div_count[i]-1]};
-            
-            if (next_rem >= {32'd0, div_den[i]}) begin
-              div_rem[i] <= next_rem - {32'd0, div_den[i]};
-              div_quot[i][div_count[i]-1] <= 1'b1;
-            end else begin
-              div_rem[i] <= next_rem;
-              div_quot[i][div_count[i]-1] <= 1'b0;
-            end
-            div_count[i] <= div_count[i] - 1;
-          end
+        if (div_state[i] == DIVIDE && div_count[i] == 0) begin
+          assets[i].avg_entry_price <= div_quot[i];
+          div_state[i] <= IDLE;
         end
       end
 
-      // Control Pipeline
+      // Control Pipeline (valid only; the payload is in the no-reset block)
       p_valid[1] <= valid_trade;
-      p_trade[1] <= trade_in;
-      p_is_buy[1] <= is_buy;
-      p_idx[1]   <= s_idx;
-
-      for (int i = 2; i <= 4; i++) begin
-        p_valid[i] <= p_valid[i-1];
-        p_trade[i] <= p_trade[i-1];
-        p_is_buy[i]<= p_is_buy[i-1];
-        p_idx[i]   <= p_idx[i-1];
-      end
+      for (int i = 2; i <= 4; i++) p_valid[i] <= p_valid[i-1];
 
       // Stage 5 (Write-back)
       if (p_valid[4]) begin
@@ -174,10 +151,7 @@ module portfolio_state
           end else begin
             // Opening/Adding to a long
             assets[p_idx[4]].total_position_value <= assets[p_idx[4]].total_position_value + p5_trade_val;
-            div_state[p_idx[4]] <= DIVIDE;
-            div_num[p_idx[4]]   <= (assets[p_idx[4]].total_position_value + p5_trade_val);
-            div_den[p_idx[4]]   <= (assets[p_idx[4]].net_position + signed'(p_trade[4].quantity));
-            div_quot[p_idx[4]]  <= '0; div_rem[p_idx[4]] <= '0; div_count[p_idx[4]] <= 32;
+            div_state[p_idx[4]] <= DIVIDE;   // operands loaded in the no-reset block
           end
         end else begin // Sell
           cash <= cash + p5_trade_val;
@@ -201,11 +175,66 @@ module portfolio_state
           end else begin
             // Opening/Adding to a short
             assets[p_idx[4]].total_position_value <= assets[p_idx[4]].total_position_value + p5_trade_val;
-            div_state[p_idx[4]] <= DIVIDE;
-            div_num[p_idx[4]]   <= (assets[p_idx[4]].total_position_value + p5_trade_val);
-            div_den[p_idx[4]]   <= (-assets[p_idx[4]].net_position + signed'(p_trade[4].quantity));
-            div_quot[p_idx[4]]  <= '0; div_rem[p_idx[4]] <= '0; div_count[p_idx[4]] <= 32;
+            div_state[p_idx[4]] <= DIVIDE;   // operands loaded in the no-reset block
           end
+        end
+      end
+    end
+  end
+
+  //--------------------------------------------------------------------------
+  // Datapath registers with NO reset: the divider operands/working registers
+  // and the trade payload pipeline. They used to sit in the async-reset block
+  // above without a reset value, which synthesis has to build as "hold during
+  // reset" (Synth 8-7137, a possible sim/hardware mismatch). They are never
+  // read before being written: p_trade/p_is_buy/p_idx only when p_valid[4] is
+  // set, the div_* registers only in DIVIDE, which is entered on the same edge
+  // as the operand load below. Assignment order matches the old block: a stage-5
+  // load for an asset overrides that asset's divider step on the same edge.
+  // Under reset div_state is IDLE and p_valid is 0, so nothing here is loaded.
+  //--------------------------------------------------------------------------
+  always_ff @(posedge core_clk) begin
+    // Divider step (shift and subtract), one quotient bit per cycle
+    for (int i = 0; i < NUM_ASSETS; i++) begin
+      if (div_state[i] == DIVIDE && div_count[i] != 0) begin
+        automatic logic [63:0] next_rem;
+        next_rem = (div_rem[i] << 1) | {63'd0, div_num[i][div_count[i]-1]};
+
+        if (next_rem >= {32'd0, div_den[i]}) begin
+          div_rem[i] <= next_rem - {32'd0, div_den[i]};
+          div_quot[i][div_count[i]-1] <= 1'b1;
+        end else begin
+          div_rem[i] <= next_rem;
+          div_quot[i][div_count[i]-1] <= 1'b0;
+        end
+        div_count[i] <= div_count[i] - 1;
+      end
+    end
+
+    // Trade payload pipeline (p_valid, in the reset block, qualifies it)
+    p_trade[1]  <= trade_in;
+    p_is_buy[1] <= is_buy;
+    p_idx[1]    <= s_idx;
+    for (int i = 2; i <= 4; i++) begin
+      p_trade[i]  <= p_trade[i-1];
+      p_is_buy[i] <= p_is_buy[i-1];
+      p_idx[i]    <= p_idx[i-1];
+    end
+
+    // Stage 5: load the divider for "opening / adding to" a position. Same
+    // conditions as the div_state <= DIVIDE branches in the reset block.
+    if (p_valid[4]) begin
+      if (p_is_buy[4]) begin
+        if (!(assets[p_idx[4]].net_position < 0)) begin   // opening/adding to a long
+          div_num[p_idx[4]]   <= (assets[p_idx[4]].total_position_value + p5_trade_val);
+          div_den[p_idx[4]]   <= (assets[p_idx[4]].net_position + signed'(p_trade[4].quantity));
+          div_quot[p_idx[4]]  <= '0; div_rem[p_idx[4]] <= '0; div_count[p_idx[4]] <= 32;
+        end
+      end else begin
+        if (!(assets[p_idx[4]].net_position > 0)) begin   // opening/adding to a short
+          div_num[p_idx[4]]   <= (assets[p_idx[4]].total_position_value + p5_trade_val);
+          div_den[p_idx[4]]   <= (-assets[p_idx[4]].net_position + signed'(p_trade[4].quantity));
+          div_quot[p_idx[4]]  <= '0; div_rem[p_idx[4]] <= '0; div_count[p_idx[4]] <= 32;
         end
       end
     end

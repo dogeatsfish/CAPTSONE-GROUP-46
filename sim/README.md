@@ -88,6 +88,9 @@ It keys off a single line every bench prints:
 FAILURE.** That is deliberate — otherwise a bench that silently stopped checking
 anything would show up green.
 
+Any `[SVA-FAIL]` line in the log (the bound assertions, [section 8](#8-assertions-sva))
+also fails the bench, and the status column shows how many SVA covers were hit.
+
 ### `sim/clean.sh [--all]`
 
 Removes build dirs, logs and waveforms. Nothing it deletes is source. You do
@@ -122,12 +125,20 @@ even though only the two constrained-random benches act on it.
 | `order_book_crv` | `+SEED` | `0xC0FFEE01` | RNG seed |
 | | `+NTXN` | `2000` | book transactions to generate |
 | `integration_crv` | `+SEED` | `0xBEEF0001` | RNG seed |
-| | `+NPKT_A` | `60` | phase A packets (mixed random traffic) |
-| | `+NPKT_B` | `20` | phase B packets (minimum inter-frame gap) |
-| | `+NPKT_C` | `30` | phase C packets (order-rate burst) |
+| | `+NPKT_A` | `80` | phase A packets (mixed random traffic, error frames) |
+| | `+NPKT_B` | `20` | phase B packets (minimum inter-frame gap, dense Deletes) |
+| | `+NPKT_C` | `30` | phase C packets (order burst) |
+| | `+ERR_PCT` | `20` | percent of phase A packets that are error frames |
+| | `+REPLACE_PCT` | `0` | weight of ITCH Replace; non-zero fails today (known limitation L5) |
+| | `+STALE_REFS` | `0` | 1 = also target orders evicted from the book; fails today (L6) |
 | `replay` | `+FRAMES` | `sim/replay_frames.hex` | frame byte stream |
 | | `+LENS` | `sim/replay_lens.hex` | per-frame lengths |
 | | `+TOB` | `sim/replay_tob.hex` | expected top of book |
+| `board_mirror` | `+FRAMES` | `sim/board_mirror/frames.hex` | frame byte stream |
+| | `+LENS` | `sim/board_mirror/lens.hex` | per-frame lengths |
+| | `+GAPS` | `sim/board_mirror/gaps.hex` | per-frame `{SW gap, capped gap}` |
+| | `+GOLDEN` | `sim/board_mirror/golden.txt` | expected decoded orders |
+| | `+CAPTURE` | `board_mirror_capture.txt` (in `sim/xsim_board_mirror/`) | OUCH frames captured at the pins |
 
 Every randomised bench **prints its seed on the first line of output and again in
 the failure summary**, so a failing log always tells you how to reproduce it.
@@ -178,6 +189,12 @@ and the summary ends with a compact `failing seeds:` line. (`+SEED=1` and
 `+SEED=3` were the standing repros of the TX CDC FIFO overflow before it was
 fixed — L1 in `docs/known_limitations.md`; both pass now.)
 
+Each seed line also shows that seed's coverage total. Every seed writes an xsim
+coverage database, and after the sweep `xcrg` merges them per bench and prints
+the merged score per covergroup, plus any coverpoint or cross that no seed fully
+covered. The merged text report is in
+`sim/xsim_regression_<bench>/xcrg_report/functionalCoverageReport/`.
+
 ### Reading the result
 
 ```
@@ -213,6 +230,7 @@ and then fixed — its invariant `C1` now passes and guards against regression.)
 | `integration` | `tb/top/commontrader_top_tb.sv` | **Full chip**, RGMII in → RGMII out, hand-built packets |
 | `replay` | `tb/top/commontrader_replay_tb.sv` | **Full chip** with real recorded market data |
 | `integration_crv` | `tb/top/commontrader_crv_tb.sv` | **Full chip, constrained random** — randomised traffic shape and timing, invariant checks |
+| `board_mirror` | `tb/top/commontrader_board_mirror_tb.sv` | **Full chip as synthesised** (no parameter overrides), fed the frames the SW sends; output decoded by the SW's own parser and compared with a golden file (section 4b) |
 
 The three that matter most, and why they are not redundant:
 
@@ -254,7 +272,8 @@ sw/data_pipeline/data/synthetic_mbo_stream.csv
    |  timestamp, message_type, order_id, side, price, size
    |
    |  per row:
-   |    'A' -> ITCH Add Order    (36 B)      'C' -> ITCH Order Delete (19 B)
+   |    'A' -> ITCH Add Order    (36 B)      'X' -> ITCH Order Cancel (23 B)
+   |    'C' -> ITCH Order Delete (19 B, legacy CSVs only)
    |    price * 10^4 -> uint32 (OUCH 5.0 has 4 implied decimals)
    |    order_id % N -> ITCH Stock Locate  (the CSV has NO symbol column)
    v
@@ -305,6 +324,78 @@ Two flags exist because the corresponding decisions are **not settled** — see
 - `--price-scale` — fixed-point multiplier, default `10^4`. At that scale the
   feed's maximum price leaves only 1.43x of uint32 headroom.
 
+Two more flags select a stream shape:
+
+- `--only-ticker SYM` — route every event to one ticker's Stock Locate.
+- `--sw-compat` — build the stream the way `make hardware-test` sends it: one
+  message per datagram, locate 1 (MSFT), the CSV order id as the ITCH reference,
+  a MoldUDP64 session of ten zero bytes and a sequence number counting from 1.
+  The ITCH timestamp is still 0 and there is no pacing.
+
+An `X` row becomes an ITCH Cancel for the CSV size. The reference book applies it
+the way the parser does: the remaining shares set the level quantity, and 0
+remaining removes the level. The script warns if two live orders would share a
+parser order-table slot (the low 10 bits of the reference).
+
+---
+
+## 4b. The board mirror: `sim/tools/` and `sim/board_mirror/`
+
+`board_mirror` runs `commontrader_top` exactly as synthesis builds it (default
+parameters, real reset timers) and drives it with the frames the software sends
+to the board (`make -C sw/engine run SCALE=1.0 ITCH_ADDR=192.168.0.1`). Both ends
+use the software's own code, compiled read-only from
+`sw/engine/network/src/protocol.cpp`:
+
+```
+sw/data_pipeline/data/synthetic_mbo_stream.bin
+   |  sim/tools/itch_dump.cpp: protocol::to_itch + to_moldudp64, one message
+   |  per datagram, locate 1, sequence from 1, SW pacing gaps (capped)
+   v
+sim/board_mirror/{frames,lens,gaps}.hex, meta.txt        (checked in)
+   |  board_mirror bench: RGMII in -> commontrader_top -> RGMII out
+   v
+sim/xsim_board_mirror/board_mirror_capture.txt          (one OUCH frame per line)
+   |  sim/tools/ouch_decode.cpp: FCS, IPv4, UDP :50001, then the SW's
+   |  ouch_frame_len + from_ouch, as OnlineSimulation::ouch_udp_loop does
+   v
+sim/board_mirror/golden.txt                              (checked in)
+```
+
+The bench decodes every frame itself as well, and M7 compares its decode with
+`golden.txt` line by line. A difference means the board would send something
+different, or the software would read it differently.
+
+**Pacing.** At `SCALE=1.0` the software waits seconds between records; the
+stimulus caps each gap at 50 µs (`--max-gap-us`). Two things depend on time:
+
+- The risk gateway's token bucket. After a capped gap the bench keeps idling
+  while the bucket is empty, up to the software's real gap, so no order is
+  refused that the board would accept (M5).
+- The alpha engine's `RATE_LIMIT`, compared on the 16-bit wrapping timestamp.
+  For gaps over 291 µs the board's outcome depends on where in the wrap an order
+  lands; the bench's is fixed by the simulated gaps. See
+  `docs/known_limitations.md`.
+
+**Tools.** `sim/tools/board_mirror.sh` builds both tools with g++ into
+`sim/obj_tools/` (gitignored) and runs them. Git Bash has no g++, so on Windows
+it goes through WSL; pick a distro that has g++ with `WSL_DISTRO`:
+
+```bash
+WSL_DISTRO=Ubuntu-24.04 ./sim/tools/board_mirror.sh stimulus   # rewrite the .hex files (60 records)
+./sim/run_all_tb.sh board_mirror                               # run the bench
+WSL_DISTRO=Ubuntu-24.04 ./sim/tools/board_mirror.sh check      # SW decode vs golden
+WSL_DISTRO=Ubuntu-24.04 ./sim/tools/board_mirror.sh golden     # accept the capture as the new golden
+```
+
+**When to regenerate.** After an intended change to what the chip sends (alpha
+strategy, risk limits, TX format), or to the wire protocol in `sw/`: run the
+bench (M7 fails), check the new orders are right, then `golden` and run again.
+`stimulus` only needs re-running if the input side changed (`protocol.cpp`'s ITCH
+encoder, the `.bin` file, or the options).
+
+The bench takes about 2-3 minutes: 22 ms of simulated reset, then the stream.
+
 ---
 
 ## 5. Writing a new bench
@@ -315,7 +406,9 @@ Two flags exist because the corresponding decisions are **not settled** — see
    $display("  <name>_tb : %0d checks, %0d failures", checks, errors);
    ```
 
-2. Add `sim/filelists/<bench>.f` listing its sources in compile order.
+2. Add `sim/filelists/<bench>.f` listing its sources in compile order. Add the
+   `tb/sva/<module>_sva.sv` file of every RTL module the bench includes, just
+   before the testbench line (the testbench stays last).
 3. Add one line to `BENCH_TOP` and one to `BENCH_ORDER` in `sim/benches.sh`.
 4. Optionally add a `sim/run_<bench>_tb.sh` wrapper (copy any existing one).
 
@@ -362,16 +455,111 @@ sign-extends anything `>= 0x80`. Write `crc ^ {24'h0, (frame_data[i] & 8'hFF)}`.
 
 ## 7. Constrained random
 
-`order_book_crv` currently uses `$urandom_range` with explicit constraint logic
-rather than SystemVerilog `rand` / `constraint` classes (being rewritten with SV
-rand/constraint classes). `$urandom_range` is reproducible from a seed.
+`order_book_crv` and `integration_crv` generate stimulus with SystemVerilog
+classes: `rand` fields, `constraint` blocks and `randomize()`. `+SEED` seeds the
+main process before any object is created, so a run is reproducible from the
+seed it prints.
 
-Seeds and transaction counts are plusargs; see
-[section 2](#2-running-tests-and-soaking-seeds) for the full table and soak
-recipes.
+**Shared code** is in `tb/common/`:
 
-The bench prints what the stimulus actually **reached** (new-level inserts,
-aggregations, tail evictions, full-book drops) as well as pass/fail, so a green
-run that never exercised the interesting paths is visible rather than reassuring.
-If you are running it under xsim only, the constraint blocks documented in the
-bench header translate directly to real `constraint` syntax.
+| File | Contents |
+|---|---|
+| `ct_tb_pkg.sv` | `ref_book` (reference price-level book), CRC-32, `check_egress_frame()` (decodes and checks one OUCH frame at the pins), `LOT_SIZE`, latency window |
+| `rgmii_tx_monitor.sv` | captures every frame at the RGMII TX pins into a queue |
+
+**Reference model.** `ref_book` is a sorted list per asset and side, written as
+find / insert / delete / truncate. It does not copy `order_book_array`'s
+comparator, so a bug in the RTL search cannot be copied into the model.
+`integration_crv` also models the parser's order-reference table.
+
+**Coverage.** Each bench has covergroups and fails if any required bin is empty,
+one check per coverpoint or cross:
+
+| Bench | Covergroup | Covers |
+|---|---|---|
+| `order_book_crv` | `cg_book` | message type, side, asset (incl. out of range), book depth before the update, level hit, outcome (new / aggregate / evict / drop / modify / delete), spacing (back-to-back / short / long), top-of-book change, and crosses of type with depth, level and spacing |
+| `integration_crv` | `cg_msg` | ITCH type, how an Execute/Cancel reduces the order (partial / exact / more than it has), side, asset, book depth, book outcome |
+| | `cg_pkt` | phase, error-frame type, messages per packet, inter-frame gap |
+
+Both benches also print what the stimulus **reached** (counts per outcome, per
+message type, per error type), so a green run that skipped the interesting paths
+is visible.
+
+**What `integration_crv` checks.** Top of book after every packet against the
+model, in all three phases, at the minimum inter-frame gap. Every egress frame
+is decoded at the pins: Ethernet, IPv4 with header checksum, UDP, every OUCH
+field, FCS, UserRefNum order and the latency field. It also checks the flow
+invariants, that phase C reached the drop path, and that at least one frame was
+checked. Error frames (bad FCS, bad UDP checksum, wrong port, IPv6 EtherType,
+TCP) carry messages; the ones the filters must drop are left out of the model,
+so a leaking filter fails the next top-of-book check.
+
+**Two features are off by default** because they fail on the current RTL:
+`+REPLACE_PCT` (L5 in `docs/known_limitations.md`) and `+STALE_REFS` (L6).
+
+**xsim 2025.2 limits found while writing these benches:**
+
+- A variable with a `dist` constraint loses its weights (draws uniformly) if it
+  also appears in any other constraint, a `solve ... before`, or an inline
+  `randomize() with`. The benches keep weighted fields in their own small
+  classes (`book_kind`, `msg_kind`, `pkt_kind`), randomise those first, and pass
+  the results to the dependent classes as plain values.
+- `insert()` / `delete(i)` on a queue of packed structs can leave a stale
+  element. `ref_book` rebuilds its list with `push_back` instead, and checks its
+  own ordering after every change.
+- `get_inst_coverage(covered, total)` crashed the simulator kernel on these
+  covergroups. The benches call the no-argument form, which returns a
+  percentage.
+- `repeat (int'(mem[i])) @(posedge clk);` (a cast of a memory element as the
+  repeat count) crashes xelab with a segmentation fault after static
+  elaboration. Assign the count to an `int` first (`board_mirror` does).
+
+---
+
+## 8. Assertions (SVA)
+
+Concurrent assertions live in `tb/sva/`, one file per RTL module. Each file holds
+a checker module and a `bind` statement at the bottom, so every instance of the
+module gets the checker with no RTL change. `synth.f` does not list them, so
+synthesis and timing never see them. A bench gets a module's checks by listing
+its `_sva.sv` file in `sim/filelists/<bench>.f` (before the testbench line);
+`vivado/create_sim_sets.tcl` adds the same files to the GUI simulation sets.
+
+| File | Checks |
+|---|---|
+| `cdc_fifo_sva.sv` | no write when full, no read when empty, each Gray pointer changes by at most one bit per clock |
+| `rx_mac_core_sva.sv` | `rx_error` only one cycle after `tlast` and only for one cycle; `tvalid` only in `STREAM_PAYLOAD`; `tlast` only with `tvalid` |
+| `cut_through_parser_sva.sv` | at least 21 cycles between `msg_done` pulses; resolve FSM in `R_IDLE` at every `msg_done`; `parser_error` one cycle, two cycles after `tlast` |
+| `order_book_array_sva.sv` | `s_axis_tvalid` only in `IDLE` (fires on L5 with `+REPLACE_PCT`); `book_busy` falls within 8 cycles; `tob_updated` only right after `STORE` and never while that book is busy |
+| `pre_trade_risk_gateway_sva.sv` | approved order exactly 5 cycles after its input, with the same tdata/tuser; `token_bucket` â‰¤ `RATE_TOKENS` |
+| `outbound_tx_generator_sva.sv` | `tready` low from accept until the last byte; one 77-byte frame per accepted trade with a single `tlast`; `tlast` only with `tvalid`; every frame starts from an accept |
+| `clk_rst_gen_sva.sv` | `phy_rst_n` releases only while `core_rst_n` is released; each domain reset releases on a rising edge of its own clock |
+
+**Reporting.** A failing assertion prints `[SVA-FAIL] <module>.<property>: ...`
+through `$error`. That does not change the bench's own `N checks, M failures`
+line, so `run_all_tb.sh` and `regression_crv.sh` count `[SVA-FAIL]` lines (and
+xsim's default `Assertion failed`) separately and fail the bench or seed on any.
+xsim's exit status stays 0 either way.
+
+**Covers.** xsim 2025.2 ignores `cover property` and `cover sequence` (warning
+XSIM 43-4127), so each checker counts its conditions in plain counters and
+prints `[SVA-COVER] <instance> <name> <hits>` from a `final` block. Zero hits is
+not a failure (a unit bench need not reach every condition); `run_all_tb.sh`
+shows how many covers were hit per bench. To list them:
+
+```
+grep '\[SVA-COVER\]' sim/logs/xsim/integration_crv.log
+```
+
+**xsim 2025.2 limits found while writing these:**
+
+- `default disable iff` is not supported (XSIM 43-3980). Every property has its
+  own `disable iff`.
+- `$past` / `$rose` outside a property (in an action block or an `always`
+  block) needs the clock passed explicitly: `$past(x, 1, 1, @(posedge clk))`
+  (XSIM 43-4463).
+- An elaboration-time `$error` in a generate block stops `xelab` with an error,
+  so a parameter check written that way turns into a BUILD/RUN ERROR.
+- In a `bind`, a port can be connected to an expression in the target's scope,
+  e.g. `.in_idle(state == IDLE)`. That is how the checkers see FSM states
+  without knowing the RTL's enum types.

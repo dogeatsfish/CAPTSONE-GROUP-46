@@ -23,7 +23,10 @@ module rx_mac_core
   // consumed silently (no tvalid, no tlast, no rx_error). Today the only
   // consumer is the IPv4/UDP market-data parser, so only 0x0800 is accepted.
   parameter bit         ETHERTYPE_FILTER_EN = 1'b1,
-  parameter logic [15:0] ETHERTYPE_ACCEPT   = 16'h0800
+  parameter logic [15:0] ETHERTYPE_ACCEPT   = 16'h0800,
+  // IDELAYE2 tap count (0-31, 78 ps/tap at the 200 MHz IDELAYCTRL reference)
+  // on rgmii_rxd / rgmii_rx_ctl. See "RX input delay" below. Synthesis only.
+  parameter int         RX_IDELAY_TAPS      = 8
 )
 (
   // --- RGMII from PHY (125 MHz domain) --------------------------------------
@@ -57,9 +60,63 @@ module rx_mac_core
   // tx_mac_core uses for its ODDR stage. Everything below the DDR stage is plain
   // RTL and is what the unit and integration testbenches exercise.
 `ifdef SYNTHESIS
+  //--------------------------------------------------------------------------
+  // RX input delay (TIMING, H1 run: RX input hold -1.00 ns).
+  //
+  // The IDDRs are clocked through BUFIO. At the slow corner that clock reaches
+  // the IDDR about 2.0 ns after the pad, while the data takes 1.3 ns, so the
+  // capture edge sits late in the JL2121's +-1.2 ns data window and hold fails;
+  // setup has +1.74 ns to spare. A fixed IDELAYE2 on every RX input moves the
+  // data later by the same amount on all five lines. RX_IDELAY_TAPS is chosen
+  // from STA so setup and hold slack are balanced (see the sweep in the H1
+  // notes); the IDELAYCTRL that calibrates the taps is in commontrader_top.
+  //
+  // The IDDR reset pins are tied off. The IDDR only samples the pins; every
+  // flop it feeds is reset by rgmii_rst_n, and a reset on R put a recovery arc
+  // between the BUFG and BUFIO clock trees (-0.07 ns in the H1 run).
+  //--------------------------------------------------------------------------
+  logic [4:0] rx_pin;    // {rx_ctl, rxd[3:0]} straight from the pads
+  logic [4:0] rx_dly;    // the same, after the IDELAYE2s
+  logic [3:0] rxd_dly;
+  logic       rx_ctl_dly;
+  assign rx_pin     = {rgmii_rx_ctl, rgmii_rxd};
+  assign rxd_dly    = rx_dly[3:0];
+  assign rx_ctl_dly = rx_dly[4];
+
+  localparam int RX_IDELAY_VALUE = (RX_IDELAY_TAPS < 0)  ? 0  :
+                                   (RX_IDELAY_TAPS > 31) ? 31 : RX_IDELAY_TAPS;
+
   genvar i;
   generate
-    // Input Data IDDR
+    for (i = 0; i < 5; i = i + 1) begin: RGMII_RX_IDELAY
+      IDELAYE2 #(
+        .IDELAY_TYPE           ("FIXED"),
+        .IDELAY_VALUE          (RX_IDELAY_VALUE),
+        .DELAY_SRC             ("IDATAIN"),
+        .HIGH_PERFORMANCE_MODE ("TRUE"),
+        .REFCLK_FREQUENCY      (200.0),
+        .SIGNAL_PATTERN        ("DATA"),
+        .CINVCTRL_SEL          ("FALSE"),
+        .PIPE_SEL              ("FALSE")
+      ) u_idelay (
+        .IDATAIN     (rx_pin[i]),
+        .DATAOUT     (rx_dly[i]),
+        .DATAIN      (1'b0),
+        .C           (1'b0),
+        .CE          (1'b0),
+        .INC         (1'b0),
+        .LD          (1'b0),
+        .LDPIPEEN    (1'b0),
+        .REGRST      (1'b0),
+        .CINVCTRL    (1'b0),
+        .CNTVALUEIN  (5'd0),
+        .CNTVALUEOUT ()
+      );
+    end
+  endgenerate
+
+  // Input Data IDDR
+  generate
     for (i = 0; i < 4; i = i + 1) begin: RGMII_RX_DATA
       IDDR #(
         .DDR_CLK_EDGE("SAME_EDGE_PIPELINED"),
@@ -70,28 +127,28 @@ module rx_mac_core
         .Q2(sdr_data[i+4]),
         // Input
         .C(rgmii_rx_clk_io),
-        .CE(1),
-        .D(rgmii_rxd[i]),
-        .R(~rgmii_rst_n),
-        .S(0)
+        .CE(1'b1),
+        .D(rxd_dly[i]),
+        .R(1'b0),
+        .S(1'b0)
       );
     end
-    // Control Signal IDDR
-    IDDR #(
-      .DDR_CLK_EDGE("SAME_EDGE_PIPELINED"),
-      .SRTYPE("ASYNC")
-    ) IDDR_CTRL (
-      // Output
-      .Q1(sdr_data_valid),
-      .Q2(sdr_error),
-      // Input
-      .C(rgmii_rx_clk_io),
-      .CE(1),
-      .D(rgmii_rx_ctl),
-      .R(~rgmii_rst_n),
-      .S(0)
-    );
   endgenerate
+  // Control Signal IDDR
+  IDDR #(
+    .DDR_CLK_EDGE("SAME_EDGE_PIPELINED"),
+    .SRTYPE("ASYNC")
+  ) IDDR_CTRL (
+    // Output
+    .Q1(sdr_data_valid),
+    .Q2(sdr_error),
+    // Input
+    .C(rgmii_rx_clk_io),
+    .CE(1'b1),
+    .D(rx_ctl_dly),
+    .R(1'b0),
+    .S(1'b0)
+  );
 
 `else
   //--------------------------------------------------------------------------

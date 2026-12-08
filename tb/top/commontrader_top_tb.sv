@@ -537,8 +537,8 @@ module commontrader_top_tb
     $display("\n[T5] FS-12 latency telemetry");
     //------------------------------------------------------------------------
     latency = {txf[TELEM_OFF], txf[TELEM_OFF+1]};
-    $display("  measured latency = %0d ticks (%0d ns @ 4 ns/tick)",
-             latency, latency * 4);
+    $display("  measured latency = %0d ticks (%0.1f ns @ %0.3f ns/tick)",
+             latency, real'(latency) * CORE_PERIOD_NS, CORE_PERIOD_NS);
     // Parser stamp to TX Gen accept. Must be non-zero (they are separated by
     // the book, alpha and risk stages) and far below the 16-bit wrap.
     check_int("T5 latency non-zero",       int'(latency > 16'd0),     1);

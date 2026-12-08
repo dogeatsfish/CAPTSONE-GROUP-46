@@ -19,35 +19,35 @@
 package ct_pkg;
 
   // --- Clocking -------------------------------------------------------------
-  parameter int CORE_CLK_HZ      = 225_000_000;  // 225 MHz core domain (MMCM)
-  parameter int PHY_CLK_HZ       = 125_000_000;  // 125 MHz RGMII domain
-  parameter real CORE_PERIOD_NS  = 4.444;        // 1 / 225 MHz
+  localparam int CORE_CLK_HZ      = 225_000_000;  // 225 MHz core domain (MMCM)
+  localparam int PHY_CLK_HZ       = 125_000_000;  // 125 MHz RGMII domain
+  localparam real CORE_PERIOD_NS  = 4.444;        // 1 / 225 MHz
 
   // --- Market structure -----------------------------------------------------
-  parameter int NUM_ASSETS       = 5;            // max concurrent active order books
-  parameter logic [63:0] INITIAL_CASH      = 64'd10_000_000;           // initial cash in portfolio
-  parameter int NUM_LEVELS       = 16;           // price levels per side
-  parameter int NUM_LIVE_ORDERS  = 1024;         // Order Reference Table depth
+  localparam int NUM_ASSETS       = 5;            // max concurrent active order books
+  localparam logic [63:0] INITIAL_CASH      = 64'd10_000_000;           // initial cash in portfolio
+  localparam int NUM_LEVELS       = 16;           // price levels per side
+  localparam int NUM_LIVE_ORDERS  = 1024;         // Order Reference Table depth
 
   // --- Field widths ---------------------------------------------------------
-  parameter int SYMBOL_W         = 8;            // asset index (indexes NUM_ASSETS)
-  parameter int PRICE_W          = 32;
-  parameter int QTY_W            = 32;
-  parameter int SIDE_W           = 1;            // 0 = bid, 1 = ask
-  parameter int TYPE_W           = 2;            // add / modify / delete
-  parameter int TIMESTAMP_W      = 16;           // latency delta, 4.444 ns/tick, ~291 us range
-  parameter int TICKER_W         = 64;           // 8 ASCII chars, space-padded (OUCH)
-  parameter int USERREF_W        = 32;           // OUCH UserRefNum
+  localparam int SYMBOL_W         = 8;            // asset index (indexes NUM_ASSETS)
+  localparam int PRICE_W          = 32;
+  localparam int QTY_W            = 32;
+  localparam int SIDE_W           = 1;            // 0 = bid, 1 = ask
+  localparam int TYPE_W           = 2;            // add / modify / delete
+  localparam int TIMESTAMP_W      = 16;           // latency delta, 4.444 ns/tick, ~291 us range
+  localparam int TICKER_W         = 64;           // 8 ASCII chars, space-padded (OUCH)
+  localparam int USERREF_W        = 32;           // OUCH UserRefNum
 
   // --- Derived --------------------------------------------------------------
-  parameter int LEVEL_W          = PRICE_W + QTY_W;               // 64
-  parameter int ASSET_IDX_W      = $clog2(NUM_ASSETS);            // 3
-  parameter int LEVEL_IDX_W      = $clog2(NUM_LEVELS);            // 4
-  parameter int DEPTH_ADDR_W     = ASSET_IDX_W + SIDE_W + LEVEL_IDX_W; // 8
+  localparam int LEVEL_W          = PRICE_W + QTY_W;               // 64
+  localparam int ASSET_IDX_W      = $clog2(NUM_ASSETS);            // 3
+  localparam int LEVEL_IDX_W      = $clog2(NUM_LEVELS);            // 4
+  localparam int DEPTH_ADDR_W     = ASSET_IDX_W + SIDE_W + LEVEL_IDX_W; // 8
 
   // --- Side encoding --------------------------------------------------------
-  parameter logic SIDE_BID = 1'b0;
-  parameter logic SIDE_ASK = 1'b1;
+  localparam logic SIDE_BID = 1'b0;
+  localparam logic SIDE_ASK = 1'b1;
 
   // --- Book update message type ---------------------------------------------
   typedef enum logic [TYPE_W-1:0] {
@@ -79,7 +79,7 @@ package ct_pkg;
     logic [SYMBOL_W-1:0]    symbol_id;   // [7:0]
   } book_update_t;
 
-  parameter int BOOK_UPDATE_W = $bits(book_update_t);   // 91
+  localparam int BOOK_UPDATE_W = $bits(book_update_t);   // 91
 
   //----------------------------------------------------------------------------
   // Order Reference Table entry (internal to Cut-through Stream Parser)
@@ -94,8 +94,8 @@ package ct_pkg;
     logic [QTY_W-1:0]       shares;      // [31:0]
   } ref_entry_t;
 
-  parameter int REF_ENTRY_W = $bits(ref_entry_t);       // 74
-  parameter int REF_ADDR_W  = $clog2(NUM_LIVE_ORDERS);  // 10
+  localparam int REF_ENTRY_W = $bits(ref_entry_t);       // 74
+  localparam int REF_ADDR_W  = $clog2(NUM_LIVE_ORDERS);  // 10
 
   //----------------------------------------------------------------------------
   // Order Book depth level (one BRAM word)
@@ -117,11 +117,11 @@ package ct_pkg;
     logic [PRICE_W-1:0]     price;       // [31:0]
   } trade_t;
 
-  parameter int TRADE_W = $bits(trade_t);   // 144
+  localparam int TRADE_W = $bits(trade_t);   // 144
 
   // Trade direction rides on AXI tuser
-  parameter logic DIR_SELL = 1'b0;
-  parameter logic DIR_BUY  = 1'b1;
+  localparam logic DIR_SELL = 1'b0;
+  localparam logic DIR_BUY  = 1'b1;
 
   //----------------------------------------------------------------------------
   // Portfolio State Tracking

@@ -24,7 +24,7 @@ module portfolio_state_tb
     .m_portfolio_state(m_portfolio_state)
   );
 
-  always #2 core_clk = ~core_clk; // 250 MHz
+  always #(CORE_PERIOD_NS/2.0) core_clk = ~core_clk; // 225 MHz
 
   trade_t t;
   

@@ -13,4 +13,13 @@ rtl/portfolio_state/portfolio_state.sv
 rtl/tx_gen/outbound_tx_generator.sv
 rtl/ip/tx_mac/tx_mac_core.sv
 rtl/top/commontrader_top.sv
+tb/common/ct_tb_pkg.sv
+tb/common/rgmii_tx_monitor.sv
+tb/sva/cdc_fifo_sva.sv
+tb/sva/rx_mac_core_sva.sv
+tb/sva/cut_through_parser_sva.sv
+tb/sva/order_book_array_sva.sv
+tb/sva/pre_trade_risk_gateway_sva.sv
+tb/sva/outbound_tx_generator_sva.sv
+tb/sva/clk_rst_gen_sva.sv
 tb/top/commontrader_replay_tb.sv

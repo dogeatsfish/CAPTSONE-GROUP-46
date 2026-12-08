@@ -2,8 +2,8 @@
 // axis_cdc_fifo_tb  -  unit testbench for rtl/ip/cdc_fifo/axis_cdc_fifo.sv
 //
 // Exercises the FIFO in BOTH directions it is used in the design:
-//   RX crossing:  125 MHz write -> 250 MHz read  (slow to fast)
-//   TX crossing:  250 MHz write -> 125 MHz read  (fast to slow)
+//   RX crossing:  125 MHz write -> 225 MHz read  (slow to fast)
+//   TX crossing:  225 MHz write -> 125 MHz read  (fast to slow)
 //
 // Both instances run from the same stimulus. The fast->slow instance is the
 // interesting one: the writer outruns the reader, so it MUST assert
@@ -24,15 +24,18 @@
 
 `timescale 1ns/1ps
 
-module axis_cdc_fifo_tb;
+module axis_cdc_fifo_tb
+  import ct_pkg::*;
+;
 
   localparam int ADDR_W    = 4;          // 16-entry FIFO
   localparam int DEPTH     = 1 << ADDR_W;
   localparam int AF_THRESH = 8;          // almost_full when < 8 entries free
 
-  // 125 MHz = 8 ns, 250 MHz = 4 ns. Skewed slightly so edges are not aligned.
+  // RGMII clock 125 MHz = 8 ns; core clock 225 MHz = CORE_PERIOD_NS (4.444 ns).
+  // 8 / 4.444 is not an integer, so the edges drift against each other.
   localparam real P_SLOW = 8.0;
-  localparam real P_FAST = 4.0;
+  localparam real P_FAST = CORE_PERIOD_NS;
 
   //--------------------------------------------------------------------------
   // Clocks / reset

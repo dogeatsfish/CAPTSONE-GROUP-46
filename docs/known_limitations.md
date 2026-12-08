@@ -179,3 +179,131 @@ boundary and never reaches the cut-through ingress path.
 
 **Pinned by** `commontrader_crv_tb`, check **C2**, which asserts the drop path is
 actually exercised (3–6 drops per run).
+
+---
+
+## L5 — ITCH Replace (`U`) loses its new order at system level
+
+**Severity: high once the feed sends Replace.** The in-house simulator sends only
+`A` and `X` today, so the board demo does not hit it.
+
+### What happens
+
+`cut_through_parser.sv` turns a Replace into two book updates on **consecutive
+cycles**: `R_EMIT1` emits a DELETE of the old price level, and `R_EMIT2` emits an
+ADD of the new one on the next cycle. `order_book_array.sv` only accepts an update
+in `IDLE` and holds `s_axis_tready` at 1, so the ADD arrives while the book is in
+`LOAD` and is dropped without any error. The parser has already written the new
+reference into its order table, so later Execute/Cancel/Delete messages for that
+order resolve to a level the book never received.
+
+Result: after a Replace, the old level is gone and the new level never appears.
+Reproduced through the whole chip: Add 100 @ 2000 on asset 0, then Replace to
+77 @ 2350. The best bid reads `0 × 0` afterwards instead of `2350 × 77`.
+
+`cut_through_parser_tb` P2 passes because it drives the parser alone and records
+both beats. Nothing downstream was checked.
+
+### Fixing it
+
+Either the parser waits for the book to return to `IDLE` before `R_EMIT2` (the
+book is busy for 7 cycles, and Replace is 35 bytes, so the 21-cycle message budget
+still holds), or the book gets a one-entry skid buffer. Both touch timing-critical
+cones and need a synth run.
+
+### Pinned by
+
+`commontrader_crv_tb` with `+REPLACE_PCT=<weight>`. It is off by default so the
+regression stays green. Any non-zero weight fails P1 on the current RTL.
+
+---
+
+## L6 — Modify or delete of a price that is not in the book corrupts a live level
+
+**Severity: medium.** It needs a book deeper than 16 levels, or two orders at one
+price. The current feed keeps at most two live orders, so the board demo does
+not hit it.
+
+### What happens
+
+`order_book_array.sv` searches for "first exact price match, else the first level
+the new price out-ranks". For an ADD that is the insertion point. MODIFY and
+DELETE use the same search and treat that insertion point as the hit, so if the
+price is not in the book:
+
+- MODIFY overwrites the price and quantity of whatever level sits at the
+  insertion point;
+- DELETE removes that level and shifts the rest up.
+
+The parser emits MODIFY/DELETE for any order its reference table still holds, and
+it does not know about the book's depth. Two real cases reach this:
+
+1. **Evicted orders.** An order is pushed past level 16 by better prices, so the
+   book drops its level. When that order is later executed or cancelled, the
+   parser still emits the update and a live level gets clobbered.
+2. **Aggregated levels.** Two orders at one price share a level. Execute/Cancel
+   send the order's remaining shares as an *absolute* level quantity (parser
+   header, LEVEL SEMANTICS), which overwrites the other order's share. Deleting
+   one of the two orders removes the whole level.
+
+### Fixing it
+
+For case 1, MODIFY/DELETE with no exact match should do nothing. That is a
+qualifier on the existing `cmp_exact` path. Case 2 needs per-level order counts
+or order-level storage, which is a bigger change.
+
+### Pinned by
+
+`commontrader_crv_tb` with `+STALE_REFS=1`. The bench then also targets orders
+whose level was evicted, and the model expects a no-op, so the run fails on the
+current RTL. The default bench never targets those orders and never puts two
+orders on one price. `order_book_crv_tb` likewise only modifies or deletes live
+prices.
+
+---
+
+## L7 — Risk Gateway token bucket breaks at `RATE_TOKENS` ≥ 32
+
+**Severity: low at the board default (16), but it silently invalidates any test
+that raises the depth.**
+
+### What happens
+
+In `pre_trade_risk_gateway.sv`, `token_bucket` is sized from `RATE_TOKENS`, but
+the update arithmetic is fixed-width: `next_bucket` is 7-bit signed, the cap is
+compared as `7'(RATE_TOKENS)`, and the result is written back as
+`next_bucket[4:0]`. Five bits hold at most 31.
+
+Measured in a gateway-only sim: 2,000 orders, one every 4 cycles (8,000 cycles),
+with two refill settings:
+
+| `RATE_TOKENS` | Approved, no refill in the window | Approved, `RATE_PERIOD` = 100 (80 refills) | Correct result with refills |
+|---|---|---|---|
+| 16 | 16 | 96 | 96 |
+| 29 | 29 | 109 | 109 |
+| 31 | 31 | 111 | 111 |
+| 32 | 0 | 80 | 112 |
+| 64 | 0 | 80 | 144 |
+| 1000 | 0 | 1,977 | 1,080 |
+
+Up to 31 the bucket is exact. At 32 and above the result depends on the low bits
+of `RATE_TOKENS`: 32 and 64 lose the whole burst allowance and pass only one
+order per refill, and 1000 passes nothing without refills but almost everything
+with frequent ones. The cap compare reads `7'(1000)` = −24, so any refill
+saturates the bucket back to 1000.
+
+`commontrader_replay_tb` sets `RISK_RATE_TOKENS(1000)` with `RISK_RATE_PERIOD(25_000)`
+(one refill per ~111 µs) to switch the limiter off. In practice it does not
+switch it off, and the bench's order count depends on where the refills fall.
+
+### Fixing it
+
+Size `next_bucket` and the write-back from `$clog2(RATE_TOKENS)`, or add an
+elaboration-time assertion that `RATE_TOKENS <= 31`. The arithmetic sits in a
+cone that has been on the timing report before (see the ROUND 11 note in the
+gateway), so widen it only as far as needed.
+
+### Pinned by
+
+Not pinned by a regression check yet. A `risk_gateway_tb` case with
+`RATE_TOKENS = 32` would fail today.

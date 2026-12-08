@@ -35,6 +35,10 @@ module commontrader_top
   // any other host. Broadcast (FF:FF:FF:FF:FF:FF) is useful for a board test
   // but is not a default: every host on the segment would receive the orders.
   parameter logic [47:0] DST_MAC  = 48'h8C_51_09_20_8A_75,
+  // IDELAYE2 tap count on the five RGMII RX inputs (78 ps per tap with the
+  // 200 MHz IDELAYCTRL reference). Sets where the IDDR samples inside the RX
+  // data eye; chosen from STA (see rx_mac_core). Hardware only, no effect in sim.
+  parameter int          RX_IDELAY_TAPS = 8,
   // SIMULATION ONLY. 1 = microsecond-scale reset and kill-switch timers
   // (debounce 5 us, PHY reset 10 us, RX clock stable 1 us, lock timeout 1 us,
   // kill debounce 5 us) so system benches reach traffic quickly. Ignored when
@@ -107,10 +111,34 @@ module commontrader_top
   logic board_clk;
 
 `ifdef SYNTHESIS
+  logic board_clk_ibuf;
   IBUFGDS u_ibufg_sys_clk (
     .I  (sys_clk_p),
     .IB (sys_clk_n),
-    .O  (board_clk)
+    .O  (board_clk_ibuf)
+  );
+  // Explicit global buffer: board_clk is also the IDELAYCTRL reference clock,
+  // which must come from a BUFG (Vivado used to insert this one by itself).
+  BUFG u_bufg_board (.I(board_clk_ibuf), .O(board_clk));
+
+  //--------------------------------------------------------------------------
+  // IDELAYCTRL for the RGMII RX input delays (rx_mac_core). It calibrates the
+  // IDELAYE2 taps against the 200 MHz board clock. RST must be pulsed once the
+  // reference is running (>= 52 ns, DS181): a power-on counter holds it for 63
+  // board_clk cycles (315 ns) after configuration. RDY is not needed in FIXED
+  // mode: the first RX frame arrives milliseconds later (PHY reset alone is
+  // 10 ms), long after calibration.
+  //--------------------------------------------------------------------------
+  logic [5:0] idelayctrl_rst_cnt = '0;
+  logic       idelayctrl_rst     = 1'b1;
+  always_ff @(posedge board_clk) begin
+    if (idelayctrl_rst_cnt != '1) idelayctrl_rst_cnt <= idelayctrl_rst_cnt + 1'b1;
+    idelayctrl_rst <= (idelayctrl_rst_cnt != '1);
+  end
+  IDELAYCTRL u_idelayctrl (
+    .REFCLK (board_clk),
+    .RST    (idelayctrl_rst),
+    .RDY    ()
   );
 `else
   assign board_clk = sys_clk_p;
@@ -210,7 +238,9 @@ module commontrader_top
   logic [7:0] mac_tdata;
   logic       mac_tvalid, mac_tlast;
 
-  rx_mac_core u_rx_mac (
+  rx_mac_core #(
+    .RX_IDELAY_TAPS (RX_IDELAY_TAPS)
+  ) u_rx_mac (
     .rgmii_rx_clk_io(rgmii_rx_clk_io),
     .rgmii_rx_clk  (rgmii_rx_clk_bufg),
     .rgmii_rst_n   (phy_rst_n),
@@ -245,6 +275,7 @@ module commontrader_top
     .s_axis_tvalid  (mac_tvalid),
     .s_axis_tlast   (mac_tlast),
     .s_axis_tready  (rx_fifo_wr_ready),
+    .s_axis_almost_full (),   // unused here (Synth 8-7071)
 
     .m_axis_aclk    (core_clk),
     .m_axis_aresetn (core_rst_n),

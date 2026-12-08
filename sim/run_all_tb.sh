@@ -25,7 +25,8 @@
 #   <name> : <N> checks, <M> failures
 # and this script keys off that. A bench that builds and runs but prints no
 # summary line is treated as a FAILURE, not a pass -- otherwise a silently
-# broken bench would look green.
+# broken bench would look green. Any SVA failure in the log ("[SVA-FAIL]",
+# from the bind files in tb/sva/) also fails the bench.
 #==============================================================================
 set -uo pipefail
 
@@ -109,15 +110,28 @@ for name in "${RUN_LIST[@]}"; do
 
   c=$(awk '{print $1}' <<<"$summary")
   f=$(awk '{print $3}' <<<"$summary")
+
+  # SVA (tb/sva/, bound from the filelists). A failing assertion prints
+  # "[SVA-FAIL]" (or xsim's default "Assertion failed" for a property without
+  # an action block) but does not change the bench's own summary line, so it
+  # is counted here and fails the bench. Covers print
+  # "[SVA-COVER] <scope> <name> <hits>"; the status shows how many were hit.
+  sva_f=$(grep -cE '\[SVA-FAIL\]|Assertion failed' "$log")
+  cov_n=$(grep -c '\[SVA-COVER\]' "$log")
+  cov_hit=$(awk '/\[SVA-COVER\]/ && $NF > 0 { n++ } END { print n + 0 }' "$log")
+  f=$((f + sva_f))
   total_checks=$((total_checks + c))
   total_fails=$((total_fails + f))
+  note=""
+  [[ $cov_n -gt 0 ]] && note="  (SVA covers ${cov_hit}/${cov_n} hit)"
 
   if [[ "$f" -eq 0 ]]; then
-    printf '%-28s %10s %8s   %s\n' "$name" "$c" "$f" "PASS"
+    printf '%-28s %10s %8s   %s\n' "$name" "$c" "$f" "PASS${note}"
   else
-    printf '%-28s %10s %8s   %s\n' "$name" "$c" "$f" "FAIL"
+    [[ $sva_f -gt 0 ]] && note="  (${sva_f} SVA failures)"
+    printf '%-28s %10s %8s   %s\n' "$name" "$c" "$f" "FAIL${note}"
     failed_benches+=("$name")
-    [[ $QUIET -eq 0 ]] && grep -E '\[FAIL\]' "$log" | head -20 | sed 's/^/    /'
+    [[ $QUIET -eq 0 ]] && grep -E '\[FAIL\]|\[SVA-FAIL\]|Assertion failed' "$log" | head -20 | sed 's/^/    /'
   fi
 done
 

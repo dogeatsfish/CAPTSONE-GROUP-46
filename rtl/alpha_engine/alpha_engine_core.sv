@@ -324,8 +324,13 @@ module alpha_engine_core
   logic [PRICE_W-1:0]      s2_bid_price, s2_ask_price;
   logic [QTY_W-1:0]        s2_bid_qty,   s2_ask_qty;
   logic [TIMESTAMP_W-1:0]  s2_ts;
-  logic signed [63:0]      s2_cash;
-  logic [TIMESTAMP_W-1:0]  s2_last_trade_ts;
+  // Registered S3 issue conditions (TIMING, H1 run, -1.82 ns). S3 used to
+  // evaluate `s2_cash > 0` (a 64-bit signed compare, 8 CARRY4) and the 16-bit
+  // `s2_ts - s2_last_trade_ts > RATE_LIMIT` in front of the trade-register
+  // clock enables. Both operands are S1 registers, so the results are computed
+  // here, one stage early, exactly like s2_ask_nz/s2_bid_nz below.
+  logic                    s2_cash_pos;   // available_cash > 0
+  logic                    s2_rate_ok;    // time since this asset's last trade > RATE_LIMIT
 
   // Registered "this side has liquidity" flags (TIMING -- ROUND 18).
   //
@@ -374,8 +379,8 @@ module alpha_engine_core
       s2_bid_price <= '0;  s2_ask_price <= '0;
       s2_bid_qty   <= '0;  s2_ask_qty   <= '0;  s2_ts <= '0;
       s2_ask_nz    <= 1'b0;  s2_bid_nz  <= 1'b0;
-      s2_cash      <= '0;
-      s2_last_trade_ts <= '0;
+      s2_cash_pos  <= 1'b0;
+      s2_rate_ok   <= 1'b0;
       for (int i = 0; i < NUM_ASSETS; i++) begin
         ema_avg[i]    <= '0;
         ema_primed[i] <= 1'b0;
@@ -407,8 +412,8 @@ module alpha_engine_core
         s2_bid_price <= s1_bid_price;  s2_ask_price <= s1_ask_price;
         s2_bid_qty   <= s1_bid_qty;    s2_ask_qty   <= s1_ask_qty;
         s2_ts        <= s1_ts;
-        s2_cash      <= s1_cash;
-        s2_last_trade_ts <= s1_last_trade_ts;
+        s2_cash_pos  <= (s1_cash > 0);
+        s2_rate_ok   <= ((s1_ts - s1_last_trade_ts) > TIMESTAMP_W'(RATE_LIMIT));
 
         //-- Liquidity flags for S3's issue decision (TIMING -- ROUND 18).
         //   Registered here so the trade clock-enables see a register, not the
@@ -440,7 +445,7 @@ module alpha_engine_core
       m_axis_order_tvalid <= 1'b0;          // single-cycle strobe
 
       if (s2_valid) begin
-        automatic logic        do_buy, do_sell, issue, rate_ok;
+        automatic logic        do_buy, do_sell, issue;
         automatic logic [QTY_W-1:0] avail, qty;
 
         //-- Strategy 1 accumulator write-back (single add, registered ops) ---
@@ -472,8 +477,9 @@ module alpha_engine_core
         // 
         //   For buys, we also require available_cash > 0.
         //   For all orders, we require the time since the last trade to exceed RATE_LIMIT.
-        rate_ok = (s2_ts - s2_last_trade_ts) > TIMESTAMP_W'(RATE_LIMIT);
-        issue = do_buy ? (s2_ask_nz && (s2_cash > 0) && rate_ok) : (do_sell && s2_bid_nz && rate_ok);
+        //   Both are registered in S2 (s2_cash_pos, s2_rate_ok), so this is
+        //   one LUT over six S2 flops.
+        issue = do_buy ? (s2_ask_nz && s2_cash_pos && s2_rate_ok) : (do_sell && s2_bid_nz && s2_rate_ok);
 
         if (issue) begin
           trade.price     <= do_buy ? s2_ask_price : s2_bid_price;

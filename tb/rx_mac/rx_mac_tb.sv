@@ -28,6 +28,7 @@ module tb_rx_mac_core();
     // Device Under Test (DUT)
     // =========================================================================
     rx_mac_core dut (
+        .rgmii_rx_clk_io (rgmii_rx_clk),   // only used by the IDDRs under SYNTHESIS
         .rgmii_rx_clk (rgmii_rx_clk),
         .rgmii_rst_n  (rgmii_rst_n),
         .rgmii_rxd    (rgmii_rxd),
@@ -78,46 +79,40 @@ module tb_rx_mac_core();
     int         cyc;
     int         tlast_cyc;
     int         error_cyc;
+    int         tlast_idx;        // rx_idx after the byte that carried tlast
+    int         first_tlast_cyc;  // cycle of the first tlast since arming
 
     initial begin
-        rx_idx     = 0;
-        rx_tlast_n = 0;
-        rx_error_n = 0;
-        cyc        = 0;
-        tlast_cyc  = -100;
-        error_cyc  = -200;
+        rx_idx          = 0;
+        rx_tlast_n      = 0;
+        rx_error_n      = 0;
+        cyc             = 0;
+        tlast_cyc       = -100;
+        error_cyc       = -200;
+        tlast_idx       = -1;
+        first_tlast_cyc = -100;
     end
 
     // Zero the recorder at the start of a scenario.
     task automatic arm_recorder();
-        rx_idx     = 0;
-        rx_tlast_n = 0;
-        rx_error_n = 0;
-        tlast_cyc  = -100;
-        error_cyc  = -200;
+        rx_idx          = 0;
+        rx_tlast_n      = 0;
+        rx_error_n      = 0;
+        tlast_cyc       = -100;
+        error_cyc       = -200;
+        tlast_idx       = -1;
+        first_tlast_cyc = -100;
     endtask
 
-    // PURE RECORDER. Two deliberate structural choices, both about portability:
+    // PURE RECORDER. A clocked `always` block that only ever WRITES scoreboard
+    // state and never reads anything the test process owns: record here,
+    // compare in send_frame.
     //
-    //   1. A clocked `always` block, not `initial ... forever`. Under --timing
-    //      an initial/forever monitor becomes a coroutine whose scoreboard
-    //      writes were not reliably observed by the test process unless
-    //      waveform tracing happened to keep the signals alive -- a bench whose
-    //      result depends on --trace is a race, and it would resolve
-    //      differently again under xsim. An `always` block is a first-class
-    //      scheduled process in every simulator.
-    //
-    //   2. It only ever WRITES scoreboard state, never reads anything the test
-    //      process owns. Data flow stays one-way: record here, compare in
-    //      send_frame.
-    //
-    // Sampling is on the NEGEDGE, mid-cycle. m_axis_tvalid / tlast / rx_error
-    // are all combinational off flopped state, and reading them exactly ON the
-    // rising edge is a race -- you get the pre-edge or post-edge value
-    // depending on how the simulator orders the combinational settle. That is
-    // what made tlast and rx_error (both single-cycle pulses) read as 0 here.
-    // Half a cycle later everything is settled, in any simulator, and it needs
-    // no #delay so there is no timescale dependence either.
+    // Sampling is on the NEGEDGE, mid-cycle. m_axis_tvalid / tlast / tdata are
+    // combinational off flopped state, and rx_error is a flop; reading any of
+    // them exactly ON the rising edge races the edge that updates them. Half a
+    // cycle later everything is settled, with no #delay and so no timescale
+    // dependence.
     always @(negedge rgmii_rx_clk) begin
         cyc++;
         if (rx_error) begin
@@ -130,6 +125,8 @@ module tb_rx_mac_core();
             if (m_axis_tlast) begin
                 rx_tlast_n++;
                 tlast_cyc = cyc;
+                tlast_idx = rx_idx;
+                if (rx_tlast_n == 1) first_tlast_cyc = cyc;
             end
         end
     end
@@ -141,11 +138,10 @@ module tb_rx_mac_core();
     // Drive a single byte over the RGMII DDR interface.
     //
     // Each nibble is placed in the MIDDLE of its half period with a blocking
-    // assignment. Driving with a non-blocking assignment ON the clock edge
-    // races the DUT's capture flops -- whether they see the old or the new
-    // value depends on the simulator's NBA ordering, and the --timing
-    // scheduler resolves it the opposite way to xsim. The nibbles then land
-    // half a byte out of phase and every frame decodes to garbage.
+    // assignment. Driving ON the clock edge races the DUT's capture flops:
+    // whether they see the old or the new value depends on event ordering, and
+    // if it goes the wrong way the nibbles land half a byte out of phase and
+    // every frame decodes to garbage.
     task automatic send_byte(input logic [7:0] data, input logic err = 0);
         // Lower nibble, sampled by the DUT on the rising edge
         @(negedge rgmii_rx_clk);
@@ -211,13 +207,16 @@ module tb_rx_mac_core();
     //                 (-1 = none)
     //   trunc_bytes   send only this many header/payload bytes and no FCS
     //                 (-1 = whole frame); used for runts and aborted frames
+    //   rxer_pre      index into preamble+SFD of a byte to send with RXER=1
+    //                 (-1 = none; preamble_length = the SFD)
     task automatic tx_frame(
         input byte          payload[],
         input logic [15:0]  ethertype       = 16'h0800,
         input bit           corrupt_crc     = 0,
         input int           preamble_length = 7,
         input int           rxer_byte       = -1,
-        input int           trunc_bytes     = -1
+        input int           trunc_bytes     = -1,
+        input int           rxer_pre        = -1
     );
         byte frame_data[];
         int frame_len;
@@ -246,10 +245,10 @@ module tb_rx_mac_core();
         n_send = (trunc_bytes >= 0 && trunc_bytes < frame_len) ? trunc_bytes : frame_len;
 
         // 1. Preamble (Variable length)
-        for(int i = 0; i < preamble_length; i++) send_byte(8'h55);
+        for(int i = 0; i < preamble_length; i++) send_byte(8'h55, (i == rxer_pre));
 
         // 2. Start Frame Delimiter (SFD)
-        send_byte(8'hD5);
+        send_byte(8'hD5, (rxer_pre == preamble_length));
 
         // 3. Header + Payload
         for(int i = 0; i < n_send; i++) send_byte(frame_data[i], (i == rxer_byte));
@@ -271,11 +270,14 @@ module tb_rx_mac_core();
         input bit           corrupt_crc     = 0,
         input int           preamble_length = 7,
         input logic [15:0]  ethertype       = 16'h0800,
-        input int           rxer_byte       = -1
+        input int           rxer_byte       = -1,
+        input int           rxer_pre        = -1
     );
         int mismatches;
         bit expect_err;
 
+        // RXER only counts once the frame is past the SFD (rx_mac_core
+        // in_frame); RXER on a preamble or SFD byte is ignored.
         expect_err = corrupt_crc || (rxer_byte >= 0);
 
         // Arm the recorder. The DUT must hand up exactly this payload, with the
@@ -284,7 +286,7 @@ module tb_rx_mac_core();
         arm_recorder();
 
         $display("\n[%0t ns] --- Starting Frame Transmission ---", $time);
-        tx_frame(payload, ethertype, corrupt_crc, preamble_length, rxer_byte);
+        tx_frame(payload, ethertype, corrupt_crc, preamble_length, rxer_byte, -1, rxer_pre);
 
         // End of packet (return to idle), then let the DDR pipeline and the
         // sliding window flush.
@@ -301,6 +303,8 @@ module tb_rx_mac_core();
                   mismatches, 0);
         check_int($sformatf("F%0d tlast asserted exactly once", frame_num),
                   rx_tlast_n, 1);
+        check_int($sformatf("F%0d tlast on the last payload byte", frame_num),
+                  tlast_idx, payload.size());
         // Exactly one pulse for a bad frame, none for a good one.
         check_int($sformatf("F%0d rx_error pulse count", frame_num),
                   rx_error_n, int'(expect_err));
@@ -316,11 +320,12 @@ module tb_rx_mac_core();
         input byte          payload[],
         input logic [15:0]  ethertype   = 16'h0800,
         input bit           corrupt_crc = 0,
-        input int           trunc_bytes = -1
+        input int           trunc_bytes = -1,
+        input int           rxer_byte   = -1
     );
         arm_recorder();
         $display("\n[%0t ns] --- %s ---", $time, name);
-        tx_frame(payload, ethertype, corrupt_crc, 7, -1, trunc_bytes);
+        tx_frame(payload, ethertype, corrupt_crc, 7, rxer_byte, trunc_bytes);
         send_idle(12);
         repeat(4) @(posedge rgmii_rx_clk);
         check_int({name, ": no tvalid"},   rx_idx,     0);
@@ -447,6 +452,67 @@ module tb_rx_mac_core();
         check_int("T-f no rx_error after reset",      rx_error_n, 0);
         send_frame(payload_2, 0, 7);
         send_frame(payload_3, 1, 7);   // and the error path still works
+
+        // T-h: frames that end inside the 19-byte strip window (14 header bytes
+        // plus the 5-byte sliding window). Truncated after 14..17 header/
+        // payload bytes, no FCS: discarded silently, including on the cycle the
+        // EtherType decision is taken (hdr_cnt 14).
+        $display("\n---> Test 11 (T-h): Truncated inside the strip window");
+        for (int n = 14; n <= 17; n++)
+            send_expect_nothing($sformatf("T-h trunc(%0d)", n), payload_3, 16'h0800, 0, n);
+        // A foreign EtherType that ends right after its decision is also silent.
+        send_expect_nothing("T-h ARP trunc(16)", payload_big, 16'h0806, 0, 16);
+        send_frame(payload_1, 0, 7);
+
+        // T-i: shortest frames. 14 header + 4 FCS = 18 valid bytes carries no
+        // payload and is dropped; 19..22 valid bytes carry 1..4 payload bytes,
+        // which must stream with tlast on the last one and a correct CRC verdict.
+        $display("\n---> Test 12 (T-i): 18..22-byte frames");
+        begin
+            byte none[];
+            byte tiny[];
+            none = new[0];
+            send_expect_nothing("T-i 18-byte frame (no payload)", none);
+            for (int n = 1; n <= 4; n++) begin
+                tiny = new[n];
+                for (int i = 0; i < n; i++) tiny[i] = 8'(8'hA0 + i);
+                send_frame(tiny, 0, 7);
+                send_frame(tiny, 1, 7);      // same length, bad FCS
+            end
+        end
+
+        // T-j: RXER on a preamble byte or on the SFD is ignored: the error flag
+        // only counts from the first header byte (rx_mac_core in_frame).
+        $display("\n---> Test 13 (T-j): RXER in preamble / SFD");
+        send_frame(payload_1, 0, 7, 16'h0800, -1, 3);   // preamble byte 3
+        send_frame(payload_2, 0, 7, 16'h0800, -1, 7);   // SFD
+
+        // T-k: RXER inside a frame the EtherType filter drops: nothing at all.
+        $display("\n---> Test 14 (T-k): RXER in a dropped frame");
+        send_expect_nothing("T-k ARP with RXER", payload_big, 16'h0806, 0, -1, 30);
+        send_frame(payload_3, 0, 7);
+
+        // T-l: an RXER frame then a good frame at the minimum gap. The sticky
+        // RXER flag must clear between them, so only the first frame errors.
+        $display("\n---> Test 15 (T-l): RXER frame, then good frame at minimum gap");
+        arm_recorder();
+        tx_frame(payload_3, 16'h0800, 0, 7, 14 + 2);
+        send_idle(12);
+        tx_frame(payload_1);
+        send_idle(12);
+        repeat(4) @(posedge rgmii_rx_clk);
+        check_int("T-l total byte count", rx_idx, payload_3.size() + payload_1.size());
+        check_int("T-l one tlast per frame", rx_tlast_n, 2);
+        check_int("T-l exactly one rx_error", rx_error_n, 1);
+        check_int("T-l rx_error belongs to the first frame",
+                  error_cyc - first_tlast_cyc, 1);
+
+        // T-m: EtherType compared on both bytes. High byte wrong (0x1800) and
+        // low byte wrong (0x0801) are both dropped.
+        $display("\n---> Test 16 (T-m): EtherType single-byte mismatches");
+        send_expect_nothing("T-m EtherType 0x1800", payload_big, 16'h1800);
+        send_expect_nothing("T-m EtherType 0x0801", payload_big, 16'h0801);
+        send_frame(payload_2, 0, 7);
 
         $display("\n=================================================");
         $display("  tb_rx_mac_core : %0d checks, %0d failures", checks, errors);

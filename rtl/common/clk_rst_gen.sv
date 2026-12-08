@@ -47,8 +47,9 @@
 //   Both domain resets are ASYNCHRONOUSLY ASSERTED and SYNCHRONOUSLY RELEASED.
 //   Asserting synchronously is unsafe (no clock, no reset); releasing
 //   asynchronously is unsafe (flops on either side of the domain can leave reset
-//   on different cycles and the FIFO pointers desynchronise). The 2-flop
-//   synchronisers below are the standard fix for both.
+//   on different cycles and the FIFO pointers desynchronise). The reset
+//   synchronisers at the bottom (2 ASYNC_REG stages + an output register) are
+//   the standard fix for both.
 //
 //   Every asynchronous reset source here (core_rst_req_n, phy_rst_req_n) and
 //   the MMCM RST input (mmcm_rst_q) is driven straight from a flip-flop, never
@@ -163,11 +164,11 @@ module clk_rst_gen #(
   //--------------------------------------------------------------------------
   (* ASYNC_REG = "TRUE" *) logic lock_meta = 1'b0, lock_sync = 1'b0;
   (* ASYNC_REG = "TRUE" *) logic core_up_meta = 1'b0, core_up_sync = 1'b0;
-  (* max_fanout = 256 *) logic core_rst_n_q;   // core_clk domain (synchroniser below)
+  logic core_up_q;   // core_clk domain, 1 = core reset released (synchroniser below)
   always_ff @(posedge board_clk) begin
     lock_meta    <= mmcm_locked;
     lock_sync    <= lock_meta;
-    core_up_meta <= core_rst_n_q;
+    core_up_meta <= core_up_q;
     core_up_sync <= core_up_meta;
   end
   typedef enum logic [1:0] {
@@ -250,7 +251,16 @@ module clk_rst_gen #(
     .CLKOUT0  (core_clk_unbuf),
     .LOCKED   (mmcm_locked),
     .PWRDWN   (1'b0),
-    .RST      (mmcm_rst_q)       // registered (LUTAR-1)
+    .RST      (mmcm_rst_q),      // registered (LUTAR-1)
+    // Unused outputs, left open explicitly (Synth 8-7071 / 8-7023).
+    .CLKFBOUTB(),
+    .CLKOUT0B (),
+    .CLKOUT1  (), .CLKOUT1B (),
+    .CLKOUT2  (), .CLKOUT2B (),
+    .CLKOUT3  (), .CLKOUT3B (),
+    .CLKOUT4  (),
+    .CLKOUT5  (),
+    .CLKOUT6  ()
   );
   BUFG u_bufg_core (.I(core_clk_unbuf), .O(core_clk));
 `else
@@ -284,27 +294,50 @@ module clk_rst_gen #(
 `endif
   //--------------------------------------------------------------------------
   // Reset synchronisers: async assert, sync release.
+  //
+  // Two ASYNC_REG stages (_meta, _sync) form the synchroniser, then a plain
+  // output register (_q) drives the domain. ASYNC_REG forbids replication,
+  // so it must not sit on the high-fanout flop; the separate output stage can
+  // still be replicated by max_fanout. Release takes 3 cycles of the domain
+  // clock; assertion is immediate (all three stages reset asynchronously).
+  //
+  // ACTIVE-HIGH output flops (TIMING, H1 run, -2.43 ns). Every load uses the
+  // reset as an active-high R (FDRE) or CLR (FDCE) pin. With an active-low
+  // output flop, synthesis replicated the flop but then put ONE inverter LUT
+  // after a replica, and that LUT drove all ~3000 reset pins. The output flops
+  // now hold the active-high value and the ports are its inverse, so each load's
+  // `!core_rst_n` folds back to the flop and max_fanout replicates the flop that
+  // actually drives the R/CLR pins. core_up_q is a separate active-low copy for
+  // the board_clk handshake, so no LUT sits in front of core_up_meta.
   //--------------------------------------------------------------------------
-  logic core_rst_meta, phy_rst_meta;
-  (* max_fanout = 256 *) logic phy_rst_n_q;
-  assign core_rst_n = core_rst_n_q;
-  assign phy_rst_n  = phy_rst_n_q;
+  (* ASYNC_REG = "TRUE" *) logic core_rst_meta, core_rst_sync;
+  (* ASYNC_REG = "TRUE" *) logic phy_rst_meta,  phy_rst_sync;
+  (* max_fanout = 256 *) logic core_rst_q;   // 1 = core domain in reset
+  (* max_fanout = 256 *) logic phy_rst_q;    // 1 = PHY domain in reset
+  assign core_rst_n = ~core_rst_q;
+  assign phy_rst_n  = ~phy_rst_q;
   always_ff @(posedge core_clk or negedge core_rst_req_n) begin
     if (!core_rst_req_n) begin
       core_rst_meta <= 1'b0;
-      core_rst_n_q  <= 1'b0;
+      core_rst_sync <= 1'b0;
+      core_rst_q    <= 1'b1;
+      core_up_q     <= 1'b0;
     end else begin
       core_rst_meta <= 1'b1;
-      core_rst_n_q  <= core_rst_meta;
+      core_rst_sync <= core_rst_meta;
+      core_rst_q    <= ~core_rst_sync;
+      core_up_q     <= core_rst_sync;
     end
   end
   always_ff @(posedge rgmii_rx_clk or negedge phy_rst_req_n) begin
     if (!phy_rst_req_n) begin
       phy_rst_meta <= 1'b0;
-      phy_rst_n_q  <= 1'b0;
+      phy_rst_sync <= 1'b0;
+      phy_rst_q    <= 1'b1;
     end else begin
       phy_rst_meta <= 1'b1;
-      phy_rst_n_q  <= phy_rst_meta;
+      phy_rst_sync <= phy_rst_meta;
+      phy_rst_q    <= ~phy_rst_sync;
     end
   end
 endmodule

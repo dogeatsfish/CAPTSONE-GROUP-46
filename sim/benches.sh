@@ -27,6 +27,7 @@ declare -A BENCH_TOP=(
   [integration]="commontrader_top_tb"
   [replay]="commontrader_replay_tb"
   [integration_crv]="commontrader_crv_tb"
+  [board_mirror]="commontrader_board_mirror_tb"
 )
 
 # Unit benches first, integration last: if a block is broken, its own bench
@@ -46,4 +47,5 @@ BENCH_ORDER=(
   integration
   replay
   integration_crv
+  board_mirror
 )

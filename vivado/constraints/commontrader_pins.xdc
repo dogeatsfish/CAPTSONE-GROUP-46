@@ -103,13 +103,15 @@ set_property -dict {PACKAGE_PIN K13 IOSTANDARD LVCMOS33} [get_ports led_overflow
 # RGMII I/O TIMING  --  the PHY is in RGMII-ID mode (Table 3-2-1: TXDLY + RXDLY,
 # 2 ns internal delay BOTH ways). That makes the FPGA side simple:
 #
-#   RX: the PHY delays RXC so it arrives CENTER-ALIGNED in the RXD eye. Capture
-#       rgmii_rxd/rx_ctl with an IDDR clocked by rgmii_rx_clk directly -- NO IDELAY
-#       needed on the FPGA. (rx_mac_core's IDDR path already assumes this.)
+#   RX: the PHY delays RXC so it arrives CENTER-ALIGNED in the RXD eye at the
+#       pins. Inside the FPGA the BUFIO clock path is slower than the data path
+#       (about 2 ns at the slow corner), so rx_mac_core puts a fixed IDELAYE2 on
+#       every RX input before its IDDR to re-centre the sample point
+#       (RX_IDELAY_TAPS, see commontrader_timing.xdc section 7).
 #   TX: forward rgmii_tx_clk EDGE-ALIGNED to txd with an ODDR; the PHY adds the
 #       2 ns TXDLY to center it -- NO ODELAY needed on the FPGA.
 #
-# RGMII I/O timing constraints live in commontrader_timing.xdc (section 6).
+# RGMII I/O timing constraints live in commontrader_timing.xdc (section 7).
 #------------------------------------------------------------------------------
 #------------------------------------------------------------------------------
 # --- Pin I/O Primitives into IOB ---------------------------------------------

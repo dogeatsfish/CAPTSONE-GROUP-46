@@ -1,0 +1,13 @@
+# board_mirror golden: OUCH orders as the software decodes them
+# (sim/tools/ouch_decode.cpp, protocol::from_ouch). Written by
+# sim/tools/board_mirror.sh golden; stimulus described in meta.txt.
+# in=<index of the last ITCH frame sent before the order started>
+in=7 O ref=1 side=S qty=15 sym=MSFT px=3.5400
+in=13 O ref=2 side=S qty=15 sym=MSFT px=3.5400
+in=19 O ref=3 side=S qty=15 sym=MSFT px=3.5400
+in=26 O ref=4 side=B qty=17 sym=MSFT px=3.9400
+in=35 O ref=5 side=S qty=10 sym=MSFT px=3.5500
+in=41 O ref=6 side=S qty=10 sym=MSFT px=3.5500
+in=47 O ref=7 side=S qty=10 sym=MSFT px=3.5500
+in=53 O ref=8 side=S qty=10 sym=MSFT px=3.5500
+in=59 O ref=9 side=S qty=10 sym=MSFT px=3.5500

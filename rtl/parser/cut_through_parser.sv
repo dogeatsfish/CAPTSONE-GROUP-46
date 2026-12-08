@@ -61,12 +61,15 @@
 //   path (Owen's) would branch off for its own port. No ingress logic exists
 //   here; a different port is simply rejected.
 //
-// PARSER_ERROR:
-//   One-cycle registered pulse for an ACCEPTED packet whose UDP checksum failed.
-//   It is derived from the r_valid flop (not from csum_ok), so the checksum
-//   finalisation path gains no extra logic. It rises two cycles after the tlast
-//   beat is sampled. r_valid keeps its original behaviour and is updated for
-//   every packet, accepted or not.
+// PARSER_ERROR / R_VALID:
+//   parser_error is a one-cycle registered pulse for an ACCEPTED packet whose
+//   UDP checksum failed. It is registered on the edge after the tlast beat is
+//   sampled (seen two cycles after tlast), together with r_valid, which holds
+//   the last packet's checksum verdict and is updated for every packet. For a
+//   REJECTED packet the verdict is meaningless (the checksum field is not
+//   captured once the packet is in DRAIN), which is why the gateway uses
+//   parser_error and r_valid has no load at the top level. See UDP CHECKSUM
+//   below for the pipelining.
 //
 // SYMBOL MAPPING:
 //   book_update_t.symbol_id is 8 bits, but ITCH carries an 8-byte ASCII Stock
@@ -206,9 +209,8 @@ module cut_through_parser
   logic [SYMBOL_W-1:0] f_symbol;
   assign f_symbol = stock_locate[SYMBOL_W-1:0];
 
-  // Header fields needed for the UDP checksum pseudo-header
-  logic [31:0] src_ip, dst_ip;
-  logic [15:0] udp_len, udp_csum_field;
+  // UDP checksum field (zero = no checksum, RFC 768)
+  logic [15:0] udp_csum_field;
 
   logic msg_done;            // pulses on the final byte of an ITCH message
 
@@ -217,44 +219,52 @@ module cut_through_parser
   localparam logic [7:0] IPV4_PROTO_UDP = 8'd17;
   logic pf_ok;               // every header byte checked so far matched
   logic pkt_acc;             // filter passed (set at byte 24, cleared at tlast)
-  logic acc_tlast;           // tlast of an accepted packet was seen last cycle
+  logic fin_pend;            // tlast was sampled last cycle: publish the verdict
+  logic fin_acc;             // ... and that packet was accepted
 
   //--------------------------------------------------------------------------
   // Parallel UDP checksum (does NOT gate forwarding -- see note at bottom)
+  //
+  // UDP CHECKSUM (TIMING, H1 run, -7.53 ns). The checksum used to be finalised
+  // combinationally in the tlast cycle: FIFO LUTRAM read -> last word + five
+  // pseudo-header words -> two end-around-carry folds -> compare, 27 logic
+  // levels into r_valid. It is now spread over the packet:
+  //   - The pseudo-header is summed IN-STREAM. Source and destination address
+  //     (IPv4 bytes 12-19) are 16-bit aligned, so the accumulator simply starts
+  //     at byte 12 instead of byte 20. protocol (0x0011) is the accumulator's
+  //     start value. The UDP length (bytes 24-25) appears in both the pseudo-
+  //     header and the UDP header, so that one word is added twice (shifted
+  //     left by one).
+  //   - On the tlast beat the last byte (paired or zero-padded) is added like
+  //     any other word, so csum_acc holds the complete sum one cycle later.
+  //   - That cycle folds and compares from the csum_acc flops and registers
+  //     r_valid and parser_error.
+  // The sum is identical to the old one (addition is commutative and a 1500 B
+  // datagram stays far below 2^32). parser_error keeps its timing; r_valid
+  // updates one cycle later than before (it has no load at the top level).
   //--------------------------------------------------------------------------
   logic [31:0] csum_acc;
   logic [7:0]  csum_hold;
   logic        csum_odd;     // a high byte is held, waiting for its low byte
 
-  function automatic logic [15:0] fold16(input logic [31:0] s);
-    logic [31:0] t;
-    t = (s & 32'h0000_FFFF) + (s >> 16);
-    t = (t & 32'h0000_FFFF) + (t >> 16);
-    return t[15:0];
-  endfunction
+  localparam int CSUM_START  = 12;   // IPv4 source address, first pseudo-header byte
+  localparam int UDP_LEN_LO  = 25;   // low byte of the UDP length field
 
-  //--------------------------------------------------------------------------
-  // Checksum finalisation, evaluated combinationally on the tlast cycle.
-  // csum_acc holds every complete 16-bit word BEFORE the current byte, so the
-  // final byte is folded in here, then the IPv4 pseudo-header, then the carry.
-  // A zero checksum field means "no checksum" and is accepted (RFC 768).
-  //--------------------------------------------------------------------------
-  logic [31:0] csum_final;
+  logic [15:0] csum_word;    // the 16-bit word completed by the current byte
+  logic [16:0] csum_add;     // what gets added to csum_acc this beat
+  assign csum_word = csum_odd ? {csum_hold, s_axis_tdata} : {s_axis_tdata, 8'h00};
+  assign csum_add  = (pkt_idx == 16'(UDP_LEN_LO)) ? {csum_word, 1'b0}   // UDP length x2
+                                                  : {1'b0, csum_word};
+
+  // Verdict, from flops only: fold16(csum_acc) == 16'hFFFF. One fold of a
+  // 32-bit sum is at most 17'h1_FFFE, so the second fold (adding the carry back)
+  // gives 16'hFFFF exactly when the first gave 17'h0_FFFF or 17'h1_FFFE. A zero
+  // checksum field means "no checksum" and is accepted (RFC 768).
+  logic [16:0] csum_fold;
   logic        csum_ok;
-
-  always_comb begin
-    // pair up (or zero-pad) the last byte of the datagram
-    if (csum_odd) csum_final = csum_acc + {16'h0, csum_hold, s_axis_tdata};
-    else          csum_final = csum_acc + {16'h0, s_axis_tdata, 8'h00};
-
-    // IPv4 pseudo-header: src, dst, zero||protocol(17), UDP length
-    csum_final = csum_final + {16'h0, src_ip[31:16]} + {16'h0, src_ip[15:0]}
-                            + {16'h0, dst_ip[31:16]} + {16'h0, dst_ip[15:0]}
-                            + 32'h0000_0011          + {16'h0, udp_len};
-
-    csum_ok = (udp_csum_field == 16'h0000) ? 1'b1
-                                           : (fold16(csum_final) == 16'hFFFF);
-  end
+  assign csum_fold = {1'b0, csum_acc[15:0]} + {1'b0, csum_acc[31:16]};
+  assign csum_ok   = (udp_csum_field == 16'h0000) ||
+                     (csum_fold == 17'h0_FFFF) || (csum_fold == 17'h1_FFFE);
 
   //--------------------------------------------------------------------------
   // Ingest FSM -- consumes exactly one byte per cycle, never stalls.
@@ -282,9 +292,6 @@ module cut_through_parser
       f_price        <= '0;
       f_shares       <= '0;
       f_side         <= 1'b0;
-      src_ip         <= 32'd0;
-      dst_ip         <= 32'd0;
-      udp_len        <= 16'd0;
       udp_csum_field <= 16'd0;
       csum_acc       <= 32'd0;
       csum_hold      <= 8'd0;
@@ -293,27 +300,35 @@ module cut_through_parser
       r_valid        <= 1'b1;
       pf_ok          <= 1'b0;
       pkt_acc        <= 1'b0;
-      acc_tlast      <= 1'b0;
+      fin_pend       <= 1'b0;
+      fin_acc        <= 1'b0;
       parser_error   <= 1'b0;
     end else begin
       msg_done     <= 1'b0;
-      acc_tlast    <= 1'b0;
-      // acc_tlast is high for the cycle after an accepted packet's tlast, when
-      // r_valid already holds that packet's checksum verdict.
-      parser_error <= acc_tlast && !r_valid;
+      fin_pend     <= 1'b0;
+      parser_error <= 1'b0;
+
+      // Cycle after tlast: csum_acc holds the complete sum (see UDP CHECKSUM).
+      // A new packet's first byte may arrive in this same cycle; its IDLE reset
+      // of csum_acc lands on this edge, after the verdict has read the old sum.
+      if (fin_pend) begin
+        r_valid      <= csum_ok;
+        parser_error <= fin_acc && !csum_ok;
+      end
 
       if (s_axis_tvalid) begin
 
         //--------------------------------------------------------------------
-        // Parallel checksum over the UDP datagram (from the UDP header onward),
-        // accumulated as 16-bit big-endian words.
+        // Parallel checksum over the pseudo-header source/destination address
+        // and the UDP datagram, accumulated as 16-bit big-endian words. The
+        // last byte of an odd-length datagram is zero-padded on its tlast beat.
         //--------------------------------------------------------------------
-        if (pkt_idx >= 16'(IP_HDR_LEN)) begin
-          if (!csum_odd) begin
+        if (pkt_idx >= 16'(CSUM_START)) begin
+          if (!csum_odd && !s_axis_tlast) begin
             csum_hold <= s_axis_tdata;
             csum_odd  <= 1'b1;
           end else begin
-            csum_acc <= csum_acc + {16'h0, csum_hold, s_axis_tdata};
+            csum_acc <= csum_acc + {15'h0, csum_add};
             csum_odd <= 1'b0;
           end
         end
@@ -328,7 +343,7 @@ module cut_through_parser
           //------------------------------------------------------------------
           IDLE: begin
             pkt_idx   <= 16'd1;
-            csum_acc  <= 32'd0;
+            csum_acc  <= 32'h0000_0011;   // pseudo-header: zero || protocol (UDP)
             csum_odd  <= 1'b0;
             csum_hold <= 8'd0;
             pf_ok     <= (s_axis_tdata == IPV4_VER_IHL);
@@ -351,9 +366,6 @@ module cut_through_parser
             end
 
             case (pkt_idx)
-              16'd12, 16'd13, 16'd14, 16'd15: src_ip <= {src_ip[23:0], s_axis_tdata};
-              16'd16, 16'd17, 16'd18, 16'd19: dst_ip <= {dst_ip[23:0], s_axis_tdata};
-              16'd24, 16'd25: udp_len        <= {udp_len[7:0],        s_axis_tdata};
               16'd26, 16'd27: udp_csum_field <= {udp_csum_field[7:0], s_axis_tdata};
               16'd46, 16'd47: msg_count      <= {msg_count[7:0],      s_axis_tdata};
               default: ;
@@ -459,13 +471,13 @@ module cut_through_parser
         endcase
 
         //--------------------------------------------------------------------
-        // End of packet: finalise the checksum and publish integrity.
+        // End of packet: the verdict is published next cycle (fin_pend).
         //--------------------------------------------------------------------
         if (s_axis_tlast) begin
           state     <= IDLE;
           pkt_idx   <= 16'd0;
-          r_valid   <= csum_ok;
-          acc_tlast <= pkt_acc;
+          fin_pend  <= 1'b1;
+          fin_acc   <= pkt_acc;
           pkt_acc   <= 1'b0;
         end
       end
@@ -502,6 +514,15 @@ module cut_through_parser
   // direct-mapped table (see the Order Reference Table note above).
   logic [63:0]         p_ref, p_new_ref;
 
+  // Capture the BRAM output into a flop in R_WAIT2 so R_WAIT3's arithmetic does
+  // not start from the slow BRAM DOBDO pin (TIMING, see enum note). NO reset:
+  // it is always written before it is read, and a reset here was absorbed into
+  // the BRAM output register, putting the reset flop on its RSTREGB pin (DRC
+  // REQP-1839/1840 in the H1 run).
+  always_ff @(posedge core_clk) begin
+    if (res_state == R_WAIT2) ref_rdata_q <= ref_rdata;
+  end
+
   // SYNCHRONOUS reset (DRC REQP-1839/1840): ref_waddr / ref_raddr / p_ref here
   // drive the ref_table BRAM address pins, so they must not be async-reset.
   always_ff @(posedge core_clk) begin
@@ -513,7 +534,6 @@ module cut_through_parser
       ref_waddr     <= '0;
       ref_wdata     <= '0;
       ref_raddr     <= '0;
-      ref_rdata_q   <= '0;
       rem_q_diff    <= '0;
       rem_q_is_greater <= 1'b0;
       rem_q         <= '0;
@@ -548,12 +568,8 @@ module cut_through_parser
         // the next state.
         R_WAIT: res_state <= R_WAIT2;
 
-        // Capture the BRAM output into a fast fabric flop so R_WAIT3's arithmetic
-        // does not start from the slow BRAM DOBDO pin (TIMING, see enum note).
-        R_WAIT2: begin
-          ref_rdata_q <= ref_rdata;
-          res_state   <= R_WAIT3;
-        end
+        // ref_rdata_q captures the BRAM output on this edge (block below).
+        R_WAIT2: res_state <= R_WAIT3;
 
         R_WAIT3: begin
           rem_q_diff  <= ref_rdata_q.shares - p_shares;

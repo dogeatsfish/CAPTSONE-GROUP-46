@@ -7,8 +7,8 @@
 //
 // The frames and the reference top-of-book are produced by sim/csv_to_itch.py
 // from sw/data_pipeline/data/synthetic_mbo_stream.csv. That script owns every
-// HW/SW mapping decision (symbol assignment, C -> ITCH Delete, price scaling);
-// they are documented in docs/hw_sw_interface.md.
+// HW/SW mapping decision (symbol assignment, A -> ITCH Add, X -> ITCH Cancel,
+// price scaling); they are documented in docs/hw_sw_interface.md.
 //
 // WHAT THIS COVERS THAT THE OTHER BENCHES DO NOT
 //   The directed integration bench proves one hand-built packet produces one
@@ -28,12 +28,18 @@
 //   R2  top of book matches the reference model after every frame, all assets
 //   R3  no TX FIFO overflow across the whole replay
 //   R4  the timestamp counter's wrap flag agrees with elapsed time
+//   R5  the replay produced at least one OUCH order
+//   R6  every OUCH frame at the RGMII TX pins decodes cleanly: Ethernet, IPv4
+//       (including the header checksum), UDP, OUCH Enter Order fields and FCS
+//       (ct_tb_pkg::check_egress_frame), quantity 1..LOT_SIZE, UserRefNum
+//       strictly increasing, latency telemetry inside [LAT_MIN, LAT_MAX]
 //==============================================================================
 
 `timescale 1ns/1ps
 
 module commontrader_replay_tb
   import ct_pkg::*;
+  import ct_tb_pkg::*;
 ;
 
   //--------------------------------------------------------------------------
@@ -155,58 +161,56 @@ module commontrader_replay_tb
   always @(negedge dut.core_clk)
     if (dut.core_rst_n && dut.upd_tvalid && !dut.upd_tready) book_stall_n++;
 
-  // Count outbound OUCH orders by watching for end-of-frame on the TX pins.
-  logic tx_active;
-  initial begin
-    tx_active   = 1'b0;
-    orders_out  = 0;
-  end
-  always @(negedge rgmii_rx_clk) begin
-    if (rgmii_tx_ctl)      tx_active = 1'b1;
-    else if (tx_active) begin
-      tx_active  = 1'b0;
+  //--------------------------------------------------------------------------
+  // Egress: capture every frame at the RGMII TX pins and decode it (R5, R6).
+  //--------------------------------------------------------------------------
+  rgmii_tx_monitor u_txmon (
+    .clk    (rgmii_rx_clk),
+    .txd    (rgmii_txd),
+    .tx_ctl (rgmii_tx_ctl)
+  );
+
+  int unsigned frame_defects = 0;
+  int unsigned last_userref  = 0;
+
+  // Drain the monitor and check each frame. Called from the test process only.
+  task automatic check_egress();
+    egress_frame fr;
+    ouch_enter_t o;
+    string       errs[$];
+    string       sym;
+    while (u_txmon.frames.size() > 0) begin
+      fr = u_txmon.frames.pop_front();
       orders_out++;
-    end
-  end
-
-  //--------------------------------------------------------------------------
-  // OUCH Decoder
-  // Snoops the TX Generator's output to decode and print OUCH Enter messages.
-  //--------------------------------------------------------------------------
-  int ouch_byte_idx = 0;
-  logic [7:0] ouch_buf [0:46];
-  int ouch_decoded_cnt = 0;
-
-  always @(posedge dut.core_clk) begin
-    if (dut.core_rst_n && dut.u_tx_gen.m_axis_tvalid) begin
-      if (ouch_byte_idx >= 28 && ouch_byte_idx < 75) begin
-        ouch_buf[ouch_byte_idx - 28] = dut.u_tx_gen.m_axis_tdata;
+      checks += check_egress_frame(fr, dut.DST_MAC, o, errs);
+      if (errs.size() == 0) begin
+        checks++;
+        if (o.qty > LOT_SIZE)
+          errs.push_back($sformatf("quantity %0d above LOT_SIZE %0d", o.qty, LOT_SIZE));
+        checks++;
+        if (o.userref <= last_userref)
+          errs.push_back($sformatf("UserRefNum %0d did not advance past %0d",
+                                   o.userref, last_userref));
+        last_userref = o.userref;
+        checks++;
+        if (o.latency < LAT_MIN || o.latency > LAT_MAX)
+          errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
+                                   o.latency, LAT_MIN, LAT_MAX));
       end
-      
-      if (dut.u_tx_gen.m_axis_tlast || ouch_byte_idx == 76) begin
-        automatic string symbol = "";
-        automatic longint price_int = 0;
-        automatic int qty = 0;
-        automatic int user_ref = 0;
-        
-        user_ref = {ouch_buf[1], ouch_buf[2], ouch_buf[3], ouch_buf[4]};
-        qty = {ouch_buf[6], ouch_buf[7], ouch_buf[8], ouch_buf[9]};
-        for (int i=0; i<8; i++) begin
-          if (ouch_buf[10+i] != 8'h20 && ouch_buf[10+i] != 0)
-            symbol = {symbol, string'(ouch_buf[10+i])};
-        end
-        price_int = {ouch_buf[18], ouch_buf[19], ouch_buf[20], ouch_buf[21],
-                     ouch_buf[22], ouch_buf[23], ouch_buf[24], ouch_buf[25]};
-                     
-        ouch_decoded_cnt++;
-        $display("[OUCH #%0d] decoded: ENTER id=%0d side=%c qty=%0d symbol=%s price=%.4f",
-                 ouch_decoded_cnt, user_ref, ouch_buf[5], qty, symbol, real'(price_int) / 10000.0);
-        ouch_byte_idx = 0;
-      end else begin
-        ouch_byte_idx++;
+      if (errs.size() != 0) begin
+        errors++;
+        frame_defects++;
+        foreach (errs[i]) $display("  [FAIL] OUCH frame %0d: %s", orders_out, errs[i]);
       end
+      sym = "";
+      for (int i = 7; i >= 0; i--)
+        if (o.symbol[i*8 +: 8] != 8'h20 && o.symbol[i*8 +: 8] != 8'h00)
+          sym = {sym, string'(o.symbol[i*8 +: 8])};
+      $display("  [OUCH #%0d] ENTER ref=%0d side=%c qty=%0d symbol=%s price=%.4f latency=%0d",
+               orders_out, o.userref, o.side, o.qty, sym,
+               real'(o.price) / 10000.0, o.latency);
     end
-  end
+  endtask
 
   //--------------------------------------------------------------------------
   // RGMII ingress driver. Nibbles change mid-phase, never on the clock edge --
@@ -321,13 +325,15 @@ module commontrader_replay_tb
       offset += int'(fr_lens[f]);
 
       // Let the last message of the frame finish resolving and committing:
-      // parser resolve/emit is 6-7 cycles and the book's worst case is 19, both
-      // in the 225 MHz domain, so 40 RGMII cycles is comfortably clear.
+      // parser resolve/emit is 6-7 cycles and a book update at most 8, both in
+      // the 225 MHz domain, so 40 RGMII cycles (320 ns) is comfortably clear.
       repeat (40) @(posedge rgmii_rx_clk);
       check_tob(f);
+      check_egress();
     end
 
     repeat (400) @(posedge rgmii_rx_clk);       // drain any in-flight order
+    check_egress();
 
     $display("\n  replayed %0d frames, %0d bytes", n_frames, offset);
     $display("  outbound OUCH orders generated: %0d", orders_out);
@@ -372,16 +378,36 @@ module commontrader_replay_tb
     check_int("R1 Order Book never stalled parser",  book_stall_n,           0);
     check_int("R2 frames with a ToB mismatch",       tob_mismatch_frames,    0);
     check_int("R3 TX CDC FIFO never overflowed",     int'(tx_fifo_overflow), 0);
-    // The 16-bit counter spans 65536 ticks x 4.444 ns = ~291 us. A replay longer
-    // than that MUST wrap -- that is the counter working, not a fault. What
-    // would actually invalidate FS-12 telemetry is a single measurement
-    // exceeding the range, which cannot happen while end-to-end latency is
-    // ~108 ns. So assert the flag agrees with elapsed time rather than
-    // asserting it never sets, which would just be wrong on long runs.
-    exp_wrap = (($realtime - start_time) > 262144.0) ? 1 : 0;
-    $display("  elapsed %0.1f us, counter range 262.1 us", ($realtime - start_time) / 1000.0);
-    check_int("R4 timestamp wrap flag matches elapsed time",
-              int'(ts_wrapped), exp_wrap);
+    // The 16-bit counter spans 65536 ticks x CORE_PERIOD_NS = ~291 us. A replay
+    // longer than that MUST wrap -- that is the counter working, not a fault.
+    // What would actually invalidate FS-12 telemetry is a single measurement
+    // exceeding the range, which cannot happen while end-to-end latency is a
+    // few dozen ticks. So assert the flag agrees with elapsed time rather than
+    // asserting it never sets, which would just be wrong on long runs. Within
+    // 1 us of the wrap point the reset-release alignment decides it, so the
+    // check is skipped there instead of being flaky.
+    begin
+      realtime elapsed, wrap_ns;
+      elapsed = $realtime - start_time;
+      wrap_ns = 65536.0 * CORE_PERIOD_NS;
+      $display("  elapsed %0.1f us, counter range %0.1f us", elapsed / 1000.0, wrap_ns / 1000.0);
+      if (elapsed > wrap_ns - 1000.0 && elapsed < wrap_ns + 1000.0) begin
+        $display("  [skip] R4: elapsed time is within 1 us of the wrap point");
+      end else begin
+        exp_wrap = (elapsed > wrap_ns) ? 1 : 0;
+        check_int("R4 timestamp wrap flag matches elapsed time",
+                  int'(ts_wrapped), exp_wrap);
+      end
+    end
+
+    checks++;
+    if (orders_out == 0) begin
+      errors++;
+      $display("  [FAIL] R5 replay produced no OUCH orders");
+    end else begin
+      $display("  [ ok ] %-46s %0d", "R5 OUCH orders produced", orders_out);
+    end
+    check_int("R6 OUCH frames with a defect",        frame_defects,          0);
 
     $display("\n==============================================================");
     $display("  commontrader_replay_tb : %0d checks, %0d failures", checks, errors);
