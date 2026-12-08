@@ -74,8 +74,14 @@ module commontrader_top_tb
   logic       led_drop_n;
   logic       led_overflow_n;
 
+  // Non-default destination MAC (locally administered), so the dst-MAC check
+  // in check_order_frame proves the top-level DST_MAC parameter reaches the
+  // TX MAC. tx_mac_core_tb covers the default.
+  localparam logic [47:0] TB_DST_MAC = 48'h02_C0_FF_EE_00_01;
   commontrader_top #(
-    .ENGINE_RATE_LIMIT(0)
+    .ENGINE_RATE_LIMIT(0),
+    .DST_MAC(TB_DST_MAC),
+    .SIM_FAST_TIMERS(1'b1)     // us-scale reset/kill timers; clk_rst_gen_tb covers the real ones
   ) dut (
     .sys_clk_p        (sys_clk_p),
     .sys_clk_n        (sys_clk_n),
@@ -432,7 +438,7 @@ module commontrader_top_tb
     // ---- Ethernet ----
     check_hex({label, " dst MAC"}, {16'h0, txf[L2_OFF+0], txf[L2_OFF+1],
               txf[L2_OFF+2], txf[L2_OFF+3], txf[L2_OFF+4], txf[L2_OFF+5]},
-              64'h0000_8C51_0920_8A75);
+              {16'h0, TB_DST_MAC});
     check_hex({label, " src MAC"}, {16'h0, txf[L2_OFF+6], txf[L2_OFF+7],
               txf[L2_OFF+8], txf[L2_OFF+9], txf[L2_OFF+10], txf[L2_OFF+11]},
               64'h0000_000A_3501_0203);
@@ -488,9 +494,10 @@ module commontrader_top_tb
     rgmii_rx_ctl     = 1'b0;
     hw_kill_switch_n = 1'b1;   // active-low: idle high = kill NOT asserted
 
-    #6_000_000;
+    #10_000;                   // reset key held 10 us (> 5 us SIM_FAST_TIMERS debounce)
     sys_rst_n = 1'b1;
-    wait(dut.core_rst_n);
+    // phy_rst_n (RX/TX MAC side) is released after core_rst_n; wait for both.
+    wait(dut.core_rst_n && dut.phy_rst_n);
     @(posedge dut.core_clk);
 
     //------------------------------------------------------------------------
@@ -652,8 +659,10 @@ module commontrader_top_tb
     // viol_kill_switch latches until reset, so this must run last.
     hw_kill_switch_n = 1'b0;   // active-low: drive low = press the key = assert kill
     
-    // The kill switch now has a 5ms debouncer, so we must hold it down for >5ms!
-    #6_000_000;
+    // The kill debounce is 5 us here (SIM_FAST_TIMERS; 5 ms on hardware).
+    #2_000;
+    check_int("T10 kill not active before the debounce time", int'(led_kill_n), 1);
+    #8_000;
     
     // Check that the Kill Switch LED lit up (active-low = 0)
     check_int("T10 kill switch LED lit up (led_kill_n == 0)", int'(led_kill_n), 0);

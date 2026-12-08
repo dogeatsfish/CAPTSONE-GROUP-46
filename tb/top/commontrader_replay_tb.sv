@@ -94,7 +94,8 @@ module commontrader_replay_tb
     .ENGINE_RATE_LIMIT(1000),
     .RISK_RATE_TOKENS(1000),
     .RISK_RATE_PERIOD(25_000),
-    .TOP_INITIAL_CASH(64'd100_000_000_000)
+    .TOP_INITIAL_CASH(64'd100_000_000_000),
+    .SIM_FAST_TIMERS(1'b1)     // us-scale reset timers; clk_rst_gen_tb covers the real ones
   ) dut (
     .sys_clk_p        (sys_clk_p),
     .sys_clk_n        (sys_clk_n),
@@ -307,9 +308,10 @@ module commontrader_replay_tb
     rgmii_rx_ctl   = 1'b0;
     hw_kill_switch_n = 1'b1;   // active-low: idle high = kill NOT asserted
 
-    #6_000_000;
+    #10_000;                   // reset key held 10 us (> 5 us SIM_FAST_TIMERS debounce)
     sys_rst_n = 1'b1;
-    wait(dut.core_rst_n);
+    // phy_rst_n (RX/TX MAC side) is released after core_rst_n; wait for both.
+    wait(dut.core_rst_n && dut.phy_rst_n);
     @(posedge dut.core_clk);
     start_time = $realtime;
 

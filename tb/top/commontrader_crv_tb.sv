@@ -133,7 +133,8 @@ module commontrader_crv_tb
   logic       led_overflow_n;
 
   commontrader_top #(
-    .ENGINE_RATE_LIMIT(0)
+    .ENGINE_RATE_LIMIT(0),
+    .SIM_FAST_TIMERS(1'b1)     // us-scale reset timers; clk_rst_gen_tb covers the real ones
   ) dut (
     .sys_clk_p        (sys_clk_p),
     .sys_clk_n        (sys_clk_n),
@@ -773,9 +774,10 @@ module commontrader_crv_tb
           b_px[a][s][l] = '0; b_qty[a][s][l] = '0;
         end
 
-    #6_000_000;
+    #10_000;                   // reset key held 10 us (> 5 us SIM_FAST_TIMERS debounce)
     sys_rst_n = 1'b1;
-    wait(dut.core_rst_n);
+    // phy_rst_n (RX/TX MAC side) is released after core_rst_n; wait for both.
+    wait(dut.core_rst_n && dut.phy_rst_n);
     @(posedge dut.core_clk);
 
     //------------------------------------------------------------------------

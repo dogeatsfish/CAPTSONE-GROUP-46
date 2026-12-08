@@ -27,8 +27,19 @@ module commontrader_top
   parameter int ENGINE_SKEW_SHIFT = 0,
   parameter int ENGINE_RATE_LIMIT = 25_000,
   parameter int RISK_RATE_TOKENS  = 16,
-  parameter int RISK_RATE_PERIOD  = 225_000,
-  parameter logic [63:0] TOP_INITIAL_CASH = INITIAL_CASH
+  parameter int RISK_RATE_PERIOD  = CORE_CLK_HZ / 1000,   // 1 ms token refill
+  parameter logic [63:0] TOP_INITIAL_CASH = INITIAL_CASH,
+  // Destination MAC of every outbound OUCH frame. The board has no ARP, so this
+  // must be the MAC of the host NIC the board is cabled to. The default is the
+  // USB Ethernet dongle used for bring-up (8C:51:09:20:8A:75); override it for
+  // any other host. Broadcast (FF:FF:FF:FF:FF:FF) is useful for a board test
+  // but is not a default: every host on the segment would receive the orders.
+  parameter logic [47:0] DST_MAC  = 48'h8C_51_09_20_8A_75,
+  // SIMULATION ONLY. 1 = microsecond-scale reset and kill-switch timers
+  // (debounce 5 us, PHY reset 10 us, RX clock stable 1 us, lock timeout 1 us,
+  // kill debounce 5 us) so system benches reach traffic quickly. Ignored when
+  // SYNTHESIS is defined: a bitstream always gets the real millisecond timers.
+  parameter bit          SIM_FAST_TIMERS = 1'b0
 )
 (
   // --- Board clocks / reset -------------------------------------------------
@@ -53,9 +64,10 @@ module commontrader_top
   input  logic       hw_kill_switch_n,
 
   // --- Ethernet PHY hardware reset (active-low, to JL2121 on the board) ------
-  // The PHY holds its RGMII RX clock in reset until this is released, and that
-  // RX clock is the ONLY clock in the design (the MMCM derives core_clk from
-  // it). See the driver + rationale near clk_rst_gen.  [FIX: was missing]
+  // The PHY holds its RGMII RX clock in reset until this is released. That RX
+  // clock drives the MACs and the MMCM that derives core_clk; the 200 MHz
+  // board clock only runs reset sequencing and the link-flap watchdog. See
+  // clk_rst_gen.
   output logic       eth_phy_rst_n,
 
   // --- Status LEDs ----------------------------------------------------------
@@ -104,7 +116,21 @@ module commontrader_top
   assign board_clk = sys_clk_p;
 `endif
 
-  clk_rst_gen u_clk_rst (
+  // SIM_FAST_TIMERS can never reach a bitstream.
+`ifdef SYNTHESIS
+  localparam bit FAST_TIMERS = 1'b0;
+`else
+  localparam bit FAST_TIMERS = SIM_FAST_TIMERS;
+`endif
+  localparam int BOARD_HZ = 200_000_000;   // board_clk
+
+  clk_rst_gen #(
+    .BOARD_CLK_HZ        (BOARD_HZ),
+    .DEBOUNCE_CYCLES     (FAST_TIMERS ? BOARD_HZ / 200_000   : BOARD_HZ / 200),   // 5 us : 5 ms
+    .PHY_RST_CYCLES      (FAST_TIMERS ? BOARD_HZ / 100_000   : BOARD_HZ / 100),   // 10 us : 10 ms
+    .CLK_STABLE_CYCLES   (FAST_TIMERS ? BOARD_HZ / 1_000_000 : BOARD_HZ / 1000),  // 1 us : 1 ms
+    .LOCK_TIMEOUT_CYCLES (FAST_TIMERS ? BOARD_HZ / 1_000_000 : BOARD_HZ / 1000)   // 1 us : 1 ms
+  ) u_clk_rst (
     .board_clk    (board_clk),
     .sys_rst_n    (sys_rst_n),
     .rgmii_rx_clk (rgmii_rx_clk_bufg),
@@ -145,7 +171,12 @@ module commontrader_top
   logic rx_error_meta, rx_error_sync;   // core domain
   logic kill_meta,     kill_sync;
   logic kill_debounced;
-  logic [20:0] kill_debounce_cnt;       // 1,250,000 cycles = 5.56 ms at 225 MHz
+  // The kill key must hold a new level for 5 ms (5 us with FAST_TIMERS)
+  // before it takes effect.
+  localparam int KILL_DEBOUNCE_CYCLES = FAST_TIMERS ? CORE_CLK_HZ / 200_000   // 5 us
+                                                   : CORE_CLK_HZ / 200;      // 5 ms
+  localparam int KILL_DEB_W           = $clog2(KILL_DEBOUNCE_CYCLES + 1);
+  logic [KILL_DEB_W-1:0] kill_debounce_cnt;
 
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
@@ -154,7 +185,7 @@ module commontrader_top
       kill_meta     <= 1'b0;
       kill_sync     <= 1'b0;
       kill_debounced <= 1'b0;
-      kill_debounce_cnt <= 21'd0;
+      kill_debounce_cnt <= '0;
     end else begin
       rx_error_meta <= rx_error;
       rx_error_sync <= rx_error_meta;
@@ -162,13 +193,13 @@ module commontrader_top
       kill_sync     <= kill_meta;
 
       if (kill_sync != kill_debounced) begin
-        kill_debounce_cnt <= kill_debounce_cnt + 21'd1;
-        if (kill_debounce_cnt == 21'd1_250_000) begin
+        kill_debounce_cnt <= kill_debounce_cnt + 1'b1;
+        if (kill_debounce_cnt == KILL_DEB_W'(KILL_DEBOUNCE_CYCLES)) begin
           kill_debounced <= kill_sync;
-          kill_debounce_cnt <= 21'd0;
+          kill_debounce_cnt <= '0;
         end
       end else begin
-        kill_debounce_cnt <= 21'd0;
+        kill_debounce_cnt <= '0;
       end
     end
   end
@@ -454,7 +485,9 @@ module commontrader_top
   // gmii_tx_clk is the RGMII receive clock: the PHY is clock master for both
   // directions on this board. See the note in clk_rst_gen if that ever changes.
   //--------------------------------------------------------------------------
-  tx_mac_core u_tx_mac (
+  tx_mac_core #(
+    .DST_MAC (DST_MAC)
+  ) u_tx_mac (
     .gmii_tx_clk   (rgmii_rx_clk_bufg),
     .rst_n         (phy_rst_n),
     .s_axis_tdata  (tx_mac_tdata),
@@ -470,34 +503,50 @@ module commontrader_top
   // Board Status LEDs (Active-Low)
   //--------------------------------------------------------------------------
 
-  // LED1: Heartbeat (bit 26 toggles every ~0.298 s at 225 MHz, ~1.7 Hz blink, to prove the core is running)
-  logic [26:0] heartbeat_cnt;
+  // Durations derived from ct_pkg::CORE_CLK_HZ, so they stay right if the
+  // core clock changes.
+  localparam int HEARTBEAT_HALF_CYCLES = CORE_CLK_HZ / 2;    // 0.5 s on, 0.5 s off
+  localparam int DROP_FLASH_CYCLES     = CORE_CLK_HZ / 10;   // 100 ms
+  localparam int HB_W                  = $clog2(HEARTBEAT_HALF_CYCLES);
+  localparam int FLASH_W               = $clog2(DROP_FLASH_CYCLES + 1);
+
+  // LED1: Heartbeat, 1 Hz blink, to prove the core clock is running and the
+  // core domain is out of reset.
+  logic [HB_W-1:0] heartbeat_cnt;
+  logic            heartbeat;
   always_ff @(posedge core_clk or negedge core_rst_n) begin
-    if (!core_rst_n) heartbeat_cnt <= 27'd0;
-    else             heartbeat_cnt <= heartbeat_cnt + 27'd1;
+    if (!core_rst_n) begin
+      heartbeat_cnt <= '0;
+      heartbeat     <= 1'b0;
+    end else if (heartbeat_cnt == HB_W'(HEARTBEAT_HALF_CYCLES - 1)) begin
+      heartbeat_cnt <= '0;
+      heartbeat     <= ~heartbeat;
+    end else begin
+      heartbeat_cnt <= heartbeat_cnt + 1'b1;
+    end
   end
-  assign led_heartbeat_n = ~heartbeat_cnt[26];
+  assign led_heartbeat_n = ~heartbeat;
 
   // LED2: Kill Switch (lit when active). Tied directly to the debounced kill signal.
   assign led_kill_n = ~kill_debounced;
 
-  // LED3: Order Dropped (flashes for ~111 ms when order_drop_count increments)
-  logic [15:0] last_drop_count;
-  logic [24:0] drop_flash_cnt;  // 25 million cycles = 111 ms at 225 MHz.
+  // LED3: Order Dropped (lit for 100 ms each time order_drop_count increments)
+  logic [15:0]        last_drop_count;
+  logic [FLASH_W-1:0] drop_flash_cnt;
   
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
       last_drop_count <= 16'd0;
-      drop_flash_cnt <= 25'd0;
+      drop_flash_cnt <= '0;
       led_drop_n <= 1'b1; // idle off
     end else begin
       last_drop_count <= order_drop_count;
       
       if (order_drop_count != last_drop_count) begin
-        drop_flash_cnt <= 25'd25_000_000;
+        drop_flash_cnt <= FLASH_W'(DROP_FLASH_CYCLES);
         led_drop_n <= 1'b0; // light up
-      end else if (drop_flash_cnt > 0) begin
-        drop_flash_cnt <= drop_flash_cnt - 25'd1;
+      end else if (drop_flash_cnt != '0) begin
+        drop_flash_cnt <= drop_flash_cnt - 1'b1;
         led_drop_n <= 1'b0;
       end else begin
         led_drop_n <= 1'b1;
