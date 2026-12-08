@@ -13,14 +13,14 @@
 // already broken.
 //
 // WRAP BEHAVIOUR
-//   Free-running, wraps silently. At WIDTH=16 and 4 ns/tick the range is 262 us.
+//   Free-running, wraps silently. At WIDTH=16 and 4.444 ns/tick the range is ~291 us.
 //   The subtraction in the TX Generator is plain unsigned two's-complement, so a
 //   single wrap between stamp and read still yields the correct delta; only a
-//   latency exceeding the full 262 us range would alias. End-to-end latency is
+//   latency exceeding the full ~291 us range would alias. End-to-end latency is
 //   budgeted at well under 10 us, so this cannot occur in a healthy system.
 //
 //   `wrapped` is a sticky flag for exactly that pathology: if it ever asserts in
-//   a measurement window shorter than 262 us, something is stalled and the
+//   a measurement window shorter than ~291 us, something is stalled and the
 //   telemetry from that window should not be trusted.
 //==============================================================================
 

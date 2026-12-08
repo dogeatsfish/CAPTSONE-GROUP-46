@@ -109,9 +109,7 @@ set_property -dict {PACKAGE_PIN K13 IOSTANDARD LVCMOS33} [get_ports led_overflow
 #   TX: forward rgmii_tx_clk EDGE-ALIGNED to txd with an ODDR; the PHY adds the
 #       2 ns TXDLY to center it -- NO ODELAY needed on the FPGA.
 #
-# The delay VALUES below are RGMII v2.0 typical starting points; refine them from
-# the JL2121 datasheet (its RXC->RXD output skew and TXC setup/hold), then close
-# timing. Uncomment once the ODDR source pin path is filled in.
+# RGMII I/O timing constraints live in commontrader_timing.xdc (section 6).
 #------------------------------------------------------------------------------
 #------------------------------------------------------------------------------
 # --- Pin I/O Primitives into IOB ---------------------------------------------

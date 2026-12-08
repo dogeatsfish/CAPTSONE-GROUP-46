@@ -3,8 +3,13 @@
 //
 // Ingress point for market data. Converts RGMII DDR to SDR, strips the Ethernet
 // preamble/SFD and the 14-byte L2 header, and streams payload bytes downstream
-// in cut-through mode. CRC-32 is computed in parallel; rx_error is asserted on
-// the final cycle of the packet and routed directly to the Risk Gateway.
+// in cut-through mode. CRC-32 is computed in parallel. rx_error is a registered
+// single-cycle pulse, raised once per streamed frame on the cycle after tlast
+// (bad CRC residue, or the PHY flagged RXER while the frame was in flight), and
+// routed directly to the Risk Gateway. It is never asserted outside a frame.
+//
+// Frames whose EtherType is not ETHERTYPE_ACCEPT are dropped silently, and
+// frames that end inside the L2 header (runts) are discarded with no output.
 //
 // Runs in the 125 MHz PHY clock domain.
 //
@@ -12,6 +17,14 @@
 
 module rx_mac_core
   import ct_pkg::*;
+#(
+  // EtherType filter. When enabled, only frames whose EtherType (header bytes
+  // 12 and 13) equals ETHERTYPE_ACCEPT are forwarded; every other frame is
+  // consumed silently (no tvalid, no tlast, no rx_error). Today the only
+  // consumer is the IPv4/UDP market-data parser, so only 0x0800 is accepted.
+  parameter bit         ETHERTYPE_FILTER_EN = 1'b1,
+  parameter logic [15:0] ETHERTYPE_ACCEPT   = 16'h0800
+)
 (
   // --- RGMII from PHY (125 MHz domain) --------------------------------------
   input  logic       rgmii_rx_clk_io, // For IDDRs (fast I/O buffer)
@@ -125,15 +138,54 @@ module rx_mac_core
   end
 `endif
 
-  assign phy_error = sdr_data_valid ^ sdr_error;
-
   //--------------------------------------------------------------------------
   // Stage 2: Cut-through FSM
   //--------------------------------------------------------------------------
 
-  enum {IDLE, PREAMBLE_SYNC, STRIP_HEADER, STREAM_PAYLOAD, DROP_FCS} state, next; 
+  enum {IDLE, PREAMBLE_SYNC, STRIP_HEADER, STREAM_PAYLOAD, DROP_FCS, DROP_FRAME} state, next; 
   logic [4:0][7:0] shift_reg; // Sliding Window Shift reg to drop last 4 bytes
   logic [4:0] hdr_cnt;   // counts the 14 header bytes + 5 cycle shift register
+
+  // RGMII encodes RXDV on the rising edge and RXDV ^ RXER on the falling edge,
+  // so RXER = sdr_data_valid ^ sdr_error. With RXDV low, RXER=1 is carrier
+  // extension / false carrier and is NOT an error, so RXER only counts while a
+  // frame is actually being received (valid byte in STRIP_HEADER/STREAM_PAYLOAD).
+  logic in_frame;
+  assign in_frame  = sdr_data_valid && (state == STRIP_HEADER || state == STREAM_PAYLOAD);
+  assign phy_error = in_frame && (sdr_data_valid ^ sdr_error);
+
+  // Per-frame sticky RXER flag, cleared while hunting for the next preamble.
+  logic rxer_seen;
+  always_ff @(posedge rgmii_rx_clk or negedge rgmii_rst_n) begin : Rxer_Sticky
+    if (~rgmii_rst_n) begin
+      rxer_seen <= 1'b0;
+    end else if (state == IDLE || state == PREAMBLE_SYNC) begin
+      rxer_seen <= 1'b0;
+    end else if (phy_error) begin
+      rxer_seen <= 1'b1;
+    end
+  end
+
+  // EtherType filter. The decision is registered: while hdr_cnt == 14 the
+  // sliding window holds header byte 12 in shift_reg[1] and byte 13 in
+  // shift_reg[0] (sdr_data is byte 14), so the 16-bit compare runs on flops and
+  // only the 1-bit et_drop feeds the next-state logic, one cycle later
+  // (hdr_cnt == 15). Deciding here, before the window has filled, is safe
+  // because nothing is emitted until STREAM_PAYLOAD, so an accepted frame still
+  // streams from byte 14 exactly as it did without the filter.
+  //
+  // This is the single place future ingress paths (e.g. an OUCH ingress path)
+  // would add further accepted EtherTypes.
+  logic et_drop;
+  always_ff @(posedge rgmii_rx_clk or negedge rgmii_rst_n) begin : EtherType_Filter
+    if (~rgmii_rst_n) begin
+      et_drop <= 1'b0;
+    end else if (state == IDLE || state == PREAMBLE_SYNC) begin
+      et_drop <= 1'b0;
+    end else if (state == STRIP_HEADER && sdr_data_valid && hdr_cnt == 5'd14) begin
+      et_drop <= ETHERTYPE_FILTER_EN && ({shift_reg[1], shift_reg[0]} != ETHERTYPE_ACCEPT);
+    end
+  end
 
   always_ff @ (posedge rgmii_rx_clk or negedge rgmii_rst_n) begin : State_Transitions
     if (rgmii_rst_n == 0) begin
@@ -141,7 +193,7 @@ module rx_mac_core
       hdr_cnt <= 0; 
     end else begin
       state <= next; 
-      if (state == STRIP_HEADER) begin
+      if (state == STRIP_HEADER && sdr_data_valid) begin
         hdr_cnt <= hdr_cnt + 1; 
       end else begin
         hdr_cnt <= 0; 
@@ -171,12 +223,16 @@ module rx_mac_core
       end
 
       STRIP_HEADER: begin
-        if (hdr_cnt < 18) begin // Count 19 cycles to strip Ethernet header (14 bytes) and 5 cycle shift register
+        if (!sdr_data_valid) begin // Frame ended inside the header (runt): discard silently
+          next = IDLE;
+        end else if (et_drop) begin // EtherType not accepted: consume the rest of the frame
+          next = DROP_FRAME;
+        end else if (hdr_cnt < 18) begin // Count 19 valid bytes to strip Ethernet header (14 bytes) and 5 cycle shift register
           next = STRIP_HEADER;
         end else begin
           next = STREAM_PAYLOAD;
         end 
-        // hdr_cnt is incremented in State_Transitions
+        // hdr_cnt is incremented (on valid bytes only) in State_Transitions
       end
 
       STREAM_PAYLOAD: begin
@@ -189,6 +245,15 @@ module rx_mac_core
 
       DROP_FCS: begin
         next = IDLE; 
+      end
+
+      // Filtered-out frame: swallow bytes until the PHY drops RXDV.
+      DROP_FRAME: begin
+        if (sdr_data_valid == 0) begin
+          next = IDLE;
+        end else begin
+          next = DROP_FRAME;
+        end
       end
 
       // Illegal/unused state encodings recover to IDLE. Also makes the case
@@ -251,6 +316,20 @@ module rx_mac_core
   end
   
   // Differs from design doc since using LSB-first CRC-32 (doc "used" MSB-first which is standard)
-  assign rx_error = (!sdr_data_valid && (state == STREAM_PAYLOAD) && (crc_reg != 32'hDEBB20E3)) || phy_error; 
+  //
+  // rx_error is a registered one-cycle pulse. It is evaluated on the cycle that
+  // sdr_data_valid drops while streaming (the same cycle m_axis_tlast is
+  // asserted) and therefore appears on the following cycle (DROP_FCS). It is
+  // high only then: never in idle, never for filtered or runt frames.
+  // rxer_seen already includes RXER on the last data byte because that byte was
+  // valid on the previous cycle.
+  always_ff @(posedge rgmii_rx_clk or negedge rgmii_rst_n) begin : Rx_Error_Pulse
+    if (~rgmii_rst_n) begin
+      rx_error <= 1'b0;
+    end else begin
+      rx_error <= (state == STREAM_PAYLOAD) && !sdr_data_valid &&
+                  ((crc_reg != 32'hDEBB20E3) || rxer_seen);
+    end
+  end
 
 endmodule

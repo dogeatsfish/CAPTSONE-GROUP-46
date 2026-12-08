@@ -30,7 +30,7 @@
 //             the -1.107 ns path chained ahead of the trade clock-enables.)
 //
 // The original 2-cycle version evaluated select + mux + THREE chained 34-bit
-// adders in a single 4 ns cycle (17 logic levels, -4.7 ns slack at 250 MHz).
+// adders in a single cycle (17 logic levels, -4.7 ns slack in the 4 ns / 250 MHz closure run).
 // Every stage now holds at most two chained adders fed from local registers.
 // Accumulator read (S0) and write-back (S2/S3) are 2-3 cycles apart, which is
 // hazard-free because tob_updated strobes for the same book are >= 7 cycles
@@ -56,7 +56,7 @@ module alpha_engine_core
   parameter int RATE_LIMIT   = 32'd25_000  // minimum cycles between trades per asset
 )
 (
-  input  logic                    core_clk,     // 250 MHz
+  input  logic                    core_clk,     // 225 MHz
   input  logic                    core_rst_n,
 
   // --- Top-of-book from Order Book Array (zero-wait, no handshake) ----------
@@ -72,11 +72,9 @@ module alpha_engine_core
   // Driven BY the Alpha Engine; data returns 1 cycle later.
   output logic [DEPTH_ADDR_W-1:0] depth_rd_addr,
   output logic                    depth_rd_en,
-  /* verilator lint_off UNUSEDSIGNAL */
   // The prototype is ToB-only (see note above). The port is part of the FS-8
   // sandbox contract and exists for user strategies that read deeper levels.
   input  logic [LEVEL_W-1:0]      depth_rd_data,
-  /* verilator lint_on UNUSEDSIGNAL */
 
   // --- Portfolio State (0-cycle access) -------------------------------------
   input  portfolio_state_t        portfolio_state,
@@ -257,7 +255,7 @@ module alpha_engine_core
   logic [TIMESTAMP_W-1:0]  s1_last_trade_ts;
 
   // px_sum is carried at the full working width so every operand of the add
-  // and the shift already matches (older Verilator flags the implicit widen).
+  // and the shift already matches, so there is no implicit widening.
   logic [MW-1:0]        px_sum_c;
   logic signed [MW-1:0] mid_c;
 

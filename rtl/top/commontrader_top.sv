@@ -9,7 +9,7 @@
 //
 // CLOCK DOMAINS
 //   rgmii_rx_clk  125 MHz   RX MAC, TX MAC, both FIFO PHY-side ports
-//   core_clk      250 MHz   parser, book, alpha, risk, TX gen
+//   core_clk      225 MHz   parser, book, alpha, risk, TX gen
 //
 // The two CDC FIFOs are the ONLY legal crossings for stream data. The few
 // single-bit control signals that also cross (rx_error, hw_kill_switch) go
@@ -35,7 +35,6 @@ module commontrader_top
   // 200 MHz differential system clock from the board
   input  logic       sys_clk_p,
   input  logic       sys_clk_n,
-  /* verilator lint_on UNUSEDSIGNAL */
   input  logic       sys_rst_n,
 
   // --- RGMII to/from the onboard PHY ----------------------------------------
@@ -132,7 +131,7 @@ module commontrader_top
   //--------------------------------------------------------------------------
   // Control-signal clock domain crossings
   //
-  // rx_error is generated in the 125 MHz PHY domain and consumed in the 250 MHz
+  // rx_error is generated in the 125 MHz PHY domain and consumed in the 225 MHz
   // core domain. Slow-to-fast, so a plain 2-flop level synchroniser captures any
   // pulse at least one source cycle wide.
   //
@@ -146,7 +145,7 @@ module commontrader_top
   logic rx_error_meta, rx_error_sync;   // core domain
   logic kill_meta,     kill_sync;
   logic kill_debounced;
-  logic [20:0] kill_debounce_cnt;       // 5ms at 250MHz = 1,250,000 cycles
+  logic [20:0] kill_debounce_cnt;       // 1,250,000 cycles = 5.56 ms at 225 MHz
 
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
@@ -193,7 +192,7 @@ module commontrader_top
   );
 
   //--------------------------------------------------------------------------
-  // RX CDC FIFO: 125 MHz -> 250 MHz
+  // RX CDC FIFO: 125 MHz -> 225 MHz
   //
   // The read side drains at twice the write rate, so this only has to absorb
   // reset/startup skew, not a sustained rate mismatch. 32 entries is ample.
@@ -203,9 +202,7 @@ module commontrader_top
   //--------------------------------------------------------------------------
   logic [7:0] rx_fifo_tdata;
   logic       rx_fifo_tvalid, rx_fifo_tlast, rx_fifo_tready;
-  /* verilator lint_off UNUSEDSIGNAL */
   logic       rx_fifo_wr_ready;
-  /* verilator lint_on UNUSEDSIGNAL */
 
   axis_cdc_fifo #(
     .DATA_W (8),
@@ -231,15 +228,14 @@ module commontrader_top
   //--------------------------------------------------------------------------
   logic [BOOK_UPDATE_W-1:0] upd_tdata;
   logic                     upd_tvalid;
-  /* verilator lint_off UNUSEDSIGNAL */
   // The Order Book ties tready high and the parser has no back-pressure input,
   // so this is monitoring only. The integration testbench asserts it stays high.
   logic                     upd_tready;
-  // Parser checksum result. DELIBERATELY UNCONNECTED: the Risk Gateway's
-  // viol_crc check is stubbed out (see the note at the Risk Gateway below), so
-  // there is nothing to drive yet. Wire this to viol_crc when that lands.
+  // Parser checksum result. r_valid is a level (last packet's verdict) and is
+  // left unconnected; the Risk Gateway uses the parser_error pulse instead
+  // (one cycle, accepted packet with a bad UDP checksum).
   logic                     r_valid;
-  /* verilator lint_on UNUSEDSIGNAL */
+  logic                     parser_error;
 
   cut_through_parser u_parser (
     .core_clk      (core_clk),
@@ -251,7 +247,8 @@ module commontrader_top
     .timestamp_now (timestamp_now),
     .m_axis_tdata  (upd_tdata),
     .m_axis_tvalid (upd_tvalid),
-    .r_valid       (r_valid)
+    .r_valid       (r_valid),
+    .parser_error  (parser_error)
   );
 
   //--------------------------------------------------------------------------
@@ -320,11 +317,10 @@ module commontrader_top
   //--------------------------------------------------------------------------
   // Pre-Trade Risk Gateway
   //
-  // NOTE: rx_error_sync is connected, but the gateway's viol_crc check is
-  // currently stubbed (the violations vector hardwires that bit to 0), so this
-  // input has no effect yet. The synchroniser is in place so that enabling the
-  // check is a one-line change inside the gateway rather than a CDC redesign.
-  // Same for the blacklist check. 4 of the 6 required checks are live.
+  // All six checks are live. rx_error_sync (bad Ethernet FCS) and parser_error
+  // (bad UDP checksum) open the gateway's corrupt-frame drop window (viol_crc,
+  // CORRUPT_DROP_CYCLES). The blacklist is built in but empty by default
+  // (BLACKLIST_N = 0); see the gateway header.
   //--------------------------------------------------------------------------
   logic [TRADE_W-1:0] tx_tdata;
   logic               tx_tuser, tx_tvalid;
@@ -339,6 +335,7 @@ module commontrader_top
     .s_axis_order_tuser  (order_tuser),
     .s_axis_order_tvalid (order_tvalid),
     .rx_error            (rx_error_sync),
+    .parser_error        (parser_error),
     .hw_kill_switch      (kill_debounced),
     .m_axis_tx_tdata     (tx_tdata),
     .m_axis_tx_tuser     (tx_tuser),
@@ -400,7 +397,7 @@ module commontrader_top
   end
 
   //--------------------------------------------------------------------------
-  // TX CDC FIFO: 250 MHz -> 125 MHz
+  // TX CDC FIFO: 225 MHz -> 125 MHz
   //
   // The TX Generator produces bytes ~3x faster than the wire can carry them and
   // has no per-byte back-pressure, so this crossing is kept LOSSLESS by a START
@@ -473,7 +470,7 @@ module commontrader_top
   // Board Status LEDs (Active-Low)
   //--------------------------------------------------------------------------
 
-  // LED1: Heartbeat (blinks at ~1Hz to prove the core is running)
+  // LED1: Heartbeat (bit 26 toggles every ~0.298 s at 225 MHz, ~1.7 Hz blink, to prove the core is running)
   logic [26:0] heartbeat_cnt;
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) heartbeat_cnt <= 27'd0;
@@ -484,9 +481,9 @@ module commontrader_top
   // LED2: Kill Switch (lit when active). Tied directly to the debounced kill signal.
   assign led_kill_n = ~kill_debounced;
 
-  // LED3: Order Dropped (flashes for ~100ms when order_drop_count increments)
+  // LED3: Order Dropped (flashes for ~111 ms when order_drop_count increments)
   logic [15:0] last_drop_count;
-  logic [24:0] drop_flash_cnt;  // 25 million cycles = 100ms at 250MHz.
+  logic [24:0] drop_flash_cnt;  // 25 million cycles = 111 ms at 225 MHz.
   
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin

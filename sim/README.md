@@ -19,9 +19,9 @@ Full plusarg reference and multi-seed soak recipes: **[section 2](#2-running-tes
 
 ## 1. How the pieces fit together
 
-The design goal is that **Verilator and xsim run the identical bench list from the
-identical source lists**. If a bench passes in one and fails in the other, that is
-a real RTL or testbench portability bug — never a difference in what got compiled.
+The bench list and the source lists live in one place each (`sim/benches.sh` and
+`sim/filelists/`). Every runner reads them from there, so nothing is duplicated
+per script.
 
 ```
         sim/benches.sh            sim/filelists/<bench>.f
@@ -32,14 +32,8 @@ a real RTL or testbench portability bug — never a difference in what got compi
                \                       /
                 +---------+-----------+
                           |
-         both runners read the same two inputs
-                          |
-          +---------------+---------------+
-          |                               |
-  sim/run_verilator.sh            sim/run_xsim.sh
-  (verilator --binary)            (xvlog -> xelab -> xsim)
-          |                               |
-          +---------------+---------------+
+                  sim/run_xsim.sh
+             (xvlog -> xelab -> xsim)
                           |
                   sim/run_all_tb.sh
               (loops the manifest, parses
@@ -54,28 +48,21 @@ a real RTL or testbench portability bug — never a difference in what got compi
 
 Pure data, sourced not executed. Two things:
 
-- `BENCH_TOP[<name>]` — maps a bench name to its **top module**. The runners need
-  this because Verilator wants `--top-module` and xelab wants `-top`, and the
-  module name rarely matches the file name (`rx_mac` → `tb_rx_mac_core`).
+- `BENCH_TOP[<name>]` — maps a bench name to its **top module**. The runner needs
+  this because xelab wants `-top`, and the module name rarely matches the file
+  name (`rx_mac` → `tb_rx_mac_core`).
 - `BENCH_ORDER` — the regression order. Unit benches first, full-chip last, so a
   broken block is reported by its own bench rather than by the integration run.
 
 ### `sim/filelists/<bench>.f`
 
 One source path per line, **in compile order** (packages before the modules that
-import them). Plain text with no comments, because that is the intersection of
-what `verilator -f` and `xvlog -f` both accept.
-
-### `sim/run_verilator.sh <bench> [+PLUSARGS]`
-
-Builds into `sim/obj_<bench>_tb/` and runs the binary. Notably it does **not**
-define `SYNTHESIS`, so `rx_mac_core`'s IDDR stage, `tx_mac_core`'s ODDR stage and
-`clk_rst_gen`'s MMCM all fall back to behavioural equivalents — no vendor
-libraries needed.
+import them). Plain text with no comments, because that is
+what `xvlog -f` accepts.
 
 ### `sim/run_xsim.sh <bench> [+PLUSARGS] [--gui]`
 
-Same inputs, `xvlog` → `xelab` → `xsim`. `--gui` builds the bench and opens the
+Reads the two inputs above, then runs `xvlog` → `xelab` → `xsim`. `--gui` builds the bench and opens the
 xsim waveform viewer instead of running headless; `SYNTH=1` defines `SYNTHESIS`
 and elaborates against the real `unisims_ver` primitives — useful for checking
 the DDR stages before board bring-up.
@@ -87,7 +74,7 @@ the DDR stages before board bring-up.
 
 ### `sim/run_all_tb.sh`
 
-Runs every bench in `BENCH_ORDER`, writing per-bench logs to `sim/logs/<sim>/`.
+Runs every bench in `BENCH_ORDER`, writing per-bench logs to `sim/logs/xsim/`.
 It also accepts plusargs and a bench subset — see
 [section 2](#2-running-tests-and-soaking-seeds).
 
@@ -104,8 +91,7 @@ anything would show up green.
 ### `sim/clean.sh [--all]`
 
 Removes build dirs, logs and waveforms. Nothing it deletes is source. You do
-**not** need it to pick up edits — Verilator emits `-MMD` dependency files, so
-`make` already rebuilds exactly what changed. Clean for disk space (173 MB → 1 MB)
+**not** need it to pick up edits — `run_xsim.sh` rebuilds each bench. Clean for disk space (173 MB → 1 MB)
 or before archiving, not out of habit.
 
 ---
@@ -115,13 +101,13 @@ or before archiving, not out of habit.
 ### `run_all_tb.sh` arguments
 
 ```
-./sim/run_all_tb.sh [--sim verilator|xsim] [-q] [+PLUSARG=value ...] [bench ...]
+./sim/run_all_tb.sh [--sim xsim] [-q] [+PLUSARG=value ...] [bench ...]
 ```
 
 | Argument | Effect |
 |---|---|
-| *(none)* | every bench, Verilator |
-| `--sim xsim` | every bench, Vivado xsim |
+| *(none)* | every bench, Vivado xsim |
+| `--sim xsim` | accepted for old docs and habits; no effect. Any other value is an error. |
 | `-q` | summary table only, no failure excerpts |
 | `+NAME=value` | forwarded **verbatim to every bench that runs** |
 | `<bench>` | run only the named bench(es); a typo fails immediately with the valid list |
@@ -296,8 +282,7 @@ sw/data_pipeline/data/synthetic_mbo_stream.csv
 | `replay_tob.hex` | one 128-bit word per line, `{bid_px, bid_qty, ask_px, ask_qty}`, **`NUM_ASSETS` lines per frame** | `logic [127:0] exp_tob[]` |
 | `replay_meta.txt` | human-readable summary | — |
 
-All three are read with `$readmemh`, which behaves identically in Verilator and
-xsim. That is why the stimulus is a flat hex file rather than, say, a DPI call or
+All three are read with `$readmemh`. That is why the stimulus is a flat hex file rather than, say, a DPI call or
 a CSV parsed in SystemVerilog.
 
 **The frames do not contain the preamble.** `build_frame()` starts at the
@@ -334,7 +319,7 @@ Two flags exist because the corresponding decisions are **not settled** — see
 3. Add one line to `BENCH_TOP` and one to `BENCH_ORDER` in `sim/benches.sh`.
 4. Optionally add a `sim/run_<bench>_tb.sh` wrapper (copy any existing one).
 
-Both simulators pick it up. Nothing else to touch.
+The runners pick it up. Nothing else to touch.
 
 ---
 
@@ -354,17 +339,12 @@ and fail in another. Follow them or the xsim migration will hurt.
 ```
 
 Whether the DUT flop sees the old or new value depends on the simulator's NBA
-ordering, and Verilator's `--timing` scheduler resolves it opposite to xsim. On
-the DDR RGMII bus this landed nibbles half a byte out of phase and every frame
+ordering. On the DDR RGMII bus this landed nibbles half a byte out of phase and every frame
 decoded to garbage.
 
 **Never sample combinational DUT outputs exactly on the active edge.** Sample on
 the opposite edge (mid-cycle, everything settled, no `#delay` needed). Single
 cycle pulses like `tlast` and `rx_error` read as 0 otherwise.
-
-**Monitors must be `always` blocks, not `initial ... forever`.** Under `--timing`
-the latter becomes a coroutine whose scoreboard writes were not reliably observed
-by the test process. A bench whose result depends on `--trace` is a race.
 
 **Monitors must only WRITE scoreboard state, never read what the test owns.**
 A value written by a test task and read back inside a monitor process silently
@@ -378,18 +358,13 @@ tells you how many times the condition fired.
 **Mask signed types before widening.** `byte` is signed; `crc ^ frame_data[i]`
 sign-extends anything `>= 0x80`. Write `crc ^ {24'h0, (frame_data[i] & 8'hFF)}`.
 
-**Do not start a comment line with the word "verilator".** It is parsed as a
-lint directive and fails the build.
-
 ---
 
 ## 7. Constrained random
 
-`order_book_crv` uses `$urandom_range` with explicit constraint logic rather than
-SystemVerilog `rand` / `constraint` classes. Verilator implements class
-randomisation by shelling out to the **z3** SAT solver, which is not installed
-and would become a hard dependency for everyone cloning this repo. `$urandom_range`
-needs nothing, behaves identically under xsim, and is reproducible from a seed.
+`order_book_crv` currently uses `$urandom_range` with explicit constraint logic
+rather than SystemVerilog `rand` / `constraint` classes (being rewritten with SV
+rand/constraint classes). `$urandom_range` is reproducible from a seed.
 
 Seeds and transaction counts are plusargs; see
 [section 2](#2-running-tests-and-soaking-seeds) for the full table and soak

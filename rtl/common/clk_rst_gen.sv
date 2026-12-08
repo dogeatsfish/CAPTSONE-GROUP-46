@@ -3,11 +3,11 @@
 //
 // The design has two clock domains:
 //   rgmii_rx_clk  125 MHz   RX MAC (recovered from the PHY)
-//   core_clk      250 MHz   everything between the CDC FIFOs
+//   core_clk      225 MHz   everything between the CDC FIFOs
 //   gmii_tx_clk   125 MHz   TX MAC (see note below)
 //
 // core_clk is synthesised from the 125 MHz RGMII reference by an MMCM
-// (VCO 1000 MHz = 125 x 8, output divide 4). Under simulation the MMCM is
+// (VCO 1125 MHz = 125 x 9, output divide 5). Under simulation the MMCM is
 // replaced by a behavioural clock source so the whole chip elaborates without
 // vendor libraries -- the same `ifdef SYNTHESIS` pattern tx_mac_core already
 // uses for its ODDR stage.
@@ -38,7 +38,7 @@ module clk_rst_gen #(
   input  logic sys_rst_n,       // board reset, active low, bouncy
   input  logic rgmii_rx_clk,    // 125 MHz from PHY
 
-  output logic core_clk,        // 250 MHz
+  output logic core_clk,        // 225 MHz
   output logic core_rst_n,      // synchronous to core_clk
   output logic phy_rst_n,       // synchronous to rgmii_rx_clk
   output logic eth_phy_rst_n    // to PHY hardware reset pin

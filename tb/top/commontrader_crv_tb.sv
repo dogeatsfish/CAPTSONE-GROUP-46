@@ -392,10 +392,11 @@ module commontrader_crv_tb
   //--------------------------------------------------------------------------
   // Packet builder
   //--------------------------------------------------------------------------
-  localparam logic [31:0] SRC_IP   = 32'h0A00_0001;
-  localparam logic [31:0] DST_IP   = 32'h0A00_0002;
+  // Host 192.168.0.2 -> FPGA 192.168.0.1, UDP port 50001 (parser packet filter).
+  localparam logic [31:0] SRC_IP   = 32'hC0A8_0002;
+  localparam logic [31:0] DST_IP   = 32'hC0A8_0001;
   localparam logic [15:0] SRC_PORT = 16'd1234;
-  localparam logic [15:0] DST_PORT = 16'd5678;
+  localparam logic [15:0] DST_PORT = 16'd50001;
 
   logic [7:0] pkt [0:2047];
   int         pkt_len;

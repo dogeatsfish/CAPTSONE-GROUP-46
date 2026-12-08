@@ -15,7 +15,7 @@
 #
 #   Reads sim/benches.sh and sim/filelists/*.f directly instead of hardcoding
 #   the bench -> top -> tb-file mapping a second time, so it can't drift from
-#   what the shell runners (run_xsim.sh / run_verilator.sh) already use.
+#   what the shell runner (run_xsim.sh) already uses.
 #
 #   Non-destructive: only CREATES new filesets, named sim_<bench>. Does not
 #   touch the existing sim_1 or anything already configured. Safe to re-run --
@@ -60,7 +60,7 @@ foreach {whole bench top} [regexp -all -inline {\[(\w+)\]="([^"]+)"} $benches_te
   set setname "sim_$bench"
 
   # The testbench file is always the last source line in the bench's
-  # filelist -- same convention run_xsim.sh / run_verilator.sh rely on.
+  # filelist -- same convention run_xsim.sh relies on.
   set flist [file join $repo_root sim filelists ${bench}.f]
   if {![file exists $flist]} {
     puts "WARNING: no filelist for bench '$bench' at $flist -- skipping"

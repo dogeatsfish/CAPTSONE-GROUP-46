@@ -4,8 +4,8 @@
 // Thin AXI4-Stream shell around cdc_fifo. ONE module serves both crossings in
 // the design; only the clock hookup differs:
 //
-//   RX CDC FIFO :  s_axis_aclk = 125 MHz (RGMII)   m_axis_aclk = 250 MHz (core)
-//   TX CDC FIFO :  s_axis_aclk = 250 MHz (core)    m_axis_aclk = 125 MHz (RGMII)
+//   RX CDC FIFO :  s_axis_aclk = 125 MHz (RGMII)   m_axis_aclk = 225 MHz (core)
+//   TX CDC FIFO :  s_axis_aclk = 225 MHz (core)    m_axis_aclk = 125 MHz (RGMII)
 //
 // tlast rides through the FIFO alongside tdata so packet framing survives the
 // crossing -- losing it would leave the parser and TX MAC unable to find a

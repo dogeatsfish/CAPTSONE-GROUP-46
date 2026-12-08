@@ -13,7 +13,7 @@ Writes : <out>_frames.hex   one byte per line, all frames concatenated
          <out>_meta.txt     human-readable summary
 
 The .hex files are consumed by $readmemh in tb/top/commontrader_replay_tb.sv,
-which works identically under Verilator and xsim.
+which xsim reads with $readmemh.
 
 The mapping decisions encoded here are documented in docs/hw_sw_interface.md.
 The two that are NOT settled are surfaced as command-line options rather than
@@ -21,8 +21,19 @@ buried, so changing them is a flag and not an edit:
 
   --symbols N     how many ITCH Stock Locates to spread events across.
                   The CSV has no symbol column at all (open item 1).
+  --only-ticker S route EVERY event to one symbol's Stock Locate (e.g. MSFT)
+                  instead of spreading them. The remaining books stay empty
+                  and report a zero top-of-book, which is what the DUT does
+                  too. This mirrors the live hardware path, where the C++
+                  engine stamps protocol::DEFAULT_STOCK_LOCATE (1 == MSFT)
+                  on every message it sends to the board.
   --price-scale   fixed-point multiplier, default 10^4 to match OUCH 5.0's
                   four implied decimal places (open item 3).
+
+Note that --only-ticker changes which book receives events, NOT how many
+top-of-book words are emitted per frame. That stride stays at --symbols
+because commontrader_replay_tb.sv indexes exp_tob[frame*NUM_ASSETS + asset]
+with ct_pkg::NUM_ASSETS -- shrinking it would misalign every check.
 
 The reference book below is deliberately a PRICE-LEVEL book, matching
 rtl/order_book/order_book_array.sv -- not a matching engine. It never crosses
@@ -38,10 +49,10 @@ import sys
 # Encapsulation constants. These must match what cut_through_parser.sv expects
 # and what the integration testbench already uses.
 # ---------------------------------------------------------------------------
-SRC_IP   = 0x0A000001          # 10.0.0.1
-DST_IP   = 0x0A000002          # 10.0.0.2
+SRC_IP   = 0xC0A80002          # 192.168.0.2 (host)
+DST_IP   = 0xC0A80001          # 192.168.0.1 (FPGA)
 SRC_PORT = 1234
-DST_PORT = 5678
+DST_PORT = 50001               # parser's ITCH_UDP_PORT
 
 DST_MAC = bytes([0xAA] * 6)
 SRC_MAC = bytes([0xBB] * 6)
@@ -199,11 +210,32 @@ def main():
     ap.add_argument("--symbols", type=int, default=5,
                     help="ITCH Stock Locates to spread events across "
                          "(the CSV has no symbol column -- see interface doc)")
+    ap.add_argument("--only-ticker", metavar="SYM", default=None,
+                    help="route every event to this one ticker's Stock Locate "
+                         "(e.g. MSFT, which is locate 1 and matches the live "
+                         "FPGA test). Other books stay empty; the expected-ToB "
+                         "stride is unchanged.")
     ap.add_argument("--price-scale", type=int, default=10000,
                     help="fixed-point multiplier (OUCH 5.0 uses 4 decimals)")
     args = ap.parse_args()
 
     tickers = ["AAPL", "MSFT", "AMZN", "GOOG", "TSLA"]
+
+    # --only-ticker pins every event to a single book. Resolve it up front so a
+    # typo fails immediately rather than silently producing a spread stream.
+    only_locate = None
+    if args.only_ticker:
+        sym = args.only_ticker.strip().upper()
+        if sym not in tickers:
+            sys.exit(f"ERROR: --only-ticker {sym} is not one of {', '.join(tickers)}")
+        only_locate = tickers.index(sym)
+        if only_locate >= args.symbols:
+            sys.exit(f"ERROR: {sym} is Stock Locate {only_locate}, which is outside "
+                     f"--symbols {args.symbols}. Raise --symbols to at least "
+                     f"{only_locate + 1}.")
+        routing = f"all events -> {sym} (locate {only_locate})"
+    else:
+        routing = f"spread across {args.symbols} locates (order_id % symbols)"
 
     if not os.path.exists(args.csv):
         sys.exit(f"ERROR: cannot find {args.csv}")
@@ -254,7 +286,7 @@ def main():
                 continue
 
             if mtype == "A":
-                locate = oid % args.symbols
+                locate = only_locate if only_locate is not None else oid % args.symbols
                 ref = next_ref
                 next_ref += 1
                 live[oid] = (locate, side, price, size, ref)
@@ -306,6 +338,7 @@ def main():
         f"frames          : {len(frames)}\n"
         f"total bytes     : {sum(lens)}\n"
         f"symbols         : {args.symbols}\n"
+        f"routing         : {routing}\n"
         f"price scale     : {args.price_scale}\n"
     )
     with open(f"{args.out}_meta.txt", "w") as fh:

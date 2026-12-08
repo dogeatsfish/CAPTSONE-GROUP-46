@@ -39,10 +39,10 @@ git clone <repo-url>
 cd commontrader
 ```
 
-Lint the RTL locally before pushing:
+Run the RTL regression locally before pushing (needs Vivado xsim on `PATH`):
 
 ```bash
-verilator --lint-only -Wall -Irtl/common rtl/**/*.sv
+./sim/run_all_tb.sh
 ```
 
 ### Running the engine + FastAPI service

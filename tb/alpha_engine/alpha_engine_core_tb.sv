@@ -2,7 +2,7 @@
 // alpha_engine_core_tb  -  unit testbench for
 //   rtl/alpha_engine/alpha_engine_core.sv
 //
-// Self-checking SystemVerilog testbench (Verilator --binary --timing).
+// Self-checking SystemVerilog testbench (Vivado xsim).
 //
 // Two DUTs are instantiated from the same stimulus so both required strategies
 // (FS-7 mandates a minimum of two) are covered independently:

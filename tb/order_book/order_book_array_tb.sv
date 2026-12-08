@@ -1,8 +1,8 @@
 //==============================================================================
 // order_book_array_tb  -  unit testbench for rtl/order_book/order_book_array.sv
 //
-// Self-checking SystemVerilog testbench, intended to run under Verilator
-// (--binary --timing). No external stimulus files.
+// Self-checking SystemVerilog testbench, runs under Vivado xsim. No external
+// stimulus files.
 //
 // Coverage:
 //   T1  reset state (all ToB zero, tready high)
@@ -34,7 +34,7 @@ module order_book_array_tb
   logic core_rst_n;
 
   initial core_clk = 1'b0;
-  always #(CORE_PERIOD_NS/2.0) core_clk = ~core_clk;   // 250 MHz, 4 ns period
+  always #(CORE_PERIOD_NS/2.0) core_clk = ~core_clk;   // 225 MHz, 4.444 ns period
 
   //--------------------------------------------------------------------------
   // DUT ports
@@ -90,7 +90,7 @@ module order_book_array_tb
   // Guards that the strobe is genuinely a single-cycle pulse, and that
   // book_busy never exceeds the documented 21-cycle worst case
   // (1 decode + 2 search + NUM_LEVELS shift + 2 commit -- the search and
-  // commit stages were each split in two for 250 MHz timing closure).
+  // commit stages were each split in two for timing closure).
   logic [NUM_ASSETS-1:0] prev_upd;
   int unsigned           busy_run;
   int unsigned           busy_max;

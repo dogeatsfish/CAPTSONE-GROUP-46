@@ -2,11 +2,11 @@
 # Bench manifest -- sourced by the runners, not executed directly.
 #
 # ONE definition of what benches exist, what their top module is called, and
-# which filelist builds them. Both the Verilator runner and the xsim runner read
-# this, so the two flows can never drift apart on source order or top names.
+# which filelist builds them. run_xsim.sh and run_all_tb.sh read this, so source
+# order and top names are defined in one place.
 #
 # Adding a bench: drop a filelist in sim/filelists/<name>.f, add one line here,
-# and both simulators pick it up. Nothing else to touch.
+# and the runners pick it up. Nothing else to touch.
 #
 #   BENCH_TOP[<name>]  = top-level module name
 #   BENCH_ORDER        = execution order for the regression (units, then chip)

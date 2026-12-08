@@ -41,8 +41,32 @@
 //         and pulses msg_done when a message's final byte lands, and
 //     (2) a RESOLVE/EMIT pipeline that runs concurrently with ingest.
 //   The shortest ITCH message (Delete, 19 B) plus its 2-byte MoldUDP length
-//   gives 21 cycles between msg_done pulses; the pipeline needs at most 4, so
+//   gives 21 cycles between msg_done pulses. The resolve FSM is ready for the
+//   next msg_done 6 cycles after the previous one (R_IDLE capture, R_WAIT,
+//   R_WAIT2, R_WAIT3, R_WAIT4, R_EMIT1) and 7 for a Replace (extra R_EMIT2), so
 //   it always retires before the next message completes.
+//
+// PACKET FILTER (PKT_FILTER_EN):
+//   The RX MAC forwards every IPv4 frame, so the parser itself must reject
+//   anything that is not ITCH-over-MoldUDP64. A packet is ACCEPTED only if
+//     byte 0  == 8'h45        IPv4, IHL = 5 (the fixed offsets assume it)
+//     byte 9  == 8'd17        protocol UDP
+//     bytes 22..23 == ITCH_UDP_PORT   UDP destination port (big-endian)
+//   Each byte is compared on its own cycle and folded into the registered flag
+//   pf_ok, so no wide compare sits in front of a clock enable. The verdict is
+//   acted on at byte 24 (a registered flag, well before the MoldUDP64 count at
+//   bytes 46-47). A rejected packet is swallowed in DRAIN until tlast: no
+//   message is parsed, no book update is emitted and parser_error stays low.
+//   The UDP destination-port check is also the hook where a future OUCH-ingress
+//   path (Owen's) would branch off for its own port. No ingress logic exists
+//   here; a different port is simply rejected.
+//
+// PARSER_ERROR:
+//   One-cycle registered pulse for an ACCEPTED packet whose UDP checksum failed.
+//   It is derived from the r_valid flop (not from csum_ok), so the checksum
+//   finalisation path gains no extra logic. It rises two cycles after the tlast
+//   beat is sampled. r_valid keeps its original behaviour and is updated for
+//   every packet, accepted or not.
 //
 // SYMBOL MAPPING:
 //   book_update_t.symbol_id is 8 bits, but ITCH carries an 8-byte ASCII Stock
@@ -61,8 +85,14 @@
 
 module cut_through_parser
   import ct_pkg::*;
+#(
+  // Reject packets that are not IPv4 / UDP / ITCH_UDP_PORT (see PACKET FILTER).
+  parameter bit         PKT_FILTER_EN  = 1'b1,
+  // UDP destination port the host sends ITCH to.
+  parameter logic [15:0] ITCH_UDP_PORT = 16'd50001
+)
 (
-  input  logic                     core_clk,     // 250 MHz (post CDC FIFO)
+  input  logic                     core_clk,     // 225 MHz (post CDC FIFO)
   input  logic                     core_rst_n,
 
   // --- AXI4-Stream slave from RX CDC FIFO -----------------------------------
@@ -79,7 +109,10 @@ module cut_through_parser
   output logic                     m_axis_tvalid,
 
   // --- Integrity flag to Pre-Trade Risk Gateway -----------------------------
-  output logic                     r_valid
+  output logic                     r_valid,
+
+  // --- One-cycle pulse: accepted packet whose UDP checksum failed -----------
+  output logic                     parser_error
 );
 
   //--------------------------------------------------------------------------
@@ -88,8 +121,8 @@ module cut_through_parser
   book_update_t upd;
   assign m_axis_tdata = upd;
 
-  // The parser never back-pressures: ingest capacity (1 B/cycle @ 250 MHz =
-  // 2 Gbps) exceeds the 1 Gbps line rate by 2x.
+  // The parser never back-pressures: ingest capacity (1 B/cycle @ 225 MHz =
+  // 1.8 Gbps) exceeds the 1 Gbps line rate by 1.8x.
   assign s_axis_tready = 1'b1;
 
   //--------------------------------------------------------------------------
@@ -162,9 +195,7 @@ module cut_through_parser
 
   // Full field widths are required to shift in the big-endian bytes, but only
   // the low byte of the locate (symbol_id) is consumed downstream.
-  /* verilator lint_off UNUSEDSIGNAL */
   logic [15:0] stock_locate;
-  /* verilator lint_on UNUSEDSIGNAL */
 
   // Extracted field registers
   logic [PRICE_W-1:0]  f_price;
@@ -180,6 +211,13 @@ module cut_through_parser
   logic [15:0] udp_len, udp_csum_field;
 
   logic msg_done;            // pulses on the final byte of an ITCH message
+
+  // Packet filter state (see PACKET FILTER in the header)
+  localparam logic [7:0] IPV4_VER_IHL  = 8'h45;
+  localparam logic [7:0] IPV4_PROTO_UDP = 8'd17;
+  logic pf_ok;               // every header byte checked so far matched
+  logic pkt_acc;             // filter passed (set at byte 24, cleared at tlast)
+  logic acc_tlast;           // tlast of an accepted packet was seen last cycle
 
   //--------------------------------------------------------------------------
   // Parallel UDP checksum (does NOT gate forwarding -- see note at bottom)
@@ -253,8 +291,16 @@ module cut_through_parser
       csum_odd       <= 1'b0;
       msg_done       <= 1'b0;
       r_valid        <= 1'b1;
+      pf_ok          <= 1'b0;
+      pkt_acc        <= 1'b0;
+      acc_tlast      <= 1'b0;
+      parser_error   <= 1'b0;
     end else begin
-      msg_done <= 1'b0;
+      msg_done     <= 1'b0;
+      acc_tlast    <= 1'b0;
+      // acc_tlast is high for the cycle after an accepted packet's tlast, when
+      // r_valid already holds that packet's checksum verdict.
+      parser_error <= acc_tlast && !r_valid;
 
       if (s_axis_tvalid) begin
 
@@ -285,6 +331,7 @@ module cut_through_parser
             csum_acc  <= 32'd0;
             csum_odd  <= 1'b0;
             csum_hold <= 8'd0;
+            pf_ok     <= (s_axis_tdata == IPV4_VER_IHL);
             state     <= STRIP;
           end
 
@@ -292,6 +339,17 @@ module cut_through_parser
           // IP(20) + UDP(8) + MoldUDP64(20). Capture only what is needed.
           //------------------------------------------------------------------
           STRIP: begin
+            // Packet filter: one byte per cycle, result registered in pf_ok.
+            if (pkt_idx == 16'd9)  pf_ok <= pf_ok && (s_axis_tdata == IPV4_PROTO_UDP);
+            if (pkt_idx == 16'd22) pf_ok <= pf_ok && (s_axis_tdata == ITCH_UDP_PORT[15:8]);
+            if (pkt_idx == 16'd23) pf_ok <= pf_ok && (s_axis_tdata == ITCH_UDP_PORT[7:0]);
+            if (pkt_idx == 16'd24) begin
+              // Hook for a future OUCH-ingress path: a different UDP port would
+              // be routed to that path here instead of being dropped.
+              if (PKT_FILTER_EN && !pf_ok) state <= DRAIN;   // reject: swallow to tlast
+              else                         pkt_acc <= 1'b1;
+            end
+
             case (pkt_idx)
               16'd12, 16'd13, 16'd14, 16'd15: src_ip <= {src_ip[23:0], s_axis_tdata};
               16'd16, 16'd17, 16'd18, 16'd19: dst_ip <= {dst_ip[23:0], s_axis_tdata};
@@ -404,9 +462,11 @@ module cut_through_parser
         // End of packet: finalise the checksum and publish integrity.
         //--------------------------------------------------------------------
         if (s_axis_tlast) begin
-          state   <= IDLE;
-          pkt_idx <= 16'd0;
-          r_valid <= csum_ok;
+          state     <= IDLE;
+          pkt_idx   <= 16'd0;
+          r_valid   <= csum_ok;
+          acc_tlast <= pkt_acc;
+          pkt_acc   <= 1'b0;
         end
       end
     end
@@ -440,9 +500,7 @@ module cut_through_parser
 
   // ITCH order references are 8 bytes; only the low REF_ADDR_W bits index the
   // direct-mapped table (see the Order Reference Table note above).
-  /* verilator lint_off UNUSEDSIGNAL */
   logic [63:0]         p_ref, p_new_ref;
-  /* verilator lint_on UNUSEDSIGNAL */
 
   // SYNCHRONOUS reset (DRC REQP-1839/1840): ref_waddr / ref_raddr / p_ref here
   // drive the ref_table BRAM address pins, so they must not be async-reset.

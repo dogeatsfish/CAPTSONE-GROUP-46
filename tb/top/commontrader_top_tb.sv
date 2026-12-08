@@ -11,7 +11,7 @@
 //        -> Alpha Engine -> Risk Gateway -> TX Gen -> TX CDC FIFO -> TX MAC
 //        -> RGMII -> OUCH Enter Order in an Ethernet frame
 //
-// Runs under Verilator (--binary --timing). rx_mac_core's IDDR stage and
+// Runs under Vivado xsim. rx_mac_core's IDDR stage and
 // tx_mac_core's ODDR stage both fall back to behavioural DDR outside
 // `SYNTHESIS`, so no vendor libraries are needed.
 //
@@ -26,16 +26,11 @@
 //   T7  out-of-range symbol   -- ITCH locate >= NUM_ASSETS is discarded
 //   T8  sustained operation   -- a second packet still produces a valid order,
 //                                and UserRefNum increments as OUCH requires
-//   T9  ingress FCS error     -- corrupt frame raises rx_error and it crosses
-//                                into the core domain (see KNOWN GAP below)
+//   T9  ingress FCS error     -- corrupt frame raises rx_error, it crosses
+//                                into the core domain, and the Risk Gateway
+//                                drops the order (viol_crc) and counts it
+//   T9b bad UDP checksum      -- parser_error drops the order the same way
 //   T10 kill switch (FS-10)   -- destroys the outbound path, latching
-//
-// KNOWN GAP asserted by T9: the Risk Gateway declares viol_crc and
-// viol_blacklist but hardwires both to 0 in its violations vector, so 4 of the
-// 6 required checks are live. T9 proves rx_error reaches the core domain
-// correctly and then asserts that the order is STILL emitted -- documenting the
-// hole rather than hiding it. When viol_crc is enabled, T9 will fail loudly and
-// its expectation is what needs flipping.
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -145,10 +140,12 @@ module commontrader_top_tb
   //--------------------------------------------------------------------------
   // Ingress packet builder (IPv4 / UDP / MoldUDP64 / ITCH)
   //--------------------------------------------------------------------------
-  localparam logic [31:0] SRC_IP   = 32'h0A00_0001;   // 10.0.0.1
-  localparam logic [31:0] DST_IP   = 32'h0A00_0002;   // 10.0.0.2
+  // Host 192.168.0.2 sends ITCH to the FPGA 192.168.0.1, UDP port 50001 (the
+  // parser's packet filter drops anything else).
+  localparam logic [31:0] SRC_IP   = 32'hC0A8_0002;   // 192.168.0.2
+  localparam logic [31:0] DST_IP   = 32'hC0A8_0001;   // 192.168.0.1
   localparam logic [15:0] SRC_PORT = 16'd1234;
-  localparam logic [15:0] DST_PORT = 16'd5678;
+  localparam logic [15:0] DST_PORT = 16'd50001;
 
   logic [7:0] pkt [0:1023];
   int         pkt_len;
@@ -387,6 +384,31 @@ module commontrader_top_tb
     if (dut.core_rst_n && dut.rx_error_sync)
       rx_error_n++;
   end
+  // T9/T9b: cycles from the last corrupt-frame pulse (rx_error_sync or
+  // parser_error) to the next order the Alpha Engine presents to the Risk
+  // Gateway. Shows the corrupt frame still produced an order and how much of
+  // the gateway's drop window it used.
+  int  parser_error_n;   // parser_error pulses (T9b)
+  int  since_rx_err;     // -1 = no corrupt pulse yet
+  int  rx_err_order_gap; // -1 = no order seen since the last corrupt pulse
+  initial begin
+    parser_error_n   = 0;
+    since_rx_err     = -1;
+    rx_err_order_gap = -1;
+  end
+  always @(posedge dut.core_clk) begin
+    if (dut.core_rst_n) begin
+      if (dut.parser_error) parser_error_n++;
+      if (dut.rx_error_sync || dut.parser_error) begin
+        since_rx_err     = 0;
+        rx_err_order_gap = -1;
+      end else if (since_rx_err >= 0) begin
+        since_rx_err++;
+      end
+      if (dut.order_tvalid && since_rx_err >= 0 && rx_err_order_gap < 0)
+        rx_err_order_gap = since_rx_err;
+    end
+  end
 
   //--------------------------------------------------------------------------
   // Shared field checks over a captured OUCH order frame.
@@ -451,6 +473,9 @@ module commontrader_top_tb
   //--------------------------------------------------------------------------
   bit          got;
   int          frames_before;
+  int          corrupt_before;
+  int          err_before;
+  int          perr_before;
   logic [15:0] latency;
 
   initial begin
@@ -558,13 +583,16 @@ module commontrader_top_tb
                       32'd8000, 32'd2 /* UserRefNum increments */);
 
     //------------------------------------------------------------------------
-    $display("\n[T9] Ingress FCS error -> rx_error crosses to the core domain");
+    $display("\n[T9] Ingress FCS error -> rx_error -> order dropped by the Risk Gateway");
     //------------------------------------------------------------------------
-    // KNOWN GAP: the Risk Gateway hardwires viol_crc to 0, so a corrupt packet
-    // does NOT currently suppress the order. This test asserts the CDC path
-    // works AND pins the present (incorrect) behaviour, so enabling viol_crc
-    // will fail here and point straight at the expectation to flip.
-    frames_before = tx_frame_count;
+    // The two Adds make the Alpha Engine emit an order (checked below at the
+    // gateway input). The bad FCS raises rx_error, which crosses into the core
+    // domain and opens the gateway's corrupt-frame window, so the order must be
+    // dropped and counted in u_risk.corrupt_drop_count. FCS corruption leaves
+    // the UDP checksum intact, so parser_error plays no part here.
+    frames_before  = tx_frame_count;
+    corrupt_before = int'(dut.u_risk.corrupt_drop_count);
+    err_before     = rx_error_n;
     build_encap(16'd2);
     itch_add(16'd2, 64'd30, "B", 32'd300, "AMZN    ", 32'd6000);
     itch_add(16'd2, 64'd31, "S", 32'd300, "AMZN    ", 32'd6300);
@@ -573,9 +601,50 @@ module commontrader_top_tb
     send_frame(1'b1);                       // corrupt FCS
     wait_tx_frame(2000, got);
 
-    check_int("T9 rx_error reached the core domain", (rx_error_n > 0) ? 1 : 0, 1);
-    check_int("T9 order still emitted (viol_crc stubbed -- KNOWN GAP)",
-              int'(got), 1);
+    check_int("T9 rx_error reached the core domain", (rx_error_n > err_before) ? 1 : 0, 1);
+    $display("  T9 info: order reached the gateway %0d cycles after rx_error_sync (window %0d)",
+             rx_err_order_gap, dut.u_risk.CORRUPT_DROP_CYCLES);
+    check_int("T9 alpha engine produced an order after rx_error",
+              (rx_err_order_gap >= 0) ? 1 : 0, 1);
+    check_int("T9 order arrived inside the drop window",
+              (rx_err_order_gap >= 0 && rx_err_order_gap <= dut.u_risk.CORRUPT_DROP_CYCLES) ? 1 : 0, 1);
+    check_int("T9 order from the corrupt frame dropped (no OUCH frame)",
+              int'(got), 0);
+    check_int("T9 no TX frame counted", tx_frame_count - frames_before, 0);
+    check_int("T9 corrupt_drop_count incremented by one",
+              int'(dut.u_risk.corrupt_drop_count) - corrupt_before, 1);
+
+    //------------------------------------------------------------------------
+    $display("\n[T9b] Bad UDP checksum -> parser_error -> order dropped by the Risk Gateway");
+    //------------------------------------------------------------------------
+    // Same shape as T9 on the unused asset 4, but with a good FCS and one bit
+    // of the UDP checksum flipped, so only the parser's checksum check fires.
+    frames_before  = tx_frame_count;
+    corrupt_before = int'(dut.u_risk.corrupt_drop_count);
+    err_before     = rx_error_n;
+    perr_before    = parser_error_n;
+    build_encap(16'd2);
+    itch_add(16'd4, 64'd35, "B", 32'd300, "NVDA    ", 32'd4000);
+    itch_add(16'd4, 64'd36, "S", 32'd300, "NVDA    ", 32'd4300);
+    finalize_packet();
+    pkt[27] = pkt[27] ^ 8'h01;              // corrupt the UDP checksum
+
+    send_frame();                           // good FCS
+    wait_tx_frame(2000, got);
+
+    check_int("T9b parser_error pulsed once", parser_error_n - perr_before, 1);
+    check_int("T9b no rx_error (FCS good)", rx_error_n - err_before, 0);
+    $display("  T9b info: order reached the gateway %0d cycles after parser_error (window %0d)",
+             rx_err_order_gap, dut.u_risk.CORRUPT_DROP_CYCLES);
+    check_int("T9b alpha engine produced an order after parser_error",
+              (rx_err_order_gap >= 0) ? 1 : 0, 1);
+    check_int("T9b order arrived inside the drop window",
+              (rx_err_order_gap >= 0 && rx_err_order_gap <= dut.u_risk.CORRUPT_DROP_CYCLES) ? 1 : 0, 1);
+    check_int("T9b order from the bad-checksum frame dropped (no OUCH frame)",
+              int'(got), 0);
+    check_int("T9b no TX frame counted", tx_frame_count - frames_before, 0);
+    check_int("T9b corrupt_drop_count incremented by one",
+              int'(dut.u_risk.corrupt_drop_count) - corrupt_before, 1);
 
     //------------------------------------------------------------------------
     $display("\n[T10] Hardware kill switch (FS-10)");

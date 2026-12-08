@@ -38,9 +38,8 @@
 //    apply to either block as built.)
 //
 // The ODDR instantiation is `ifdef`-guarded with a behavioural equivalent so
-// the whole TX MAC still elaborates under Verilator (rx_mac_core relies on
-// Vivado xsim's unisims and cannot). Everything above the DDR stage is plain
-// RTL and is what the unit testbench exercises.
+// the whole TX MAC elaborates without the Xilinx unisims. Everything above the
+// DDR stage is plain RTL and is what the unit testbench exercises.
 //==============================================================================
 
 module tx_mac_core #(
@@ -233,7 +232,7 @@ module tx_mac_core #(
         //--------------------------------------------------------------------
         // Payload straight from the FIFO.
         //
-        // The FIFO is written at 250 MHz and drained here at 125 MHz, so it
+        // The FIFO is written at 225 MHz and drained here at 125 MHz, so it
         // fills faster than it empties and cannot underrun once a frame has
         // started. If it ever does (a bug upstream), tx_er is asserted so the
         // peer discards the frame instead of silently accepting a short one.

@@ -238,8 +238,7 @@ L1, now pinned by a regression test).
 - [x] `sim/` now has run scripts for all 8 RTL testbenches (PR #16 added the
       2 that were missing: `risk_gateway`, `rx_mac`), plus a proper
       regression harness (`sim/regression_crv.sh`, `sim/run_all_tb.sh`,
-      `sim/README.md` documents the whole flow, both Verilator and Vivado
-      xsim supported). Per Victor: team-wide regressions are all passing,
+      `sim/README.md` documents the xsim flow). Per Victor: team-wide regressions are all passing,
       and there's a bitstream with timing closed.
 - [ ] `.github/workflows/ci.yml`'s RTL lint is still `workflow_dispatch`
       (manual) only, so nothing runs automatically on push/PR — worth

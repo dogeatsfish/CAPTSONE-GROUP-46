@@ -35,7 +35,7 @@ package ct_pkg;
   parameter int QTY_W            = 32;
   parameter int SIDE_W           = 1;            // 0 = bid, 1 = ask
   parameter int TYPE_W           = 2;            // add / modify / delete
-  parameter int TIMESTAMP_W      = 16;           // latency delta, 4 ns/tick, 262 us range
+  parameter int TIMESTAMP_W      = 16;           // latency delta, 4.444 ns/tick, ~291 us range
   parameter int TICKER_W         = 64;           // 8 ASCII chars, space-padded (OUCH)
   parameter int USERREF_W        = 32;           // OUCH UserRefNum
 

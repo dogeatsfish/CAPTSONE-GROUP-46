@@ -319,8 +319,8 @@ module commontrader_replay_tb
       offset += int'(fr_lens[f]);
 
       // Let the last message of the frame finish resolving and committing:
-      // parser resolve/emit is ~4 cycles and the book's worst case is 19, both
-      // in the 250 MHz domain, so 40 RGMII cycles is comfortably clear.
+      // parser resolve/emit is 6-7 cycles and the book's worst case is 19, both
+      // in the 225 MHz domain, so 40 RGMII cycles is comfortably clear.
       repeat (40) @(posedge rgmii_rx_clk);
       check_tob(f);
     end
@@ -370,7 +370,7 @@ module commontrader_replay_tb
     check_int("R1 Order Book never stalled parser",  book_stall_n,           0);
     check_int("R2 frames with a ToB mismatch",       tob_mismatch_frames,    0);
     check_int("R3 TX CDC FIFO never overflowed",     int'(tx_fifo_overflow), 0);
-    // The 16-bit counter spans 65536 ticks x 4 ns = 262 us. A replay longer
+    // The 16-bit counter spans 65536 ticks x 4.444 ns = ~291 us. A replay longer
     // than that MUST wrap -- that is the counter working, not a fault. What
     // would actually invalidate FS-12 telemetry is a single measurement
     // exceeding the range, which cannot happen while end-to-end latency is

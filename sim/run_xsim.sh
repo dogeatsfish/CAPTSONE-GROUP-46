@@ -13,8 +13,8 @@
 #                                              entirely; this IS the same
 #                                              build your regression uses.
 #
-# Reads the SAME sim/filelists/<bench>.f and the SAME sim/benches.sh manifest as
-# the Verilator runner, so the two flows cannot drift apart.
+# Reads sim/filelists/<bench>.f and the sim/benches.sh manifest, the same inputs
+# run_all_tb.sh and vivado/create_sim_sets.tcl use.
 #
 # Requires the Vivado toolchain on PATH (xvlog / xelab / xsim). Source Xilinx's
 # settings64.sh first if they are not already there.

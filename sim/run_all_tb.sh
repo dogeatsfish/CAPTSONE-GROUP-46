@@ -2,8 +2,7 @@
 #==============================================================================
 # Full regression: every unit testbench plus the full-chip integration bench.
 #
-#   ./sim/run_all_tb.sh                        all benches under Verilator
-#   ./sim/run_all_tb.sh --sim xsim             same benches under Vivado xsim
+#   ./sim/run_all_tb.sh                        all benches under Vivado xsim
 #   ./sim/run_all_tb.sh -q                     summary only, no failure excerpts
 #   ./sim/run_all_tb.sh +SEED=42               forward a plusarg to every bench
 #   ./sim/run_all_tb.sh order_book_crv +NTXN=50000
@@ -17,9 +16,7 @@
 # without sitting through the whole regression.
 #
 # Bench list, top modules and source lists all come from sim/benches.sh and
-# sim/filelists/, shared with both runners -- so "it passes in Verilator but not
-# xsim" can only ever be a real RTL/TB portability issue, never a difference in
-# what got compiled.
+# sim/filelists/.
 #
 # Exits non-zero if any bench fails or fails to build, so this is safe to gate
 # a merge on.
@@ -36,7 +33,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 source sim/benches.sh
 
-SIM="verilator"
+SIM="xsim"
 QUIET=0
 PLUSARGS=()
 SELECTED=()
@@ -45,7 +42,7 @@ while [[ $# -gt 0 ]]; do
     --sim) SIM="${2:-}"; shift 2 ;;
     -q)    QUIET=1; shift ;;
     +*)    PLUSARGS+=("$1"); shift ;;
-    -*)    echo "usage: $0 [--sim verilator|xsim] [-q] [+PLUSARG=v ...] [bench ...]" >&2
+    -*)    echo "usage: $0 [--sim xsim] [-q] [+PLUSARG=v ...] [bench ...]" >&2
            exit 2 ;;
     *)     SELECTED+=("$1"); shift ;;
   esac
@@ -66,10 +63,10 @@ else
   RUN_LIST=("${BENCH_ORDER[@]}")
 fi
 
+# --sim is kept only so old docs and habits still work; xsim is the only simulator.
 case "$SIM" in
-  verilator) RUNNER="sim/run_verilator.sh" ;;
-  xsim)      RUNNER="sim/run_xsim.sh" ;;
-  *)         echo "unknown simulator '$SIM' (expected verilator or xsim)" >&2; exit 2 ;;
+  xsim) RUNNER="sim/run_xsim.sh" ;;
+  *)    echo "only xsim is supported (Verilator was retired)" >&2; exit 2 ;;
 esac
 
 LOG_DIR="sim/logs/$SIM"

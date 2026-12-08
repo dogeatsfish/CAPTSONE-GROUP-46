@@ -72,11 +72,30 @@ module tb_rx_mac_core();
     int         rx_tlast_n;
     int         rx_error_n;
 
+    // Free-running cycle count plus the cycle of the most recent tlast and
+    // rx_error, so the bench can check that rx_error trails tlast by exactly
+    // one cycle (registered pulse).
+    int         cyc;
+    int         tlast_cyc;
+    int         error_cyc;
+
     initial begin
         rx_idx     = 0;
         rx_tlast_n = 0;
         rx_error_n = 0;
+        cyc        = 0;
+        tlast_cyc  = -100;
+        error_cyc  = -200;
     end
+
+    // Zero the recorder at the start of a scenario.
+    task automatic arm_recorder();
+        rx_idx     = 0;
+        rx_tlast_n = 0;
+        rx_error_n = 0;
+        tlast_cyc  = -100;
+        error_cyc  = -200;
+    endtask
 
     // PURE RECORDER. Two deliberate structural choices, both about portability:
     //
@@ -100,11 +119,18 @@ module tb_rx_mac_core();
     // Half a cycle later everything is settled, in any simulator, and it needs
     // no #delay so there is no timescale dependence either.
     always @(negedge rgmii_rx_clk) begin
-        if (rx_error) rx_error_n++;
+        cyc++;
+        if (rx_error) begin
+            rx_error_n++;
+            error_cyc = cyc;
+        end
         if (m_axis_tvalid) begin
             if (rx_idx < 256) rx_buf[rx_idx] = m_axis_tdata;
             rx_idx++;
-            if (m_axis_tlast) rx_tlast_n++;
+            if (m_axis_tlast) begin
+                rx_tlast_n++;
+                tlast_cyc = cyc;
+            end
         end
     end
 
@@ -134,89 +160,136 @@ module tb_rx_mac_core();
         rgmii_rx_ctl = 1'b1 ^ err; // XOR with RX_ER
     endtask
 
-    // Assemble and drive a full Ethernet MAC frame
-    int frame_num = 0;
+    // Drive one byte time with explicit RXDV and RXER (same pin timing as
+    // send_byte). RGMII carries RXDV on the rising edge and RXDV ^ RXER on the
+    // falling edge, so RXDV=0 with RXER=1 puts a 1 on the falling-edge rx_ctl:
+    // that is carrier extension / false carrier, which is NOT a frame error.
+    task automatic send_raw(input logic [7:0] data, input logic dv, input logic er);
+        @(negedge rgmii_rx_clk);
+        #2;
+        rgmii_rxd    = data[3:0];
+        rgmii_rx_ctl = dv;
+        @(posedge rgmii_rx_clk);
+        #2;
+        rgmii_rxd    = data[7:4];
+        rgmii_rx_ctl = dv ^ er;
+    endtask
 
-    task automatic send_frame(
-        input byte payload[],
-        input bit corrupt_crc = 0,
-        input int preamble_length = 7
+    // n idle byte times (RXDV=0), optionally with RXER=1 and a data pattern.
+    task automatic send_idle(input int n, input logic er = 0, input logic [7:0] data = 8'h00);
+        repeat (n) send_raw(data, 1'b0, er);
+    endtask
+
+    // IEEE 802.3 CRC-32 (right-shifting) over a byte array, returned as the FCS
+    // value whose LSB is transmitted first.
+    //
+    // The input is `byte`, which is SIGNED. XORing it straight into a 32-bit
+    // accumulator leaves the width extension of any byte >= 0x80 (every MAC
+    // address byte here, and half of payload_1) dependent on how the simulator
+    // resolves mixed-signedness operands. Mask to 8 bits explicitly so the value
+    // is unambiguous everywhere.
+    function automatic logic [31:0] calc_fcs(input byte data[]);
+        logic [31:0] c;
+        c = 32'hFFFFFFFF;
+        for (int i = 0; i < data.size(); i++) begin
+            c = c ^ {24'h0, (data[i] & 8'hFF)};
+            for (int j = 0; j < 8; j++) begin
+                if (c[0]) c = (c >> 1) ^ 32'hEDB88320;
+                else      c = (c >> 1);
+            end
+        end
+        return ~c;
+    endfunction
+
+    // Drive one frame on the wire: preamble, SFD, 14-byte header, payload, FCS.
+    // Does NOT drive any idle afterwards and does NOT touch the recorder, so
+    // callers can chain frames with an exact inter-frame gap.
+    //
+    //   ethertype     header bytes 12/13
+    //   corrupt_crc   invert the FCS
+    //   rxer_byte     index into header+payload of a byte to send with RXER=1
+    //                 (-1 = none)
+    //   trunc_bytes   send only this many header/payload bytes and no FCS
+    //                 (-1 = whole frame); used for runts and aborted frames
+    task automatic tx_frame(
+        input byte          payload[],
+        input logic [15:0]  ethertype       = 16'h0800,
+        input bit           corrupt_crc     = 0,
+        input int           preamble_length = 7,
+        input int           rxer_byte       = -1,
+        input int           trunc_bytes     = -1
     );
         byte frame_data[];
         int frame_len;
-        int mismatches;
+        int n_send;
         logic [31:0] crc_val;
-        
+
         // 14-byte Ethernet Header + Payload
         frame_len = 14 + payload.size();
         frame_data = new[frame_len];
-        
+
         // Populate Dummy MAC Header
         for(int i = 0; i < 6; i++)  frame_data[i] = 8'hAA; // Dest MAC
         for(int i = 6; i < 12; i++) frame_data[i] = 8'hBB; // Src MAC
-        frame_data[12] = 8'h08; // EtherType (IPv4)
-        frame_data[13] = 8'h00;
-        
+        frame_data[12] = ethertype[15:8]; // EtherType (0x0800 = IPv4)
+        frame_data[13] = ethertype[7:0];
+
         // Populate Payload
         for(int i = 0; i < payload.size(); i++) begin
             frame_data[14 + i] = payload[i];
         end
 
+        // Standard FCS over header + payload, inverted if an error is requested
+        crc_val = calc_fcs(frame_data);
+        if (corrupt_crc) crc_val = ~crc_val;
+
+        n_send = (trunc_bytes >= 0 && trunc_bytes < frame_len) ? trunc_bytes : frame_len;
+
+        // 1. Preamble (Variable length)
+        for(int i = 0; i < preamble_length; i++) send_byte(8'h55);
+
+        // 2. Start Frame Delimiter (SFD)
+        send_byte(8'hD5);
+
+        // 3. Header + Payload
+        for(int i = 0; i < n_send; i++) send_byte(frame_data[i], (i == rxer_byte));
+
+        // 4. Frame Check Sequence (4 Bytes, LSB transmitted first)
+        if (n_send == frame_len) begin
+            send_byte(crc_val[7:0]);
+            send_byte(crc_val[15:8]);
+            send_byte(crc_val[23:16]);
+            send_byte(crc_val[31:24]);
+        end
+    endtask
+
+    // Send a frame, let the pipeline drain, and check what the DUT streamed.
+    int frame_num = 0;
+
+    task automatic send_frame(
+        input byte          payload[],
+        input bit           corrupt_crc     = 0,
+        input int           preamble_length = 7,
+        input logic [15:0]  ethertype       = 16'h0800,
+        input int           rxer_byte       = -1
+    );
+        int mismatches;
+        bit expect_err;
+
+        expect_err = corrupt_crc || (rxer_byte >= 0);
+
         // Arm the recorder. The DUT must hand up exactly this payload, with the
         // L2 header and the FCS already stripped.
         frame_num++;
-        rx_idx     = 0;
-        rx_tlast_n = 0;
-        rx_error_n = 0;
-        
-        // Compute Standard IEEE 802.3 CRC-32 (Right-Shifting).
-        //
-        // frame_data is `byte`, which is SIGNED. XORing it straight into a
-        // 32-bit accumulator leaves the width extension of any byte >= 0x80
-        // (every MAC address byte here, and half of payload_1) dependent on how
-        // the simulator resolves mixed-signedness operands. Mask to 8 bits
-        // explicitly so the value is unambiguous everywhere.
-        crc_val = 32'hFFFFFFFF;
-        for (int i = 0; i < frame_len; i++) begin
-            crc_val = crc_val ^ {24'h0, (frame_data[i] & 8'hFF)};
-            for (int j = 0; j < 8; j++) begin
-                if (crc_val[0]) crc_val = (crc_val >> 1) ^ 32'hEDB88320;
-                else            crc_val = (crc_val >> 1);
-            end
-        end
-        crc_val = ~crc_val; // Invert to get final FCS
-        
-        // Inject error if requested
-        if (corrupt_crc) crc_val = ~crc_val; 
-        
-        // -----------------------------------------------------------------
-        // Transmission Sequence
-        // -----------------------------------------------------------------
-        $display("\n[%0t ns] --- Starting Frame Transmission ---", $time);
-        
-        // 1. Preamble (Variable length)
-        for(int i = 0; i < preamble_length; i++) send_byte(8'h55);
-        
-        // 2. Start Frame Delimiter (SFD)
-        send_byte(8'hD5);
-        
-        // 3. Header + Payload
-        for(int i = 0; i < frame_len; i++) send_byte(frame_data[i]);
-        
-        // 4. Frame Check Sequence (4 Bytes, LSB transmitted first)
-        send_byte(crc_val[7:0]);
-        send_byte(crc_val[15:8]);
-        send_byte(crc_val[23:16]);
-        send_byte(crc_val[31:24]);
-        
-        // 5. End of Packet (Return to Idle)
-        @(negedge rgmii_rx_clk);
-        #2;
-        rgmii_rx_ctl = 0;
-        rgmii_rxd    = 0;
+        arm_recorder();
 
-        // Let the DDR pipeline and the sliding window flush.
-        repeat(12) @(posedge rgmii_rx_clk);   // inter-frame gap
+        $display("\n[%0t ns] --- Starting Frame Transmission ---", $time);
+        tx_frame(payload, ethertype, corrupt_crc, preamble_length, rxer_byte);
+
+        // End of packet (return to idle), then let the DDR pipeline and the
+        // sliding window flush.
+        send_idle(12);
+        repeat(4) @(posedge rgmii_rx_clk);
 
         mismatches = 0;
         for (int i = 0; i < payload.size() && i < rx_idx; i++)
@@ -228,8 +301,31 @@ module tb_rx_mac_core();
                   mismatches, 0);
         check_int($sformatf("F%0d tlast asserted exactly once", frame_num),
                   rx_tlast_n, 1);
-        check_int($sformatf("F%0d rx_error (CRC)", frame_num),
-                  (rx_error_n > 0) ? 1 : 0, int'(corrupt_crc));
+        // Exactly one pulse for a bad frame, none for a good one.
+        check_int($sformatf("F%0d rx_error pulse count", frame_num),
+                  rx_error_n, int'(expect_err));
+        // rx_error is registered: it follows the tlast cycle by exactly one.
+        if (expect_err)
+            check_int($sformatf("F%0d rx_error one cycle after tlast", frame_num),
+                      error_cyc - tlast_cyc, 1);
+    endtask
+
+    // Send a frame that the DUT must swallow completely.
+    task automatic send_expect_nothing(
+        input string        name,
+        input byte          payload[],
+        input logic [15:0]  ethertype   = 16'h0800,
+        input bit           corrupt_crc = 0,
+        input int           trunc_bytes = -1
+    );
+        arm_recorder();
+        $display("\n[%0t ns] --- %s ---", $time, name);
+        tx_frame(payload, ethertype, corrupt_crc, 7, -1, trunc_bytes);
+        send_idle(12);
+        repeat(4) @(posedge rgmii_rx_clk);
+        check_int({name, ": no tvalid"},   rx_idx,     0);
+        check_int({name, ": no tlast"},    rx_tlast_n, 0);
+        check_int({name, ": no rx_error"}, rx_error_n, 0);
     endtask
 
     // =========================================================================
@@ -238,8 +334,15 @@ module tb_rx_mac_core();
     byte payload_1[] = '{8'hDE, 8'hAD, 8'hBE, 8'hEF, 8'h11, 8'h22, 8'h33, 8'h44};
     byte payload_2[] = '{8'hC0, 8'hFF, 8'hEE, 8'h00, 8'hFF};
     byte payload_3[] = '{8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, 8'h07, 8'h08, 8'h09, 8'h0A};
+    // Non-IPv4 payload (ARP / IPv6 sized), used with a foreign EtherType.
+    byte payload_big[];
+
+    int exp_mismatch;
 
     initial begin
+        payload_big = new[46];
+        for (int i = 0; i < 46; i++) payload_big[i] = 8'(i * 7 + 3);
+
         // Initialize lines
         rgmii_rst_n  = 0;
         rgmii_rxd    = 0;
@@ -254,11 +357,11 @@ module tb_rx_mac_core();
         $display("Starting RX MAC Edge-Case Testbench");
         $display("=================================================");
 
-        // Edge Case 1: Standard Frame
+        // Edge Case 1: Standard Frame (T-g: good frame, rx_error never fires)
         $display("\n---> Test 1: Standard Valid Frame");
         send_frame(payload_1, 0, 7);
 
-        // Edge Case 2: Bad CRC Evaluation (Gate Trigger)
+        // Edge Case 2: Bad CRC Evaluation (Gate Trigger) (T-g: exactly one pulse)
         $display("\n---> Test 2: Frame with Corrupt FCS");
         send_frame(payload_2, 1, 7);
 
@@ -270,6 +373,80 @@ module tb_rx_mac_core();
         $display("\n---> Test 4: Back-to-Back Line Rate Burst");
         send_frame(payload_1, 0, 7);
         send_frame(payload_2, 0, 7); // Sending payload 2 with GOOD CRC this time
+
+        // T-a: RXER with RXDV=0 (carrier extension / false carrier) is not an
+        // error and must not produce any output.
+        $display("\n---> Test 5 (T-a): RXER during idle");
+        arm_recorder();
+        send_idle(6, 1, 8'h0F);   // carrier extension
+        send_idle(3, 1, 8'h0E);   // false carrier
+        send_idle(3, 1, 8'h00);
+        send_idle(4);
+        repeat(4) @(posedge rgmii_rx_clk);
+        check_int("T-a idle RXER: no rx_error", rx_error_n, 0);
+        check_int("T-a idle RXER: no tvalid",   rx_idx,     0);
+        check_int("T-a idle RXER: no tlast",    rx_tlast_n, 0);
+        send_frame(payload_1, 0, 7);   // MAC still healthy afterwards
+
+        // T-b: RXER on one byte mid-payload of an otherwise good frame.
+        $display("\n---> Test 6 (T-b): RXER mid-payload");
+        send_frame(payload_3, 0, 7, 16'h0800, 14 + 3);
+        // RXER inside the L2 header is also a frame error.
+        $display("\n---> Test 6b: RXER inside the L2 header");
+        send_frame(payload_1, 0, 7, 16'h0800, 5);
+
+        // T-c: runt. Preamble + SFD + only 10 header bytes, then idle.
+        $display("\n---> Test 7 (T-c): Runt frame (10 header bytes)");
+        send_expect_nothing("T-c runt(10)", payload_3, 16'h0800, 0, 10);
+        // Frame that ends while the window is still filling (18 bytes).
+        send_expect_nothing("T-c runt(18)", payload_3, 16'h0800, 0, 18);
+        send_frame(payload_2, 0, 7);   // next good frame is received correctly
+
+        // T-d: non-IPv4 EtherTypes are dropped silently, even with a valid FCS.
+        $display("\n---> Test 8 (T-d): ARP / IPv6 frames dropped");
+        send_expect_nothing("T-d ARP 0x0806",  payload_big, 16'h0806);
+        send_expect_nothing("T-d IPv6 0x86DD", payload_big, 16'h86DD);
+        send_expect_nothing("T-d ARP bad FCS", payload_big, 16'h0806, 1);
+        send_frame(payload_1, 0, 7);   // FSM recovered
+
+        // T-e: two good frames separated by the minimum gap: 12 idle byte
+        // times, then 7x 0x55 + 0xD5. Recorder is armed once for both.
+        $display("\n---> Test 9 (T-e): Back-to-back frames, minimum gap");
+        arm_recorder();
+        tx_frame(payload_1);
+        send_idle(12);
+        tx_frame(payload_2);
+        send_idle(12);
+        repeat(4) @(posedge rgmii_rx_clk);
+        exp_mismatch = 0;
+        for (int i = 0; i < payload_1.size() && i < rx_idx; i++)
+            if (rx_buf[i] !== payload_1[i]) exp_mismatch++;
+        for (int i = 0; i < payload_2.size() && (payload_1.size() + i) < rx_idx; i++)
+            if (rx_buf[payload_1.size() + i] !== payload_2[i]) exp_mismatch++;
+        check_int("T-e total byte count", rx_idx, payload_1.size() + payload_2.size());
+        check_int("T-e contents",         exp_mismatch, 0);
+        check_int("T-e one tlast per frame", rx_tlast_n, 2);
+        check_int("T-e no rx_error",      rx_error_n, 0);
+
+        // T-f: reset in the middle of a frame, then a good frame.
+        $display("\n---> Test 10 (T-f): Reset mid-frame");
+        arm_recorder();
+        tx_frame(payload_3, 16'h0800, 0, 7, -1, 20);   // DUT is streaming
+        rgmii_rst_n  = 0;
+        rgmii_rxd    = 0;
+        rgmii_rx_ctl = 0;
+        @(negedge rgmii_rx_clk);
+        check_int("T-f tvalid low in reset",   m_axis_tvalid, 0);
+        check_int("T-f rx_error low in reset", rx_error,      0);
+        repeat(3) @(posedge rgmii_rx_clk);
+        #2;
+        rgmii_rst_n = 1;
+        arm_recorder();
+        repeat(4) @(posedge rgmii_rx_clk);
+        check_int("T-f nothing streamed after reset", rx_idx,     0);
+        check_int("T-f no rx_error after reset",      rx_error_n, 0);
+        send_frame(payload_2, 0, 7);
+        send_frame(payload_3, 1, 7);   // and the error path still works
 
         $display("\n=================================================");
         $display("  tb_rx_mac_core : %0d checks, %0d failures", checks, errors);

@@ -30,7 +30,7 @@
 module outbound_tx_generator
   import ct_pkg::*;
 (
-  input  logic                   core_clk,     // 250 MHz
+  input  logic                   core_clk,     // 225 MHz
   input  logic                   core_rst_n,
 
   // --- AXI4-Stream slave from Pre-Trade Risk Gateway ------------------------
@@ -149,7 +149,7 @@ module outbound_tx_generator
   //
   // TIMING (ROUND 5/6, -1.4 ns): the checksum is ~fold(fold(BASE + ip_ident)).
   // The base add plus the two DEPENDENT carry folds are ~13 CARRY4 -- too deep
-  // for one 250 MHz cycle. Constant-folding the header words did NOT help,
+  // for one cycle at the original 250 MHz target. Constant-folding the header words did NOT help,
   // because the depth is the fold CHAIN, not the constant adds. Since ip_ident
   // changes only once per packet (>=168 cycles apart), the checksum is PRECOMPUTED
   // continuously in a 2-stage pipeline (ip_csum_raw -> ip_csum_pre) and simply

@@ -2,7 +2,7 @@
 // outbound_tx_generator_tb  -  unit testbench for
 //   rtl/tx_gen/outbound_tx_generator.sv
 //
-// Self-checking SystemVerilog testbench (Verilator --binary --timing).
+// Self-checking SystemVerilog testbench (Vivado xsim).
 //
 // Strategy: drive an approved trade, capture the serialised byte stream, and
 // compare it against a golden packet rebuilt independently in the bench. On top
@@ -61,7 +61,7 @@ module outbound_tx_generator_tb
   logic                   m_axis_tlast;
 
   initial core_clk = 1'b0;
-  always #(CORE_PERIOD_NS/2.0) core_clk = ~core_clk;   // 250 MHz
+  always #(CORE_PERIOD_NS/2.0) core_clk = ~core_clk;   // 225 MHz, 4.444 ns period
 
   // Shared free-running timestamp counter (top-level in the real system).
   always_ff @(posedge core_clk or negedge core_rst_n) begin

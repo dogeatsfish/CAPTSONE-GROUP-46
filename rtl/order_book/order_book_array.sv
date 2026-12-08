@@ -4,10 +4,13 @@
 // On-chip market database. Maintains NUM_LEVELS price levels per side for each
 // of NUM_ASSETS assets.
 //
-// Hybrid storage:
-//   - Full depth in BRAM (one block per book): dense, 1-2 cycle read latency.
-//   - Top-of-book (level 0 of each side) shadowed in flip-flops: zero read
-//     latency, no handshake. This is what satisfies FS-6's zero-wait
+// Storage (all flip-flops, no BRAM):
+//   - Full depth: `book[NUM_ASSETS][2][NUM_LEVELS]` is inferred as FLIP-FLOPS
+//     (5 x 2 x 16 x 64 bits = 10,240 flops), not BRAM. Whole-design utilisation
+//     is ~17k FFs; the ~3.5 BRAM tiles in the design belong to the parser's
+//     reference table. The depth read port registers its output (1 cycle).
+//   - Top-of-book (level 0 of each side) also shadowed in its own flip-flops:
+//     zero read latency, no handshake. This is what satisfies FS-6's zero-wait
 //     requirement and preserves the Alpha Engine's 4-cycle FS-7 budget.
 //
 // The array applies PRICE-LEVEL updates only. It has no knowledge of ITCH or of
@@ -21,7 +24,8 @@
 // versus 168 cycles of minimum packet inter-arrival, so s_axis_tready never
 // needs to de-assert.
 //
-// TIMING PIPELINE (250 MHz closure -- see docs/timing_closure.md)
+// TIMING PIPELINE (closure history; the runs below targeted the original 250 MHz
+//   -- the core clock is now 225 MHz -- see docs/reports/timing_closure.md)
 //   The first synthesis run failed timing by -6.7 ns: SEARCH resolved the
 //   asset/side mux + 16 parallel 32-bit comparators + a serial 16-level
 //   priority cascade in ONE cycle, and WRITE_COMMIT read a variable-indexed
@@ -82,7 +86,7 @@
 module order_book_array
   import ct_pkg::*;
 (
-  input  logic                       core_clk,     // 250 MHz
+  input  logic                       core_clk,     // 225 MHz
   input  logic                       core_rst_n,
 
   // --- AXI4-Stream slave from Cut-through Stream Parser ---------------------
@@ -303,7 +307,7 @@ module order_book_array
   // the "worse price" comparison flips with the side.
   //
   // TIMING: the results are REGISTERED here rather than fed straight into the
-  // priority encode -- the comparators alone are a full cycle at 250 MHz.
+  // priority encode -- the comparators alone were a full cycle at the original 250 MHz target.
   // Chaining the 16-level priority cascade behind them was the original -6.7 ns
   // critical path. The operands are now the LOCAL `sel` slice (loaded in LOAD),
   // not the die-spanning book -- that removed the -3.1 ns route-bound residue.
