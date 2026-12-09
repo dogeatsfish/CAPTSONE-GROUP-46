@@ -10,6 +10,8 @@
 #
 #   BENCH_TOP[<name>]  = top-level module name
 #   BENCH_ORDER        = execution order for the regression (units, then chip)
+#   BENCH_SLOW         = benches that take minutes, not seconds; run_all_tb.sh
+#                        --quick skips them (and says so in its summary)
 #==============================================================================
 
 declare -A BENCH_TOP=(
@@ -47,5 +49,10 @@ BENCH_ORDER=(
   integration
   replay
   integration_crv
+  board_mirror
+)
+
+# Slow benches (board_mirror: 6-12 minutes, the rest 20-35 s each).
+BENCH_SLOW=(
   board_mirror
 )

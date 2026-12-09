@@ -3,7 +3,7 @@
 # want it: run to $finish (not the 1000 ns default) and with plusargs applied.
 #
 #   Source once per Vivado session (project already open):
-#     source {c:/Users/victo/OneDrive/Desktop/UW Programming/ECE_498/CAPTSONE-GROUP-46/vivado/run_bench.tcl}
+#     source {<repo>/vivado/scripts/run_bench.tcl}
 #
 #   Then:
 #     run_bench sim_integration                          ;# run to $finish

@@ -11,7 +11,7 @@
 #   Run from Vivado's Tcl Console (Window > Tcl Console) with the CAPSTONE
 #   project already open:
 #
-#     source {vivado/create_sim_sets.tcl}
+#     source {<repo>/vivado/scripts/create_sim_sets.tcl}
 #
 #   Reads sim/benches.sh and sim/filelists/*.f directly instead of hardcoding
 #   the bench -> top -> tb-file mapping a second time, so it can't drift from

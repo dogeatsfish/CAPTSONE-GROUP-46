@@ -59,7 +59,9 @@
 //       dropped for a full gateway queue
 //   M4  every OUCH frame decodes cleanly (ct_tb_pkg::check_egress_frame),
 //       quantity 1..LOT_SIZE, UserRefNum increasing, latency in the window
-//       (LAT_MAX plus the longest frame's wire time: orders wait for the verdict)
+//       (LAT_MAX plus the longest frame's wire time: orders wait for the verdict),
+//       and each order's latency inside its own frame's bound
+//       (ct_tb_pkg::lat_tracker)
 //   M5  OUCH frames at the pins == orders approved by the gateway; the
 //       gateway made no rate-limit drop (see above); no signal was blocked by
 //       the alpha cooldown after a SW gap longer than the cooldown
@@ -254,6 +256,12 @@ module commontrader_board_mirror_tb
   // (8 ns per byte, plus preamble and FCS). Set in main.
   int lat_max_held = LAT_MAX;
 
+  // Per-order bound from the order's own frame (ct_tb_pkg::lat_tracker).
+  lat_tracker lat = new();
+
+  always @(negedge dut.core_clk)
+    if (dut.core_rst_n) lat.clk(dut.tx_tvalid, dut.trade_tready, $realtime);
+
   // One decoded order in golden.txt's format (sim/tools/ouch_decode.cpp).
   function automatic string order_line(int in_idx, ouch_enter_t o);
     string sym;
@@ -271,6 +279,7 @@ module commontrader_board_mirror_tb
     ouch_enter_t o;
     string       errs[$];
     string       hex;
+    string       lat_msg;
     int          in_idx;
     while (u_txmon.frames.size() > 0) begin
       fr = u_txmon.frames.pop_front();
@@ -295,6 +304,9 @@ module commontrader_board_mirror_tb
         if (o.latency < LAT_MIN || o.latency > lat_max_held)
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
                                    o.latency, LAT_MIN, lat_max_held));
+        checks++;
+        lat_msg = lat.check(int'(o.latency));
+        if (lat_msg != "") errs.push_back(lat_msg);
       end
       if (errs.size() != 0) begin
         errors++;
@@ -321,6 +333,8 @@ module commontrader_board_mirror_tb
   endtask
 
   task automatic send_frame(input int offset, input int len);
+    realtime t_first;
+    t_first = $realtime;
     for (int i = 0; i < 7; i++) send_byte(8'h55);
     send_byte(8'hD5);
     for (int i = 0; i < len; i++) send_byte(fr_bytes[offset + i]);
@@ -328,6 +342,7 @@ module commontrader_board_mirror_tb
     #2;
     rgmii_rx_ctl = 1'b0;
     rgmii_rxd    = 4'h0;
+    lat.frame(t_first, $realtime);
   endtask
 
   task automatic load_golden();
@@ -450,6 +465,7 @@ module commontrader_board_mirror_tb
              n_alpha_orders, n_approved, n_rate_drops, orders_out);
     $display("  cooldown: %0d signals blocked, %0d of them after a SW gap longer than the cooldown",
              n_cool_blocked, n_cool_board);
+    $display("  %s", lat.report());
     $display("  capture written to %s\n", f_capture);
 
     check_int("M1 ITCH messages accepted by the book",   n_book_msgs,        n_frames);

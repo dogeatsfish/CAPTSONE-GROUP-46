@@ -268,8 +268,13 @@ module cut_through_parser
   logic [15:0] csum_word;    // the 16-bit word completed by the current byte
   logic [16:0] csum_add;     // what gets added to csum_acc this beat
   assign csum_word = csum_odd ? {csum_hold, s_axis_tdata} : {s_axis_tdata, 8'h00};
-  assign csum_add  = (pkt_idx == 16'(UDP_LEN_LO)) ? {csum_word, 1'b0}   // UDP length x2
-                                                  : {1'b0, csum_word};
+  // One-bit flags equal to (pkt_idx == UDP_LEN_LO) and (pkt_idx >= CSUM_START),
+  // computed one byte ahead so the checksum add starts from a flop and not from
+  // a 16-bit compare of pkt_idx.
+  logic        csum_len_lo;
+  logic        csum_on;
+  assign csum_add  = csum_len_lo ? {csum_word, 1'b0}   // UDP length x2
+                                 : {1'b0, csum_word};
 
   // Verdict, from flops only: fold16(csum_acc) == 16'hFFFF. One fold of a
   // 32-bit sum is at most 17'h1_FFFE, so the second fold (adding the carry back)
@@ -295,6 +300,8 @@ module cut_through_parser
     if (!core_rst_n) begin
       state          <= IDLE;
       pkt_idx        <= 16'd0;
+      csum_len_lo    <= 1'b0;
+      csum_on        <= 1'b0;
       msg_count      <= 16'd0;
       wire_msg_len    <= 16'd0;
       wire_msg_len_m1 <= 16'd0;
@@ -338,7 +345,7 @@ module cut_through_parser
         // and the UDP datagram, accumulated as 16-bit big-endian words. The
         // last byte of an odd-length datagram is zero-padded on its tlast beat.
         //--------------------------------------------------------------------
-        if (pkt_idx >= 16'(CSUM_START)) begin
+        if (csum_on) begin
           if (!csum_odd && !s_axis_tlast) begin
             csum_hold <= s_axis_tdata;
             csum_odd  <= 1'b1;
@@ -348,7 +355,9 @@ module cut_through_parser
           end
         end
 
-        pkt_idx <= pkt_idx + 16'd1;
+        pkt_idx     <= pkt_idx + 16'd1;
+        csum_len_lo <= (pkt_idx == 16'(UDP_LEN_LO - 1));
+        csum_on     <= (pkt_idx >= 16'(CSUM_START - 1)) && (pkt_idx != 16'hFFFF);
 
         //--------------------------------------------------------------------
         case (state)
@@ -357,7 +366,9 @@ module cut_through_parser
           // First byte of a new packet: IPv4 byte 0. Reset per-packet state.
           //------------------------------------------------------------------
           IDLE: begin
-            pkt_idx   <= 16'd1;
+            pkt_idx     <= 16'd1;
+            csum_len_lo <= 1'b0;
+            csum_on     <= 1'b0;
             csum_acc  <= 32'h0000_0011;   // pseudo-header: zero || protocol (UDP)
             csum_odd  <= 1'b0;
             csum_hold <= 8'd0;
@@ -490,7 +501,9 @@ module cut_through_parser
         //--------------------------------------------------------------------
         if (s_axis_tlast) begin
           state     <= IDLE;
-          pkt_idx   <= 16'd0;
+          pkt_idx     <= 16'd0;
+          csum_len_lo <= 1'b0;
+          csum_on     <= 1'b0;
           fin_pend  <= 1'b1;
           fin_acc   <= pkt_acc;
           tlast_bad <= s_axis_tuser;

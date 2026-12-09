@@ -80,6 +80,7 @@ static IP and a static ARP entry before anything reaches the board.
 | LED2 | M13 | kill key (KEY1, L19) held. The kill latches until reset |
 | LED3 | K14 | flashes 100 ms when an order is dropped because the gateway's order queue was full |
 | LED4 | K13 | TX FIFO overflowed (should never light); cleared by reset |
+| core board LED | W5 | flashes 100 ms when a received frame has a bad CRC (should stay dark) |
 
 ## Working on the repo
 

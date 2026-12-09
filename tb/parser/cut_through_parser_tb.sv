@@ -436,6 +436,7 @@ module cut_through_parser_tb
     itch_add   (16'd1,  64'd101, "S", 32'd300, 64'h4141_504C_2020_2020, 32'd1010000);
     itch_exec  (16'd99, 64'd100, 32'd200);      // bogus locate on purpose
     finalize_packet();
+    pkt[10] = 8'hA5;  pkt[11] = 8'h3C;   // non-zero IP header checksum: not part of the UDP sum
     send_packet();
 
     check_int("P1 update count", cap_n, 3);

@@ -33,7 +33,9 @@
 //       (including the header checksum), UDP, OUCH Enter Order fields and FCS
 //       (ct_tb_pkg::check_egress_frame), quantity 1..LOT_SIZE, UserRefNum
 //       strictly increasing, latency telemetry inside [LAT_MIN, LAT_MAX plus
-//       the longest frame's wire time] (orders wait for the frame verdict)
+//       the longest frame's wire time] (orders wait for the frame verdict),
+//       and each order's latency inside its own frame's bound
+//       (ct_tb_pkg::lat_tracker)
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -180,12 +182,19 @@ module commontrader_replay_tb
   // longest frame (8 ns per byte, plus preamble and FCS). Set in main.
   int lat_max_held = LAT_MAX;
 
+  // Per-order bound from the order's own frame (ct_tb_pkg::lat_tracker).
+  lat_tracker lat = new();
+
+  always @(negedge dut.core_clk)
+    if (dut.core_rst_n) lat.clk(dut.tx_tvalid, dut.trade_tready, $realtime);
+
   // Drain the monitor and check each frame. Called from the test process only.
   task automatic check_egress();
     egress_frame fr;
     ouch_enter_t o;
     string       errs[$];
     string       sym;
+    string       lat_msg;
     while (u_txmon.frames.size() > 0) begin
       fr = u_txmon.frames.pop_front();
       orders_out++;
@@ -203,6 +212,9 @@ module commontrader_replay_tb
         if (o.latency < LAT_MIN || o.latency > lat_max_held)
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
                                    o.latency, LAT_MIN, lat_max_held));
+        checks++;
+        lat_msg = lat.check(int'(o.latency));
+        if (lat_msg != "") errs.push_back(lat_msg);
       end
       if (errs.size() != 0) begin
         errors++;
@@ -237,6 +249,8 @@ module commontrader_replay_tb
 
   // One pre-built frame straight from the hex file, preamble prepended here.
   task automatic send_frame(input int offset, input int len);
+    realtime t_first;
+    t_first = $realtime;
     for (int i = 0; i < 7; i++) send_byte(8'h55);
     send_byte(8'hD5);
     for (int i = 0; i < len; i++) send_byte(fr_bytes[offset + i]);
@@ -244,6 +258,7 @@ module commontrader_replay_tb
     #2;
     rgmii_rx_ctl = 1'b0;
     rgmii_rxd    = 4'h0;
+    lat.frame(t_first, $realtime);
     repeat (12) @(posedge rgmii_rx_clk);        // inter-frame gap
   endtask
 
@@ -354,6 +369,7 @@ module commontrader_replay_tb
 
     $display("\n  replayed %0d frames, %0d bytes", n_frames, offset);
     $display("  outbound OUCH orders generated: %0d", orders_out);
+    $display("  %s", lat.report());
 
     $display("\n==============================================================");
     $display("  Portfolio State Summary");

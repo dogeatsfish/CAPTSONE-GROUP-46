@@ -81,11 +81,21 @@ module commontrader_top_tb
   logic       led_kill_n;
   logic       led_drop_n;
   logic       led_overflow_n;
+  logic       led_rx_bad;
 
   // Non-default destination MAC (locally administered), so the dst-MAC check
   // in check_order_frame proves the top-level DST_MAC parameter reaches the
   // TX MAC. tx_mac_core_tb covers the default.
   localparam logic [47:0] TB_DST_MAC = 48'h02_C0_FF_EE_00_01;
+
+  // Kill-key debounce, used by T10. SIM_FAST_TIMERS makes it 5 us; with the
+  // real primitives (SYNTH=1) the top level forces the real 5 ms.
+`ifdef SYNTHESIS
+  localparam int KILL_DEBOUNCE_NS = 5_000_000;
+`else
+  localparam int KILL_DEBOUNCE_NS = 5_000;
+`endif
+
   commontrader_top #(
     .ENGINE_RATE_LIMIT(0),
     .DST_MAC(TB_DST_MAC),
@@ -105,7 +115,8 @@ module commontrader_top_tb
     .led_heartbeat_n  (led_heartbeat_n),
     .led_kill_n       (led_kill_n),
     .led_drop_n       (led_drop_n),
-    .led_overflow_n   (led_overflow_n)
+    .led_overflow_n   (led_overflow_n),
+    .led_rx_bad       (led_rx_bad)
   );
 
   assign order_drop_count = dut.order_drop_count;
@@ -692,6 +703,7 @@ module commontrader_top_tb
   bit          got;
   int          frames_before;
   int          corrupt_before;
+  int          rxbad_before;
   int          bad_before;
   int          good_before;
   int          order_before;
@@ -722,6 +734,8 @@ module commontrader_top_tb
     check_int("T1 order drop count zero",     int'(order_drop_count), 0);
     check_int("T1 timestamp has not wrapped", int'(ts_wrapped),       0);
     check_int("T1 core reset released",       int'(dut.core_rst_n),   1);
+    check_int("T1 bad-frame count zero",      int'(dut.rx_bad_frame_count), 0);
+    check_int("T1 bad-frame LED off",         int'(led_rx_bad),       0);
 
     //------------------------------------------------------------------------
     $display("\n[T2] End-to-end: two ITCH Adds produce one OUCH order");
@@ -766,6 +780,8 @@ module commontrader_top_tb
     check_int("T6 Order Book never stalled parser",  book_stall_n,           0);
     check_int("T6 TX CDC FIFO never overflowed",     int'(tx_fifo_overflow),  0);
     check_int("T6 no orders dropped",                int'(order_drop_count),  0);
+    check_int("T6 good frames left bad-frame count at 0", int'(dut.rx_bad_frame_count), 0);
+    check_int("T6 good frames left bad-frame LED off",    int'(led_rx_bad),             0);
 
     //------------------------------------------------------------------------
     $display("\n[T7] ITCH Stock Locate >= NUM_ASSETS is discarded");
@@ -812,11 +828,12 @@ module commontrader_top_tb
     // dropped and counted in u_risk.corrupt_drop_count.
     frames_before  = tx_frame_count;
     corrupt_before = int'(dut.u_risk.corrupt_drop_count);
+    rxbad_before   = int'(dut.rx_bad_frame_count);
     bad_before     = frame_bad_n;
     good_before    = frame_good_n;
     order_before   = order_n;
     build_encap(16'd2);
-    itch_add(16'd2, 64'd30, "B", 32'd300, "AMZN    ", 32'd6000);
+    itch_add(16'd2, 64'd30,"B", 32'd300, "AMZN    ", 32'd6000);
     itch_add(16'd2, 64'd31, "S", 32'd300, "AMZN    ", 32'd6300);
     finalize_packet();
 
@@ -831,6 +848,9 @@ module commontrader_top_tb
     check_int("T9 no TX frame counted", tx_frame_count - frames_before, 0);
     check_int("T9 corrupt_drop_count incremented by one",
               int'(dut.u_risk.corrupt_drop_count) - corrupt_before, 1);
+    check_int("T9 bad-frame count up by one",
+              int'(dut.rx_bad_frame_count) - rxbad_before, 1);
+    check_int("T9 bad-frame LED lit", int'(led_rx_bad), 1);
 
     //------------------------------------------------------------------------
     $display("\n[T9b] Bad UDP checksum -> frame_bad -> order dropped by the Risk Gateway");
@@ -839,6 +859,7 @@ module commontrader_top_tb
     // of the UDP checksum flipped, so only the parser's checksum check fires.
     frames_before  = tx_frame_count;
     corrupt_before = int'(dut.u_risk.corrupt_drop_count);
+    rxbad_before   = int'(dut.rx_bad_frame_count);
     bad_before     = frame_bad_n;
     good_before    = frame_good_n;
     order_before   = order_n;
@@ -859,6 +880,8 @@ module commontrader_top_tb
     check_int("T9b no TX frame counted", tx_frame_count - frames_before, 0);
     check_int("T9b corrupt_drop_count incremented by one",
               int'(dut.u_risk.corrupt_drop_count) - corrupt_before, 1);
+    check_int("T9b bad UDP checksum not counted as bad frame",
+              int'(dut.rx_bad_frame_count) - rxbad_before, 0);
 
     //------------------------------------------------------------------------
     $display("\n[T9c] Two messages, FIRST makes an order, bad FCS -> no OUCH frame");
@@ -914,6 +937,7 @@ module commontrader_top_tb
     // (SELL at the bid); message 2 adds a bid below the best bid.
     frames_before  = tx_frame_count;
     corrupt_before = int'(dut.u_risk.corrupt_drop_count);
+    rxbad_before   = int'(dut.rx_bad_frame_count);
     bad_before     = frame_bad_n;
     good_before    = frame_good_n;
     order_before   = order_n;
@@ -936,6 +960,8 @@ module commontrader_top_tb
     check_int("T9d one TX frame counted", tx_frame_count - frames_before, 1);
     check_int("T9d corrupt_drop_count unchanged",
               int'(dut.u_risk.corrupt_drop_count) - corrupt_before, 0);
+    check_int("T9d good frame after bad ones not counted",
+              int'(dut.rx_bad_frame_count) - rxbad_before, 0);
 
     //------------------------------------------------------------------------
     $display("\n[T11] Latency probe: tIND/tLI to tFO, per stage, 10 repetitions");
@@ -949,10 +975,10 @@ module commontrader_top_tb
     // viol_kill_switch latches until reset, so this must run last.
     hw_kill_switch_n = 1'b0;   // active-low: drive low = press the key = assert kill
     
-    // The kill debounce is 5 us here (SIM_FAST_TIMERS; 5 ms on hardware).
-    #2_000;
+    // Check at 0.4x and 2x the kill debounce time.
+    #(KILL_DEBOUNCE_NS * 2 / 5);
     check_int("T10 kill not active before the debounce time", int'(led_kill_n), 1);
-    #8_000;
+    #(KILL_DEBOUNCE_NS * 8 / 5);
     
     // Check that the Kill Switch LED lit up (active-low = 0)
     check_int("T10 kill switch LED lit up (led_kill_n == 0)", int'(led_kill_n), 0);

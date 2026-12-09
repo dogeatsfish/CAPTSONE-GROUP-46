@@ -84,12 +84,16 @@ module commontrader_top
   output logic       led_heartbeat_n,
   output logic       led_kill_n,
   output logic       led_drop_n,
-  output logic       led_overflow_n
+  output logic       led_overflow_n,
+  // Core board user LED, ACTIVE HIGH: flashes when a received frame had a bad
+  // FCS or a PHY receive error (shows whether the RGMII RX pins capture cleanly).
+  output logic       led_rx_bad
 
 );
 
   // --- Telemetry / status (ILA or status register; not board pins) ----------
   logic [15:0] order_drop_count;   // orders lost to a full gateway queue
+  logic [15:0] rx_bad_frame_count; // frames received with a bad FCS or PHY error
   logic        tx_fifo_overflow;   // sticky: TX CDC FIFO overran
   logic        ts_wrapped;         // sticky: timestamp counter rolled over
 
@@ -602,6 +606,40 @@ module commontrader_top
         led_drop_n <= 1'b0;
       end else begin
         led_drop_n <= 1'b1;
+      end
+    end
+  end
+
+  // Frames whose last byte carries the RX MAC error bit (bad FCS or PHY error),
+  // counted at the RX FIFO read side, before the parser's filter. Saturates.
+  always_ff @(posedge core_clk or negedge core_rst_n) begin
+    if (!core_rst_n) rx_bad_frame_count <= 16'd0;
+    else if (rx_fifo_tvalid && rx_fifo_tready && rx_fifo_tlast && rx_fifo_tuser &&
+             rx_bad_frame_count != 16'hFFFF)
+      rx_bad_frame_count <= rx_bad_frame_count + 16'd1;
+  end
+
+  // LED5: Bad RX frame (ACTIVE HIGH, lit for 100 ms each time
+  // rx_bad_frame_count increments). Same structure as LED3.
+  logic [15:0]        last_rx_bad_count;
+  logic [FLASH_W-1:0] rx_bad_flash_cnt;
+
+  always_ff @(posedge core_clk or negedge core_rst_n) begin
+    if (!core_rst_n) begin
+      last_rx_bad_count <= 16'd0;
+      rx_bad_flash_cnt  <= '0;
+      led_rx_bad        <= 1'b0; // idle off
+    end else begin
+      last_rx_bad_count <= rx_bad_frame_count;
+
+      if (rx_bad_frame_count != last_rx_bad_count) begin
+        rx_bad_flash_cnt <= FLASH_W'(DROP_FLASH_CYCLES);
+        led_rx_bad       <= 1'b1; // light up
+      end else if (rx_bad_flash_cnt != '0) begin
+        rx_bad_flash_cnt <= rx_bad_flash_cnt - 1'b1;
+        led_rx_bad       <= 1'b1;
+      end else begin
+        led_rx_bad       <= 1'b0;
       end
     end
   end

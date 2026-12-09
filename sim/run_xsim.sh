@@ -14,7 +14,7 @@
 #                                              build your regression uses.
 #
 # Reads sim/filelists/<bench>.f and the sim/benches.sh manifest, the same inputs
-# run_all_tb.sh and vivado/create_sim_sets.tcl use.
+# run_all_tb.sh and vivado/scripts/create_sim_sets.tcl use.
 #
 # Requires the Vivado toolchain on PATH (xvlog / xelab / xsim). Source Xilinx's
 # settings64.sh first if they are not already there.
@@ -129,8 +129,11 @@ XELAB_ARGS=(--timescale 1ns/1ps -s "$SNAP" "work.${TOP}")
 # Elaborate against the real vendor primitives instead of the behavioural
 # fallbacks. Only useful for checking the DDR/MMCM stages before bring-up.
 if [[ "${SYNTH:-0}" == "1" ]]; then
-  XVLOG_ARGS+=(-d SYNTHESIS)
-  XELAB_ARGS+=(-L unisims_ver -L unimacro_ver -L secureip)
+  # The real MMCM model refers to Xilinx's glbl module (global set/reset), so
+  # glbl.v from the Vivado install is compiled too and elaborated as a second top.
+  GLBL_V="$(dirname "$(command -v xvlog)")/../data/verilog/src/glbl.v"
+  XVLOG_ARGS+=(-d SYNTHESIS "$GLBL_V")
+  XELAB_ARGS+=(work.glbl -L unisims_ver -L unimacro_ver -L secureip)
 fi
 
 # --gui needs internal signals visible to probe in the waveform viewer --

@@ -106,7 +106,8 @@ in reset.
 
 ### Keys and LEDs
 
-Keys read low when pressed; LEDs are active-low.
+Keys read low when pressed. LED1-4 (carrier board) are active-low; the core
+board's LED is active-high.
 
 | Pin | Name | Does |
 |---|---|---|
@@ -116,6 +117,7 @@ Keys read low when pressed; LEDs are active-low.
 | M13 | LED2 | lit while KEY1 is held |
 | K14 | LED3 | 100 ms flash per order dropped because the gateway's order queue was full |
 | K13 | LED4 | latches on if the TX FIFO ever overflows (should never happen) |
+| W5 | core board LED | 100 ms flash per received frame with a bad CRC or PHY error, counted in `rx_bad_frame_count`, whether or not the parser accepts the frame |
 
 ### Reset and the link watchdog
 
@@ -201,30 +203,41 @@ their order streams to agree.
 
 ## Timing
 
-Last build (H3, 2026-12-08, reports in `vivado/report_h3/`, gitignored):
-**all constraints met** at 225 MHz.
+Last build (H4, 2026-12-08, RTL of commit `7d00b52`, reports in
+`vivado/report_h4/`, gitignored): **all constraints met** at 225 MHz.
 
 | Clock | Worst setup slack | Worst hold slack |
 |---|---|---|
-| core 225 MHz | +0.072 ns | +0.021 ns |
-| RGMII RX 125 MHz | +0.469 ns | +0.100 ns |
-| board 200 MHz | +1.562 ns | +0.121 ns |
+| core 225 MHz | +0.093 ns | +0.054 ns |
+| RGMII RX 125 MHz | +0.469 ns | +0.054 ns |
+| board 200 MHz | +1.204 ns | +0.121 ns |
 | RGMII TX pins | +0.181 ns | +0.221 ns |
 
-Uses 10,286 LUTs (7.6 %), 18,042 flip-flops (6.7 %), 3.5 block RAM tiles
-(1 %) and 8 DSPs (1 %). CDC: no Critical (63 CDC-1 and 14 CDC-7 endpoints
-waived). New methodology warning PDRC-190 x8 (TX FIFO pointer synchroniser
-flops not in one slice): noted, not fixed.
+Uses 10,634 LUTs (7.9 %), 18,398 flip-flops (6.8 %), 3.5 block RAM tiles
+(1 %) and 8 DSPs (1 %). CDC: no Critical (79 CDC-1 and 14 CDC-7 endpoints
+waived, each with its reason in the constraint file). Methodology warning
+PDRC-190 x6 (TX FIFO pointer
+synchroniser flops not in one slice): noted, not fixed. The warnings of a
+build have not been reviewed ([TODO.md](../TODO.md), "Code coverage, lint and
+tool warnings").
 
 - **Why 225 and not 250 MHz.** The spec says 250 MHz. Nineteen rounds of
   pipelining in Jul 2026 got the design to about 216–234 MHz, where results
   were dominated by placement luck (the same path moved 0.49 ns between runs
   with no RTL change). The MMCM was set to 225 MHz; one timestamp tick is
   4.444 ns, still within FS-5 (≤ 5 ns).
-- **The worst path is thin.** Setup +0.072 ns: the parser's checksum adder
-  (`pkt_idx` → `csum_acc`, 12 logic levels). Worst hold +0.021 ns is in the
-  order book (LOAD). The next RTL change may push them negative
-  ([TODO.md](../TODO.md) item 1).
+- **The margin is thin, and nobody is chasing it:** fix a path when a build
+  fails. The tightest setup paths of this build, in order:
+  - +0.093 ns: RX FIFO read side into the parser's checksum adder
+    (`u_rx_fifo` → `csum_acc`, 9 logic levels). Next step if it fails:
+    register what goes into the add, so the add starts from flops. The sum
+    is then ready one cycle later; the frame verdict already waits longer
+    than that.
+  - +0.124 and +0.153 ns: portfolio (trade-value multiplier, position
+    update).
+  - +0.168 ns: alpha engine EMA update.
+  - +0.234 ns: order book write enable (all routing).
+  Hold is fixed by the router on every build: don't add logic for it.
 - **RGMII pins.** Constraints use the JL2121 datasheet (preliminary) numbers and
   assume matched board traces. The RX sample point is set by `RX_IDELAY_TAPS`
   (11 today): RX pins setup +0.469 ns, hold +0.405 ns.

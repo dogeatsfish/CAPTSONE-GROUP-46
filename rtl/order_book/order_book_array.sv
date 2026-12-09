@@ -324,7 +324,9 @@ module order_book_array
   // move the decode off the wide net -- but applied to the enables themselves
   // rather than to their inputs.
   //--------------------------------------------------------------------------
-  (* max_fanout = 128 *) logic [NUM_ASSETS-1:0][1:0] store_we;
+  // 32 loads per copy: the store path is all routing, so each copy has to sit
+  // close to the flops it enables.
+  (* max_fanout = 32 *)  logic [NUM_ASSETS-1:0][1:0] store_we;
   (* max_fanout = 64 *)  logic [NUM_LEVELS-1:0]      sh_en;
   (* max_fanout = 64 *)  logic [NUM_LEVELS-1:0]      wc_en;
 

@@ -6,10 +6,13 @@ Simulation (including the Vivado GUI flow) is in [`../sim/README.md`](../sim/REA
 ```
 constraints/commontrader_pins.xdc      pin locations, I/O standards
 constraints/commontrader_timing.xdc    clocks, clock-domain crossings, RGMII pin timing, CDC waivers
-create_sim_sets.tcl, run_bench.tcl     GUI simulation helpers (create_sim_sets.tcl deletes and
-                                       recreates every sim_<bench> set from sim/filelists/;
-                                       re-run it when a testbench file is added)
+scripts/create_sim_sets.tcl            GUI simulation helpers, sourced in the open project
+scripts/run_bench.tcl                  (create_sim_sets.tcl deletes and recreates every
+                                       sim_<bench> set from sim/filelists/; re-run it when a
+                                       testbench file is added)
 scripts/compile_alpha_engine.tcl       out-of-context alpha engine build (Compile API)
+scripts/run_lint.py                    RTL linter on the synthesis sources (section 4):
+scripts/run_lint.tcl                   the .py finds Vivado and runs the .tcl
 bitstream/commontrader_top.bit         last released bitstream
 ```
 
@@ -39,7 +42,7 @@ report_timing_summary      ;# WNS >= 0 and WHS >= 0 on every clock, 0 failing en
 report_clocks              ;# rgmii_rx_clk 8 ns, board_clk 5 ns, core_clk_unbuf 4.444 ns
 report_cdc                 ;# no Critical (FIFO reads and reset flops are waived)
 report_bus_skew            ;# 4 Gray-pointer buses within 4.0 ns
-report_utilization         ;# well under 80 % (NF-3); last build 7.6 %
+report_utilization         ;# well under 80 % (NF-3); last build 7.9 %
 report_timing -from [get_ports {rgmii_rxd[*] rgmii_rx_ctl}] -delay_type min_max   ;# RX pins
 report_timing -to   [get_ports {rgmii_txd[*] rgmii_tx_ctl}] -delay_type min_max   ;# TX pins
 ```
@@ -51,13 +54,68 @@ nothing), `Vivado_Tcl 4-926` (a waiver failed).
 |---|---|
 | no 225 MHz clock | `SYNTHESIS` define missing |
 | CDC Critical | a new crossing without a synchroniser, or a waiver didn't apply |
-| WNS < 0 | list paths with `report_timing -max_paths 200 -slack_lesser_than 0` first. Last build's worst path was the parser checksum adder at +0.072 ns, so look there ([TODO.md](../TODO.md) item 1). Then pipeline the cone, or try `Performance_ExplorePostRoutePhysOpt` |
+| WNS < 0 | list paths with `report_timing -max_paths 200 -slack_lesser_than 0` first. The last build's tightest paths, and the next step for the worst one, are listed in [`../rtl/README.md`](../rtl/README.md#timing): look there. Then pipeline the cone, or try `Performance_ExplorePostRoutePhysOpt` |
 | RX hold or setup failing | change `RX_IDELAY_TAPS` in `commontrader_top.sv` (78 ps per tap) |
 
 Timing history and the current numbers: [`../rtl/README.md`](../rtl/README.md#timing).
 
+**A build that misses by a little (about 0.2 ns or less).** Before changing
+RTL, make placement aim higher than the real target: add setup uncertainty on
+the core clock before placement and take it off before routing (Vivado's
+methodology guide, "Overconstraining the Design"; never more than 0.5 ns).
+Not yet tried on this design. Two one-line Tcl files, hooked to the run:
+
+```tcl
+# overconstrain_on.tcl:   set_clock_uncertainty -setup 0.150 [get_clocks core_clk_unbuf]
+# overconstrain_off.tcl:  set_clock_uncertainty -setup 0     [get_clocks core_clk_unbuf]
+set_property STEPS.PLACE_DESIGN.TCL.PRE {<path>/overconstrain_on.tcl}  [get_runs impl_1]
+set_property STEPS.ROUTE_DESIGN.TCL.PRE {<path>/overconstrain_off.tcl} [get_runs impl_1]
+```
+
 ## 3. Bitstream and programming
+
+How long a build takes on a 4-core / 8-thread laptop (i5-1035G7, 8 GB), with
+the Explore directives on every implementation step:
+
+| Step | Usual | 2026-12-08 run, simulations running beside it |
+|---|---|---|
+| Synthesis | about 5 min | 8.5 min |
+| Implementation | about 30 min | 41.5 min (placement 22, routing 9) |
+| Bitstream | about 3 min | 3 min (half of it reloading the routed design) |
+
+Don't accept Vivado's offer to save constraints after typing a constraint or
+waiver in the Tcl console: it rewrites both XDC files in its own form and
+drops their comments. Edit the files by hand instead.
 
 **Generate Bitstream**, then Hardware Manager → Open Target → Program Device.
 LED1 should start blinking once a second (needs a gigabit link). Then follow
 [`../setup/README.md`](../setup/README.md).
+
+## 4. Lint
+
+Vivado's linter checks the RTL for width mismatches, mixed signed/unsigned
+arithmetic and unused signals. Run it after an RTL change, before a build:
+
+```bash
+python vivado/scripts/run_lint.py
+```
+
+The same command works in Git Bash, PowerShell, cmd, Linux and WSL (`python3`
+where `python` is not found), from the repo root. It finds Vivado (on `PATH`,
+in `XILINX_VIVADO`, or in the usual install folders), takes about 2 minutes
+and prints the linter's summary table. The full report is at the end of
+`vivado/lint.log`. Run of 2026-12-09: 19
+messages, none a bug. Every one is listed here; a message not in the table
+is new.
+
+| Rule | Where | Why it is accepted |
+|---|---|---|
+| ASSIGN-2 (critical) x6 | `portfolio_state.sv` 141, 165: realized profit | `avg_entry_price` is unsigned, so the expression is unsigned, but it is computed at the 64-bit width of `realized_pnl` and `closed_qty` is never negative there, so the result is right. Make the cast explicit (TODO "RTL and testbench readability") |
+| ASSIGN-1 | `outbound_tx_generator.sv` 183, 185: IP checksum folds | the operands' real ranges fit (at most 65,538, then at most 65,535) |
+| ASSIGN-1 | `pre_trade_risk_gateway.sv` 230: token bucket | real range -1 to 27, sized on purpose (comment there) |
+| ASSIGN-1 | `pre_trade_risk_gateway.sv` 386: token refunds | at most 10, fits 4 bits |
+| ASSIGN-1 | `alpha_engine_core.sv` 308: EMA delta plus inventory | prices are below 2^32, so the delta is below 2^32 in size and the inventory below 2^31: the sum fits 34 signed bits |
+| ASSIGN-10 | `alpha_engine_core.sv` 77: `depth_rd_data` unread | port for student engines; the default engine doesn't use depth |
+| ASSIGN-6 | `commontrader_top.sv`: `reduce_miss_count`, `ts_wrapped` | status for a logic analyser and the future register file (TODO "PCIe register file and OUCH ingress") |
+| ASSIGN-6 | `commontrader_top.sv`: `rx_fifo_wr_ready` | the RX MAC can't pause the PHY, so it never looks at the FIFO's ready |
+| ASSIGN-6, ASSIGN-5 | `r_valid` (top), `product[3]` (gateway), `p_trade` fields (portfolio), `clkout0` (`clk_rst_gen.sv` 240) | unused leftovers; remove in TODO "RTL and testbench readability" |

@@ -123,6 +123,9 @@ If it doesn't, the problem is the cable, the PHY or the host not transmitting
 (usually the ARP entry): redo step 1. Details:
 [`system-testing.md`](../sw/docs/testing/system-testing.md#2-hardware-in-the-loop).
 
+The red user LED on the small core board must stay dark. It flashes when a
+frame arrives with a bad CRC: see [Ethernet pin timing](#ethernet-pin-timing).
+
 ## Step 3: send market data, see orders come back
 
 Two terminals:
@@ -174,7 +177,8 @@ Total trades > 0? --no--> frames go to the wrong MAC (DST_MAC) or firewall block
 | `packet N FAILED to send` | no route / ARP entry | step 1 |
 | tcpdump shows board frames, zero trades | `DST_MAC` ≠ your card's MAC, or firewall | step 0; Windows firewall rule |
 | worked, then cable bumped, now silent | link flap | wait for LED1, redo step 1; if LED1 stays off, press RESET (F15), then reflash |
-| `frame_bad` on every frame (ILA) | RX timing margin | sweep `RX_IDELAY_TAPS` around 11 ([TODO.md](../TODO.md) item 2) |
+| core board LED flashes during traffic | received frames have bad CRCs | [Ethernet pin timing](#ethernet-pin-timing), receive |
+| core board LED dark, host sees CRC errors or no board frames | frames from the board arrive damaged | [Ethernet pin timing](#ethernet-pin-timing), transmit |
 | WSL: single `eth0` on `172.x` | still NAT mode | step 0, `.wslconfig`, `wsl --shutdown` |
 | WSL: silent after reboot | WSL ARP entry doesn't persist | rerun `sudo ./setup/net_setup.sh` |
 | browser on 192.168.0.1 hangs | the board doesn't speak HTTP | expected |
@@ -187,6 +191,32 @@ step 1. Board recovery is tested in simulation only so far.
 **Which MAC is the loaded bitstream sending to?** Read the destination MAC in
 the `tcpdump -e` output. That's authoritative; the RTL source may not match
 what's loaded.
+
+### Ethernet pin timing
+
+The timing between the FPGA and the Ethernet chip has been checked on paper
+and in timing analysis, never on a board ([TODO.md](../TODO.md), "RGMII timing
+margin"). The first board run is the test. A flash of the core board LED
+while the cable is being plugged in doesn't count.
+
+**Receive: the core board LED flashes during traffic.** Frames arrive with
+bad CRCs, so the board samples the data pins at the wrong moment.
+
+1. Rebuild with a different `RX_IDELAY_TAPS` (a parameter of
+   `commontrader_top.sv`, default 11, about 78 ps per step). Timing analysis
+   passes for 6 to 16. Try 8 and 14 first.
+2. Find the lowest and highest value where the LED stays dark under
+   `make flash`, and use the middle.
+3. If no value is clean, the tap is not the problem: suspect the chip's
+   receive delay setting (strap `RXDLY`).
+
+**Transmit: the LED is dark but the host gets CRC errors, or no frames from
+the board at all.** Check the host's receive error counters (Linux:
+`ethtool -S <interface>`). The board sends clock and data on the same edges
+and relies on the Ethernet chip delaying the clock by 2 ns (strap `TXDLY`).
+The board manual says that is on; nobody has checked. If it is off, the fix
+is in the RTL (send the transmit clock a quarter period late), not on the
+bench: tell the hardware team.
 
 ### Windows: spoofing the MAC
 

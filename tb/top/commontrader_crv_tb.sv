@@ -98,6 +98,8 @@
 //     F5  UserRefNum strictly increasing
 //     F6  latency telemetry inside [LAT_MIN, LAT_MAX + longest frame + queue
 //         drain] core ticks (orders wait for the frame verdict; see below)
+//     F7  latency of each order <= max(LAT_MAX, stamp-to-end-of-ITS-frame +
+//         LAT_END_C) + its wait for the TX Generator (ct_tb_pkg::lat_tracker)
 //   Continuous invariants (counted every cycle):
 //     I1  RX CDC FIFO never back-pressures the RX MAC
 //     I2  parser's upd_tvalid never waits for upd_tready more than 9 cycles
@@ -551,6 +553,26 @@ module commontrader_crv_tb
   cg_msg cov_msg = new();
   cg_pkt cov_pkt = new();
 
+  // Hits per bin of x_type_depth (type add/del/exec/cancel x depth empty/shallow/
+  // deep/full), so the generator can aim at bins still empty.
+  int x_hit [4][4];
+  // Directed top-up: when f_type >= 0, gen_message builds that type (itch_e) on
+  // book {f_a, f_s} (f_a < 0: any) whose depth is in bin f_bin (< 0: any).
+  int f_type = -1, f_a = -1, f_bin = -1;
+  bit f_s    = 1'b0;
+
+  function automatic int depth_bin(int depth);
+    return (depth == 0) ? 0 : (depth < 8) ? 1 : (depth < NUM_LEVELS) ? 2 : 3;
+  endfunction
+
+  int out_hit [book_out_e];   // hits per book outcome of an Add
+  bit f_worst = 1'b0;         // top-up: Add below the last level of a full book
+
+  function automatic void x_note(itch_e t, int depth, book_out_e bo);
+    if (t != M_REPLACE) x_hit[int'(t)][depth_bin(depth)]++;
+    if (t == M_ADD) out_hit[bo]++;
+  endfunction
+
   //--------------------------------------------------------------------------
   // Packet builder
   //--------------------------------------------------------------------------
@@ -671,6 +693,11 @@ module commontrader_crv_tb
 
   realtime t_last_byte;
   int      max_frame_bytes = 0;   // longest frame sent on the wire (for the F6 bound)
+  lat_tracker lat = new();        // F7: latency bound from each order's own frame
+  realtime t_first_byte;
+
+  always @(negedge dut.core_clk)
+    if (dut.core_rst_n) lat.clk(dut.tx_tvalid, dut.trade_tready, $realtime);
 
   task automatic send_packet(input int ifg_cycles, input err_e err);
     logic [7:0]  frame [0:2047];
@@ -690,6 +717,7 @@ module commontrader_crv_tb
     crc = ~crc;
     if (err == E_FCS) crc = crc ^ 32'h0000_0100;
 
+    t_first_byte = $realtime;
     for (int i = 0; i < 7; i++) send_byte(8'h55);
     send_byte(8'hD5);
     for (int i = 0; i < flen_l; i++) send_byte(frame[i]);
@@ -701,6 +729,7 @@ module commontrader_crv_tb
     rgmii_rx_ctl = 1'b0;
     rgmii_rxd    = 4'h0;
     t_last_byte  = $realtime;
+    lat.frame(t_first_byte, t_last_byte);
     repeat (ifg_cycles) @(posedge rgmii_rx_clk);
   endtask
 
@@ -784,6 +813,7 @@ module commontrader_crv_tb
     ouch_enter_t o;
     string       errs[$];
     int          lat_hi;
+    string       lat_msg;
     forever begin
       wait (u_txmon.frames.size() > 0);
       fr = u_txmon.frames.pop_front();
@@ -803,6 +833,9 @@ module commontrader_crv_tb
         if (o.latency < LAT_MIN || o.latency > lat_hi)
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
                                    o.latency, LAT_MIN, lat_hi));
+        checks++;
+        lat_msg = lat.check(int'(o.latency));
+        if (lat_msg != "") errs.push_back(lat_msg);
         if (o.latency < lat_min) lat_min = o.latency;
         if (o.latency > lat_max) lat_max = o.latency;
         if (o.side == 8'h42) n_side_buy++; else n_side_sell++;
@@ -856,6 +889,21 @@ module commontrader_crv_tb
     if (mode == MODE_MIX && (live_refs.size() < 8 || tg.size() == 0)) t = M_ADD;
     if (mode == MODE_DEL && tg.size() == 0) return;
 
+    // Directed top-up (see topup()): fixed type, book and depth bin.
+    if (f_type >= 0) begin
+      int sel[$];
+      sel = {};
+      t = itch_e'(f_type);
+      if (t != M_ADD) begin
+        foreach (tg[i])
+          if ((f_a < 0 || (o_asset[tg[i]] == f_a && o_side[tg[i]] == f_s)) &&
+              (f_bin < 0 || depth_bin(bk[o_asset[tg[i]]][o_side[tg[i]]].depth()) == f_bin))
+            sel.push_back(tg[i]);
+        tg = sel;
+        if (tg.size() == 0) return;
+      end
+    end
+
     if (t == M_ADD) begin
       a = int'(mk.asset);
       s = mk.side;
@@ -866,10 +914,12 @@ module commontrader_crv_tb
         for (int aa = 0; aa < NUM_ASSETS; aa++)
           for (int ss = 0; ss < 2; ss++)
             if (bk[aa][ss].depth() == NUM_LEVELS) begin a = aa; s = ss; end
+      if (f_type >= 0 && f_a >= 0) begin a = f_a; s = f_s; end
+      if (f_worst) mk.worst = 1'b1;
       free_prices(a, s, fp);
       shared_prices(a, s, sp);
       if (!sk.randomize()) $fatal(1, "shared_kind randomize() failed");
-      use_sh = sk.shared && sp.size() > 0 && !mk.worst;
+      use_sh = sk.shared && sp.size() > 0 && !mk.worst && f_type < 0;
       // Use four ticks just outside the pool on the worse side: below the
       // lowest bid, above the highest phase C ask.
       if (mk.worst && bk[a][s].depth() == NUM_LEVELS) begin
@@ -896,6 +946,7 @@ module commontrader_crv_tb
       if (bo == ADD_AGG) n_agg++;
       ref_born(r, a, s, px, pb.shares);
       n_type[M_ADD]++;
+      x_note(M_ADD, depth, bo);
       cov_msg.sample(M_ADD, mk.how, s, a, depth, bo);
       return;
     end
@@ -949,6 +1000,7 @@ module commontrader_crv_tb
     endcase
 
     n_type[t]++;
+    x_note(t, depth, bo);
     cov_msg.sample(t, mk.how, s, a, depth, bo);
   endtask
 
@@ -970,6 +1022,72 @@ module commontrader_crv_tb
     queue_tob_check(tag);
     n_err[err]++;
     cov_pkt.sample(ph, err, built, ifg);
+  endtask
+
+  // After phase A, reach every x_type_depth bin that random traffic left empty
+  // (a random target seldom sits in a full book, so which bins were hit would
+  // depend on the seed). For each missing bin: take the deepest book not above
+  // the bin, fill it with Adds up to the bin, then send one message of the
+  // missing type into it. Does nothing when every bin was hit.
+  // Deepest book {ba, bs} whose depth is <= hi; bd = its depth (-1: none).
+  function automatic void pick_book(input int hi, output int ba, output int bs,
+                                    output int bd);
+    int d;
+    ba = 0; bs = 0; bd = -1;
+    for (int aa = 0; aa < NUM_ASSETS; aa++)
+      for (int ss = 0; ss < 2; ss++) begin
+        d = bk[aa][ss].depth();
+        if (d <= hi && d > bd) begin ba = aa; bs = ss; bd = d; end
+      end
+  endfunction
+
+  // Add to book {ba, bs} until its depth is lo (stops early if x_hit[ty][db]
+  // gets hit on the way or an Add makes no progress).
+  task automatic fill_book(input int ba, input int bs, input int lo,
+                           input int ty, input int db);
+    int bd;
+    bd  = bk[ba][bs].depth();
+    f_a = ba;  f_s = bit'(bs);
+    while (bd < lo && (ty < 0 || x_hit[ty][db] == 0)) begin
+      f_type = int'(M_ADD);
+      run_packet(PH_A, (lo - bd > 12) ? 12 : lo - bd, 40, E_NONE, MODE_ADD,
+                 $sformatf("top-up fill %0d/%0d", ty, db));
+      if (bk[ba][bs].depth() == bd) break;          // no progress
+      bd = bk[ba][bs].depth();
+    end
+    f_type = -1;  f_a = -1;
+  endtask
+
+  task automatic topup();
+    for (int ty = int'(M_ADD); ty <= int'(M_CANCEL); ty++)
+      for (int db = 1; db <= 3; db++)
+        for (int tries = 0; x_hit[ty][db] == 0 && tries < 4; tries++) begin
+          int lo, hi, ba, bs, bd;
+          lo = (db == 1) ? 1 : (db == 2) ? 8 : NUM_LEVELS;
+          hi = (db == 1) ? 7 : (db == 2) ? NUM_LEVELS - 1 : NUM_LEVELS;
+          pick_book(hi, ba, bs, bd);
+          if (bd < 0) break;
+          fill_book(ba, bs, lo, ty, db);
+          if (x_hit[ty][db] == 0) begin
+            f_type = ty;  f_bin = db;  f_a = ba;  f_s = bit'(bs);
+            run_packet(PH_A, 1, 40, E_NONE, MODE_MIX, $sformatf("top-up %0d/%0d", ty, db));
+            f_type = -1;  f_a = -1;  f_bin = -1;
+          end
+        end
+
+    // Adds into a full book: evict the last level, or drop below it.
+    for (int k = 0; k < 2; k++) begin
+      book_out_e want;
+      want = (k == 0) ? ADD_EVICT : ADD_DROP;
+      for (int tries = 0; out_hit[want] == 0 && tries < 8; tries++) begin
+        int ba, bs, bd;
+        pick_book(NUM_LEVELS, ba, bs, bd);
+        fill_book(ba, bs, NUM_LEVELS, -1, 0);
+        f_type = int'(M_ADD);  f_a = ba;  f_s = bit'(bs);  f_worst = (want == ADD_DROP);
+        run_packet(PH_A, 1, 40, E_NONE, MODE_ADD, $sformatf("top-up out %0d", k));
+        f_type = -1;  f_a = -1;  f_worst = 1'b0;
+      end
+    end
   endtask
 
   //--------------------------------------------------------------------------
@@ -1085,6 +1203,8 @@ module commontrader_crv_tb
       run_packet(PH_A, pbd.nmsg, pbd.ifg, err, MODE_MIX, $sformatf("A pkt %0d", p));
     end
 
+    topup();
+
     //------------------------------------------------------------------------
     $display("\n[Phase B] minimum inter-frame gap, dense Delete packets");
     //------------------------------------------------------------------------
@@ -1152,7 +1272,10 @@ module commontrader_crv_tb
              frames_checked, frames_in[PH_A], frames_in[PH_B], frames_in[PH_C],
              n_side_buy, n_side_sell);
     if (frames_checked > 0)
+    begin
       $display("  latency telemetry     : %0d..%0d ticks", lat_min, lat_max);
+      $display("  %s", lat.report());
+    end
     $display("  messages              : A %0d, D %0d, E %0d, X %0d, U %0d",
              n_type[M_ADD], n_type[M_DELETE], n_type[M_EXEC], n_type[M_CANCEL],
              n_type[M_REPLACE]);
@@ -1194,6 +1317,9 @@ module commontrader_crv_tb
     check_int("B1 orders at the TX Generator from a bad frame", n_bad_leak, 0);
     check_int("B2 frame_bad pulses vs bad frames sent",
               n_frame_bad_seen, int'(n_err[E_FCS] + n_err[E_UDP_CSUM]));
+    // Only E_FCS flips the FCS; the other error types keep a good FCS.
+    check_int("B2b rx_bad_frame_count vs bad-FCS frames sent",
+              int'(dut.rx_bad_frame_count), int'(n_err[E_FCS]));
     check_int("B3 frame_good pulses vs good frames sent",
               n_frame_good_seen, int'(n_err[E_NONE]));
     check_min("B4 orders dropped as corrupt",

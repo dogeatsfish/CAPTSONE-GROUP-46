@@ -92,13 +92,15 @@ set_property -dict {PACKAGE_PIN N17 IOSTANDARD LVCMOS33 SLEW FAST DRIVE 12} [get
 set_property -dict {PACKAGE_PIN L19 IOSTANDARD LVCMOS33} [get_ports hw_kill_switch_n]
 
 #------------------------------------------------------------------------------
-# Status LEDs (BANK15, 3.3 V)
-# All user LEDs are ACTIVE-LOW (0 = lit, manual 3.14).
+# Status LEDs. LED1-4 are on the carrier board (BANK15, 3.3 V) and ACTIVE-LOW
+# (0 = lit, manual 3.14). The fifth is the core board's user LED (manual 2.6).
 #------------------------------------------------------------------------------
 set_property -dict {PACKAGE_PIN L13 IOSTANDARD LVCMOS33} [get_ports led_heartbeat_n] ;# LED1
 set_property -dict {PACKAGE_PIN M13 IOSTANDARD LVCMOS33} [get_ports led_kill_n]      ;# LED2
 set_property -dict {PACKAGE_PIN K14 IOSTANDARD LVCMOS33} [get_ports led_drop_n]      ;# LED3
 set_property -dict {PACKAGE_PIN K13 IOSTANDARD LVCMOS33} [get_ports led_overflow_n]  ;# LED4
+# Core board user LED, active high; bank 34 is 1.5 V.
+set_property -dict {PACKAGE_PIN W5 IOSTANDARD LVCMOS15} [get_ports led_rx_bad]
 
 #==============================================================================
 # RGMII I/O TIMING  --  the PHY is in RGMII-ID mode (Table 3-2-1: TXDLY + RXDLY,

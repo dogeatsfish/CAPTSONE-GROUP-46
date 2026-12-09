@@ -140,6 +140,13 @@ create_waiver -type CDC -id {CDC-1} -user CommonTrader \
   -from [get_pins -of_objects [get_cells -hierarchical -filter {NAME =~ *u_tx_fifo/u_fifo/mem_reg* && PRIMITIVE_LEVEL != MACRO}] -filter {REF_PIN_NAME == CLK}] \
   -to   [get_pins -of_objects [get_cells -hierarchical -filter {NAME =~ u_tx_mac/* && IS_PRIMITIVE}] -filter {DIRECTION == IN}] \
   -description {TX CDC FIFO LUTRAM read; safe by gray-pointer handshake (cdc_fifo.sv)}
+# The bad-frame counter in commontrader_top reads the same RX FIFO word (the
+# error bit) as the parser, under the same not-empty flag: 16 CDC-1 rows, one
+# per counter bit's clock enable.
+create_waiver -type CDC -id {CDC-1} -user CommonTrader \
+  -from [get_pins -of_objects [get_cells -hierarchical -filter {NAME =~ *u_rx_fifo/u_fifo/mem_reg* && PRIMITIVE_LEVEL != MACRO}] -filter {REF_PIN_NAME == CLK}] \
+  -to   [get_pins -of_objects [get_cells -hierarchical -filter {NAME =~ rx_bad_frame_count_reg* && IS_PRIMITIVE}] -filter {DIRECTION == IN}] \
+  -description {RX CDC FIFO LUTRAM read into the bad-frame counter enable; safe by gray-pointer handshake (cdc_fifo.sv)}
 
 # CDC-7 waiver for the reset output flops in clk_rst_gen (14 rows in the H2
 # run: core_rst_q + its max_fanout replicas, and phy_rst_q). The board_clk
@@ -153,20 +160,22 @@ create_waiver -type CDC -id {CDC-7} -user CommonTrader \
   -description {Reset output flop: async assert; on release D is still 1, so q only falls after the ASYNC_REG sync stage (clk_rst_gen.sv)}
 
 #------------------------------------------------------------------------------
-# 6. Unclocked status outputs. The four LEDs and the PHY hardware reset are
+# 6. Unclocked status outputs. The five LEDs and the PHY hardware reset are
 #    driven by registers but have no timing relationship with anything outside
 #    the FPGA (a human eye; a reset pin held for 10 ms). Cut them so they do not
 #    show up as unconstrained outputs (check_timing no_output_delay, TIMING-18).
 #------------------------------------------------------------------------------
-set_false_path -to [get_ports {led_heartbeat_n led_kill_n led_drop_n led_overflow_n eth_phy_rst_n}]
+set_false_path -to [get_ports {led_heartbeat_n led_kill_n led_drop_n led_overflow_n led_rx_bad eth_phy_rst_n}]
 
 #------------------------------------------------------------------------------
 # 7. RGMII I/O Timing (JL2121 PHY strapped for RGMII-ID: 2.0 ns delay both ways)
 #
 #    Source for every number below: JL2121(D) datasheet DS009 v1.09-Preliminary
-#    (JLSemi, Nov 2021), section 4.7 AC Specifications. The strapping (RXDLY=1,
+#    (JLSemi, Nov 2021), section 4.7 AC Specifications. The same numbers are in
+#    the RGMII v2.0 specification (Table 2) and the Realtek RTL8211F datasheet
+#    (Rev 1.7, Table 60), the part the JL2121 copies. The strapping (RXDLY=1,
 #    TXDLY=1) is from the AX7A200B manual, Table 3-2-1. Board trace skew between
-#    the RGMII clock and data lines is assumed matched (not in either document).
+#    the RGMII clock and data lines is assumed matched (not in any document).
 #------------------------------------------------------------------------------
 # --- RX (input): PHY delays RX clock by 2.0 ns (center-aligned at FPGA pins) ---
 # Center-aligned DDR template (UG903), both edges. dv_bre / dv_are are how long

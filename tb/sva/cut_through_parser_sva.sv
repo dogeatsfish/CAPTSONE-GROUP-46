@@ -17,6 +17,8 @@
 //   a_verdict_idle     no pulse while the output register holds an update
 //   a_open_no_pending  frame_open never rises while a verdict is still pending
 //                      (the previous frame's pulse always comes first)
+//   a_csum_len_lo      csum_len_lo == (pkt_idx == 25) in every cycle
+//   a_csum_on          csum_on == (pkt_idx >= 12) in every cycle
 //
 // See cdc_fifo_sva.sv for the [SVA-FAIL] / [SVA-COVER] conventions.
 //==============================================================================
@@ -33,6 +35,9 @@ module cut_through_parser_sva
   input logic frame_good,
   input logic frame_bad,
   input logic v_pend,        // verdict known, waiting for the last update
+  input logic [15:0] pkt_idx,
+  input logic csum_len_lo,   // registered pkt_idx == 25 (UDP length low byte)
+  input logic csum_on,       // registered pkt_idx >= 12 (checksum start)
   input logic m_axis_tvalid,
   input logic m_axis_tready,
   input logic [BOOK_UPDATE_W-1:0] m_axis_tdata
@@ -77,6 +82,14 @@ module cut_through_parser_sva
   a_open_no_pending: assert property (disable iff (!core_rst_n)
       $rose(frame_open) |-> !v_pend)
     else $error("[SVA-FAIL] cut_through_parser.a_open_no_pending: frame_open rose while the previous verdict is pending");
+
+  a_csum_len_lo: assert property (disable iff (!core_rst_n)
+      csum_len_lo == (pkt_idx == 16'd25))
+    else $error("[SVA-FAIL] cut_through_parser.a_csum_len_lo: csum_len_lo differs from pkt_idx == 25");
+
+  a_csum_on: assert property (disable iff (!core_rst_n)
+      csum_on == (pkt_idx >= 16'd12))
+    else $error("[SVA-FAIL] cut_through_parser.a_csum_on: csum_on differs from pkt_idx >= 12");
 
   int unsigned c_msg_done = 0, c_good = 0, c_bad = 0, c_update = 0;
   always @(posedge core_clk) if (core_rst_n) begin

@@ -380,4 +380,107 @@ package ct_tb_pkg;
     return n;
   endfunction
 
+  //--------------------------------------------------------------------------
+  // lat_tracker: latency bound per order, from the order's own frame.
+  //
+  // The trailer counts core ticks from the parser's stamp of the causing book
+  // update to the order's accept by the TX Generator. An order made from a
+  // message inside a multi-message frame waits in the gateway until the frame's
+  // verdict, so its latency grows with the rest of its frame. An order that had
+  // to wait for the TX Generator (valid at the gateway output while the
+  // generator was not ready) also waits behind the order accepted before it.
+  // The bound is
+  //
+  //   latency <= max(LAT_MAX,
+  //                  ticks(stamp -> end of its frame at the RX pins) + LAT_END_C,
+  //                  [it waited for the TX Generator]
+  //                    ticks(stamp -> previous order's accept) + LAT_TX_SPAN)
+  //
+  // The bench feeds the tracker:
+  //   frame(t_start, t_end)   every frame it sends: first preamble byte, end of
+  //                           last byte, at the pins
+  //   clk(valid, ready, now)  every core clock, from the gateway output
+  //                           (dut.tx_tvalid, dut.trade_tready)
+  // and calls check(latency) once per decoded egress frame, in order. The stamp
+  // time is the accept time minus the latency, so a late order cannot move it.
+  // The owning frame is the latest one that started at least LAT_OWN_START_NS
+  // before the stamp (an update needs > 700 ns of its frame's bytes first).
+  //
+  // LAT_END_C covers the RX MAC, the CDC FIFO and the parser's verdict. The
+  // largest value an order needed in unmutated runs (see report()) was 25, so
+  // LAT_END_C = 27. LAT_TX_SPAN is the ticks the TX Generator needs from one
+  // accept to the next (largest seen 208), so 210.
+  //--------------------------------------------------------------------------
+  localparam int      LAT_END_C        = 27;
+  localparam int      LAT_TX_SPAN      = 210;
+  localparam realtime LAT_OWN_START_NS = 400.0;
+
+  class lat_tracker;
+    realtime f_start[$];
+    realtime f_end[$];
+    realtime acc_t[$];
+    int      acc_wait[$];
+    int      wait_cnt = 0;
+    realtime last_acc = -1.0;    // accept time of the previous checked order
+    int      n_orders = 0;
+    int      n_bound  = 0;       // orders not free-flowing (frame or TX term in use)
+    int      need_max = -1000;   // largest LAT_END_C any order needed (no TX wait)
+    int      span_max = -1000;   // largest LAT_TX_SPAN an order needed (TX wait)
+
+    function void frame(realtime t_start, realtime t_end);
+      f_start.push_back(t_start);
+      f_end.push_back(t_end);
+    endfunction
+
+    function void clk(bit valid, bit ready, realtime now);
+      if (valid && ready) begin
+        acc_t.push_back(now);
+        acc_wait.push_back(wait_cnt);
+        wait_cnt = 0;
+      end else if (valid) begin
+        wait_cnt++;
+      end
+    endfunction
+
+    // "" when the order is within its bound, else a message.
+    function string check(int lat);
+      realtime t_acc, t_st;
+      int      w, i, ticks, since, chain, bound;
+      bit      have_prev;
+      if (acc_t.size() == 0) return "no accepted order for this egress frame";
+      t_acc = acc_t.pop_front();
+      w     = acc_wait.pop_front();
+      t_st  = t_acc - real'(lat) * CORE_PERIOD_NS;
+      for (i = f_start.size() - 1; i >= 0; i--)
+        if (f_start[i] + LAT_OWN_START_NS <= t_st) break;
+      if (i < 0) return $sformatf("no frame found for the order (latency %0d)", lat);
+      ticks = int'($ceil((f_end[i] - t_st) / CORE_PERIOD_NS));
+      have_prev = (w > 0 && last_acc >= 0.0);
+      since     = have_prev ? int'($ceil((last_acc - t_st) / CORE_PERIOD_NS)) : 0;
+      chain     = have_prev ? since + LAT_TX_SPAN : 0;
+      last_acc  = t_acc;
+      n_orders++;
+      bound = (ticks + LAT_END_C > LAT_MAX) ? ticks + LAT_END_C : LAT_MAX;
+      if (w == 0 && lat > LAT_MAX) begin
+        n_bound++;
+        if (lat - ticks > need_max) need_max = lat - ticks;
+      end
+      // Span needed by an order the frame term does not cover.
+      if (have_prev && lat > bound) begin
+        n_bound++;
+        if (lat - since > span_max) span_max = lat - since;
+      end
+      if (chain > bound) bound = chain;
+      if (lat > bound)
+        return $sformatf("latency %0d above its bound %0d (stamp %0d ticks before frame end, tx wait %0d cycles)",
+                         lat, bound, ticks, w);
+      return "";
+    endfunction
+
+    function string report();
+      return $sformatf("per-order latency: %0d orders not free-flowing; frame-end allowance needed %0d (LAT_END_C %0d), TX accept span needed %0d (LAT_TX_SPAN %0d)",
+                       n_bound, need_max, LAT_END_C, span_max, LAT_TX_SPAN);
+    endfunction
+  endclass
+
 endpackage
