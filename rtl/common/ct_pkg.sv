@@ -52,8 +52,8 @@ package ct_pkg;
   // --- Book update message type ---------------------------------------------
   typedef enum logic [TYPE_W-1:0] {
     MSG_ADD    = 2'b00,
-    MSG_MODIFY = 2'b01,
-    MSG_DELETE = 2'b10,
+    MSG_REDUCE = 2'b01,   // subtract shares at an existing price (cancel/execute/delete)
+    MSG_DELETE = 2'b10,   // reserved: the parser never sends it, the book ignores it
     MSG_RSVD   = 2'b11
   } msg_type_e;
 
@@ -131,7 +131,6 @@ package ct_pkg;
     logic signed [63:0] total_position_value; // Total cost basis of current position
     logic signed [31:0] target_position;      // Hardcoded to 0 for now
     logic signed [63:0] realized_pnl;
-    logic [31:0]        last_trade_timestamp; // From trade_t
     logic [31:0]        avg_entry_price;      // Computed via multi-cycle divider
   } asset_state_t;
 

@@ -78,7 +78,7 @@ static IP and a static ARP entry before anything reaches the board.
 |---|---|---|
 | LED1 | L13 | blinks once a second: core clock running (needs a gigabit link) |
 | LED2 | M13 | kill key (KEY1, L19) held. The kill latches until reset |
-| LED3 | K14 | flashes 100 ms when an approved order is dropped because the TX path is busy |
+| LED3 | K14 | flashes 100 ms when an order is dropped because the gateway's order queue was full |
 | LED4 | K13 | TX FIFO overflowed (should never light); cleared by reset |
 
 ## Working on the repo

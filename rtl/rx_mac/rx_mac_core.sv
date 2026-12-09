@@ -3,10 +3,10 @@
 //
 // Ingress point for market data. Converts RGMII DDR to SDR, strips the Ethernet
 // preamble/SFD and the 14-byte L2 header, and streams payload bytes downstream
-// in cut-through mode. CRC-32 is computed in parallel. rx_error is a registered
-// single-cycle pulse, raised once per streamed frame on the cycle after tlast
-// (bad CRC residue, or the PHY flagged RXER while the frame was in flight), and
-// routed directly to the Risk Gateway. It is never asserted outside a frame.
+// in cut-through mode. CRC-32 is computed in parallel. The frame verdict travels
+// with the data: m_axis_tuser is 1 on the tlast beat when the frame is bad (bad
+// CRC residue, or the PHY flagged RXER while the frame was in flight) and 0 on
+// every other beat.
 //
 // Frames whose EtherType is not ETHERTYPE_ACCEPT are dropped silently, and
 // frames that end inside the L2 header (runts) are discarded with no output.
@@ -20,13 +20,13 @@ module rx_mac_core
 #(
   // EtherType filter. When enabled, only frames whose EtherType (header bytes
   // 12 and 13) equals ETHERTYPE_ACCEPT are forwarded; every other frame is
-  // consumed silently (no tvalid, no tlast, no rx_error). Today the only
+  // consumed silently (no tvalid, no tlast, no tuser). Today the only
   // consumer is the IPv4/UDP market-data parser, so only 0x0800 is accepted.
   parameter bit         ETHERTYPE_FILTER_EN = 1'b1,
   parameter logic [15:0] ETHERTYPE_ACCEPT   = 16'h0800,
   // IDELAYE2 tap count (0-31, 78 ps/tap at the 200 MHz IDELAYCTRL reference)
   // on rgmii_rxd / rgmii_rx_ctl. See "RX input delay" below. Synthesis only.
-  parameter int         RX_IDELAY_TAPS      = 8
+  parameter int         RX_IDELAY_TAPS      = 11
 )
 (
   // --- RGMII from PHY (125 MHz domain) --------------------------------------
@@ -42,9 +42,7 @@ module rx_mac_core
   output logic [7:0] m_axis_tdata,
   output logic       m_axis_tvalid,
   output logic       m_axis_tlast,
-
-  // --- Parallel error flag, routed directly to Pre-Trade Risk Gateway -------
-  output logic       rx_error
+  output logic       m_axis_tuser    // 1 on the tlast beat of a bad frame, else 0
 );
 
   //--------------------------------------------------------------------------
@@ -68,8 +66,9 @@ module rx_mac_core
   // capture edge sits late in the JL2121's +-1.2 ns data window and hold fails;
   // setup has +1.74 ns to spare. A fixed IDELAYE2 on every RX input moves the
   // data later by the same amount on all five lines. RX_IDELAY_TAPS is chosen
-  // from STA so setup and hold slack are balanced (see the sweep in the H1
-  // notes); the IDELAYCTRL that calibrates the taps is in commontrader_top.
+  // from STA (TODO "RGMII timing margin"): tap 11 gives setup 0.469 ns and hold
+  // 0.405 ns, against 0.732 / 0.200 at tap 8, so the worst slack is larger. The
+  // IDELAYCTRL that calibrates the taps is in commontrader_top.
   //
   // The IDDR reset pins are tied off. The IDDR only samples the pins; every
   // flop it feeds is reset by rgmii_rst_n, and a reset on R put a recovery arc
@@ -213,6 +212,7 @@ module rx_mac_core
 
   // Per-frame sticky RXER flag, cleared while hunting for the next preamble.
   logic rxer_seen;
+  logic frame_bad;   // frame verdict, see "Frame verdict" below
   always_ff @(posedge rgmii_rx_clk or negedge rgmii_rst_n) begin : Rxer_Sticky
     if (~rgmii_rst_n) begin
       rxer_seen <= 1'b0;
@@ -262,17 +262,19 @@ module rx_mac_core
     case (state)
 
       IDLE: begin
-        if (sdr_data == 8'h55) begin
+        // Preamble bytes only count while RXDV is high (TODO "Small hardware
+        // cleanups").
+        if (sdr_data_valid && sdr_data == 8'h55) begin
           next = PREAMBLE_SYNC;
         end else begin
-          next = IDLE; 
+          next = IDLE;
         end
       end
 
       PREAMBLE_SYNC: begin
-        if (sdr_data == 8'hD5) begin
+        if (sdr_data_valid && sdr_data == 8'hD5) begin
           next = STRIP_HEADER;
-        end else if (sdr_data == 8'h55) begin
+        end else if (sdr_data_valid && sdr_data == 8'h55) begin
           next = PREAMBLE_SYNC;
         end else begin
           next = IDLE; 
@@ -327,17 +329,20 @@ module rx_mac_core
         // Handle Handshake flags
         m_axis_tvalid = 1; 
         if (sdr_data_valid == 1) begin
-          m_axis_tlast = 0; 
+          m_axis_tlast = 0;
+          m_axis_tuser = 0;
         end else begin
-          m_axis_tlast = 1; 
+          m_axis_tlast = 1;
+          m_axis_tuser = frame_bad;
         end
         // Stream Data into window
         m_axis_tdata = shift_reg[4]; 
       end
       default: begin
         m_axis_tvalid = 0; 
-        m_axis_tlast = 0; 
-        m_axis_tdata = 8'h00; 
+        m_axis_tlast = 0;
+        m_axis_tuser = 0;
+        m_axis_tdata = 8'h00;
       end
     endcase
 
@@ -374,19 +379,10 @@ module rx_mac_core
   
   // Differs from design doc since using LSB-first CRC-32 (doc "used" MSB-first which is standard)
   //
-  // rx_error is a registered one-cycle pulse. It is evaluated on the cycle that
-  // sdr_data_valid drops while streaming (the same cycle m_axis_tlast is
-  // asserted) and therefore appears on the following cycle (DROP_FCS). It is
-  // high only then: never in idle, never for filtered or runt frames.
-  // rxer_seen already includes RXER on the last data byte because that byte was
-  // valid on the previous cycle.
-  always_ff @(posedge rgmii_rx_clk or negedge rgmii_rst_n) begin : Rx_Error_Pulse
-    if (~rgmii_rst_n) begin
-      rx_error <= 1'b0;
-    end else begin
-      rx_error <= (state == STREAM_PAYLOAD) && !sdr_data_valid &&
-                  ((crc_reg != 32'hDEBB20E3) || rxer_seen);
-    end
-  end
+  // Frame verdict, sent as m_axis_tuser on the tlast beat (the cycle that
+  // sdr_data_valid drops while streaming). crc_reg already holds the last valid
+  // byte and rxer_seen already includes RXER on it, because that byte was valid
+  // on the previous cycle, so the verdict is final on the tlast cycle itself.
+  assign frame_bad = (crc_reg != 32'hDEBB20E3) || rxer_seen;
 
 endmodule

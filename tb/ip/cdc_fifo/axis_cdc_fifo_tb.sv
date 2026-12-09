@@ -119,6 +119,16 @@ module axis_cdc_fifo_tb
     if (rst_n && b_s_tvalid && !b_s_tready) b_stall_cycles = b_stall_cycles + 1;
   end
 
+  // The wrapper must not hand the inner FIFO a write while it is full or a
+  // read while it is empty. The inner FIFO hides it, so watch its enables.
+  int wr_full_hits, rd_empty_hits;
+  always @(posedge clk_slow) begin
+    if (rst_n && dut_rx.u_fifo.wr_en && dut_rx.u_fifo.wr_full) wr_full_hits = wr_full_hits + 1;
+  end
+  always @(posedge clk_fast) begin
+    if (rst_n && dut_rx.u_fifo.rd_en && dut_rx.u_fifo.rd_empty) rd_empty_hits = rd_empty_hits + 1;
+  end
+
   //--------------------------------------------------------------------------
   // Writers (respect tready)
   //--------------------------------------------------------------------------
@@ -167,6 +177,7 @@ module axis_cdc_fifo_tb
     a_s_tdata = '0; a_s_tvalid = 1'b0; a_s_tlast = 1'b0; a_m_tready = 1'b0;
     b_s_tdata = '0; b_s_tvalid = 1'b0; b_s_tlast = 1'b0; b_m_tready = 1'b0;
     a_n = 0; b_n = 0; b_stall_cycles = 0;
+    wr_full_hits = 0; rd_empty_hits = 0;
 
     rst_n = 1'b0;
     repeat (10) @(posedge clk_slow);
@@ -275,6 +286,28 @@ module axis_cdc_fifo_tb
     b_m_tready = 1'b1;
     repeat (60) @(posedge clk_slow);
     check_int("almost_full clears after drain", int'(b_almost_full), 0);
+
+    //------------------------------------------------------------------ T8
+    // Push while full, then pull while empty. Neither may reach the inner FIFO.
+    $display("\n[T8] Write when full and read when empty are ignored");
+    a_n        = 0;
+    a_m_tready = 1'b0;
+    send_slow(DEPTH);                             // fill, reader parked
+    repeat (40) @(posedge clk_slow);              // full flag settles
+    @(negedge clk_slow);
+    a_s_tdata  = 8'hEE;
+    a_s_tlast  = 1'b1;
+    a_s_tvalid = 1'b1;                            // keep pushing while full
+    repeat (8) @(posedge clk_slow);
+    @(negedge clk_slow);
+    a_s_tvalid = 1'b0;
+    a_s_tlast  = 1'b0;
+    check_int("write while full not passed on", wr_full_hits, 0);
+
+    a_m_tready = 1'b1;                            // drain, then keep pulling
+    repeat (100) @(posedge clk_fast);
+    check_int("read while empty not passed on", rd_empty_hits, 0);
+    check_int("only the DEPTH real bytes came out", a_n, DEPTH);
 
     //------------------------------------------------------------------ Summary
     $display("\n==================================================");

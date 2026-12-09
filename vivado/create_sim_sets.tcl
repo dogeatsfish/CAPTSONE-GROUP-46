@@ -17,9 +17,9 @@
 #   the bench -> top -> tb-file mapping a second time, so it can't drift from
 #   what the shell runner (run_xsim.sh) already uses.
 #
-#   Non-destructive: only CREATES new filesets, named sim_<bench>. Does not
-#   touch the existing sim_1 or anything already configured. Safe to re-run --
-#   any sim_<bench> that already exists is skipped.
+#   Only manages filesets named sim_<bench>: each one is deleted and recreated
+#   from its file list, so re-run this whenever a testbench file is added.
+#   Does not touch sim_1, the design sources or the constraints.
 #
 #   Design sources (rtl/) are NOT duplicated per set -- every simset pairs
 #   with sources_1 by default (set explicitly below), which already has the

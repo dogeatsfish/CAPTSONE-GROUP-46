@@ -70,6 +70,8 @@ module portfolio_state
   logic p_is_buy [1:4];
   logic [ASSET_IDX_W-1:0] p_idx [1:4];
 
+  logic signed [31:0] p4_pos;   // net_position of the stage-4 trade's asset
+
   logic signed [63:0] p5_trade_val;
   logic signed [63:0] p5_cost_basis;
   logic signed [63:0] p5_pnl_val;
@@ -107,7 +109,6 @@ module portfolio_state
         assets[i].total_position_value <= '0;
         assets[i].target_position <= '0;
         assets[i].realized_pnl <= '0;
-        assets[i].last_trade_timestamp <= '0;
         assets[i].avg_entry_price <= '0;
         div_state[i] <= IDLE;
       end
@@ -127,18 +128,16 @@ module portfolio_state
 
       // Stage 5 (Write-back)
       if (p_valid[4]) begin
-        assets[p_idx[4]].last_trade_timestamp <= p_trade[4].timestamp;
-        
         if (p_is_buy[4]) begin
           cash <= cash - p5_trade_val;
-          assets[p_idx[4]].net_position <= assets[p_idx[4]].net_position + signed'(p_trade[4].quantity);
-          
-          if (assets[p_idx[4]].net_position < 0) begin
+          assets[p_idx[4]].net_position <= p4_pos + signed'(p_trade[4].quantity);
+
+          if (p4_pos < 0) begin
             // Closing a short
-            if (assets[p_idx[4]].net_position >= -signed'(p_trade[4].quantity)) begin
+            if (p4_pos >= -signed'(p_trade[4].quantity)) begin
               // Flipped to long or flat
-              automatic logic signed [31:0] closed_qty = -assets[p_idx[4]].net_position;
-              automatic logic signed [31:0] remaining = assets[p_idx[4]].net_position + signed'(p_trade[4].quantity);
+              automatic logic signed [31:0] closed_qty = -p4_pos;
+              automatic logic signed [31:0] remaining = p4_pos + signed'(p_trade[4].quantity);
               assets[p_idx[4]].realized_pnl <= assets[p_idx[4]].realized_pnl + closed_qty * (assets[p_idx[4]].avg_entry_price - signed'(p_trade[4].price));
               assets[p_idx[4]].total_position_value <= 64'(remaining) * signed'(p_trade[4].price);
               assets[p_idx[4]].avg_entry_price <= remaining > 0 ? p_trade[4].price : '0;
@@ -155,14 +154,14 @@ module portfolio_state
           end
         end else begin // Sell
           cash <= cash + p5_trade_val;
-          assets[p_idx[4]].net_position <= assets[p_idx[4]].net_position - signed'(p_trade[4].quantity);
-          
-          if (assets[p_idx[4]].net_position > 0) begin
+          assets[p_idx[4]].net_position <= p4_pos - signed'(p_trade[4].quantity);
+
+          if (p4_pos > 0) begin
             // Closing a long
-            if (assets[p_idx[4]].net_position <= signed'(p_trade[4].quantity)) begin
+            if (p4_pos <= signed'(p_trade[4].quantity)) begin
               // Flipped to short or flat
-              automatic logic signed [31:0] closed_qty = assets[p_idx[4]].net_position;
-              automatic logic signed [31:0] remaining = signed'(p_trade[4].quantity) - assets[p_idx[4]].net_position;
+              automatic logic signed [31:0] closed_qty = p4_pos;
+              automatic logic signed [31:0] remaining = signed'(p_trade[4].quantity) - p4_pos;
               assets[p_idx[4]].realized_pnl <= assets[p_idx[4]].realized_pnl + closed_qty * (signed'(p_trade[4].price) - assets[p_idx[4]].avg_entry_price);
               assets[p_idx[4]].total_position_value <= 64'(remaining) * signed'(p_trade[4].price);
               assets[p_idx[4]].avg_entry_price <= remaining > 0 ? p_trade[4].price : '0;
@@ -221,19 +220,28 @@ module portfolio_state
       p_idx[i]    <= p_idx[i-1];
     end
 
+    // Position read one stage early (TIMING: this was the worst path of the
+    // last build, +0.006 ns). The 5:1 mux by asset index used to sit in front
+    // of the add and compares in stage 5. Now the mux ends in this
+    // register and stage 5 only adds and compares.
+    // Assumes trades for one asset are at least 2 cycles apart so the previous
+    // write-back has landed; in fact they are at least 77 cycles apart (one
+    // trade per transmitted frame).
+    p4_pos <= assets[p_idx[3]].net_position;
+
     // Stage 5: load the divider for "opening / adding to" a position. Same
     // conditions as the div_state <= DIVIDE branches in the reset block.
     if (p_valid[4]) begin
       if (p_is_buy[4]) begin
-        if (!(assets[p_idx[4]].net_position < 0)) begin   // opening/adding to a long
+        if (!(p4_pos < 0)) begin   // opening/adding to a long
           div_num[p_idx[4]]   <= (assets[p_idx[4]].total_position_value + p5_trade_val);
-          div_den[p_idx[4]]   <= (assets[p_idx[4]].net_position + signed'(p_trade[4].quantity));
+          div_den[p_idx[4]]   <= (p4_pos + signed'(p_trade[4].quantity));
           div_quot[p_idx[4]]  <= '0; div_rem[p_idx[4]] <= '0; div_count[p_idx[4]] <= 32;
         end
       end else begin
-        if (!(assets[p_idx[4]].net_position > 0)) begin   // opening/adding to a short
+        if (!(p4_pos > 0)) begin   // opening/adding to a short
           div_num[p_idx[4]]   <= (assets[p_idx[4]].total_position_value + p5_trade_val);
-          div_den[p_idx[4]]   <= (-assets[p_idx[4]].net_position + signed'(p_trade[4].quantity));
+          div_den[p_idx[4]]   <= (-p4_pos + signed'(p_trade[4].quantity));
           div_quot[p_idx[4]]  <= '0; div_rem[p_idx[4]] <= '0; div_count[p_idx[4]] <= 32;
         end
       end

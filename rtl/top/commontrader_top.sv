@@ -11,9 +11,14 @@
 //   rgmii_rx_clk  125 MHz   RX MAC, TX MAC, both FIFO PHY-side ports
 //   core_clk      225 MHz   parser, book, alpha, risk, TX gen
 //
-// The two CDC FIFOs are the ONLY legal crossings for stream data. The few
-// single-bit control signals that also cross (rx_error, hw_kill_switch) go
-// through the explicit 2-flop synchronisers below -- never straight into logic.
+// The two CDC FIFOs are the ONLY legal crossings for stream data. The RX MAC's
+// bad-frame flag (tuser) travels through the RX FIFO with its byte. The one
+// single-bit control signal that also crosses (hw_kill_switch) goes through the
+// explicit 2-flop synchroniser below -- never straight into logic.
+//
+// Bad frames: the parser reports frame_open / frame_good / frame_bad. The Risk
+// Gateway holds orders in a small queue until the frame's verdict is known, so
+// no order from a bad frame leaves. The gateway also waits for the TX Generator (tready).
 //
 // This module owns the SINGLE timestamp_counter instance shared by the parser
 // and the TX Generator. Both must read the SAME counter, or the latency
@@ -37,8 +42,9 @@ module commontrader_top
   parameter logic [47:0] DST_MAC  = 48'h8C_51_09_20_8A_75,
   // IDELAYE2 tap count on the five RGMII RX inputs (78 ps per tap with the
   // 200 MHz IDELAYCTRL reference). Sets where the IDDR samples inside the RX
-  // data eye; chosen from STA (see rx_mac_core). Hardware only, no effect in sim.
-  parameter int          RX_IDELAY_TAPS = 8,
+  // data eye; chosen from STA (see rx_mac_core and the TODO item "RGMII timing
+  // margin"). Hardware only, no effect in sim.
+  parameter int          RX_IDELAY_TAPS = 11,
   // SIMULATION ONLY. 1 = microsecond-scale reset and kill-switch timers
   // (debounce 5 us, PHY reset 10 us, RX clock stable 1 us, lock timeout 1 us,
   // kill debounce 5 us) so system benches reach traffic quickly. Ignored when
@@ -83,7 +89,7 @@ module commontrader_top
 );
 
   // --- Telemetry / status (ILA or status register; not board pins) ----------
-  logic [15:0] order_drop_count;   // orders lost to a busy TX Generator
+  logic [15:0] order_drop_count;   // orders lost to a full gateway queue
   logic        tx_fifo_overflow;   // sticky: TX CDC FIFO overran
   logic        ts_wrapped;         // sticky: timestamp counter rolled over
 
@@ -185,18 +191,12 @@ module commontrader_top
   //--------------------------------------------------------------------------
   // Control-signal clock domain crossings
   //
-  // rx_error is generated in the 125 MHz PHY domain and consumed in the 225 MHz
-  // core domain. Slow-to-fast, so a plain 2-flop level synchroniser captures any
-  // pulse at least one source cycle wide.
-  //
   // hw_kill_switch_n is a physical input with no clock at all and MUST be
   // synchronised before it reaches logic. It is ACTIVE-LOW at the pin (the board
   // key idles high), so it is inverted here into the internal ACTIVE-HIGH kill
   // convention the Risk Gateway expects. [FIX: previously fed straight through,
   // which left the kill permanently asserted with the board's idle-high key.]
   //--------------------------------------------------------------------------
-  logic rx_error;                       // PHY domain, from RX MAC
-  logic rx_error_meta, rx_error_sync;   // core domain
   logic kill_meta,     kill_sync;
   logic kill_debounced;
   // The kill key must hold a new level for 5 ms (5 us with FAST_TIMERS)
@@ -208,15 +208,11 @@ module commontrader_top
 
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
-      rx_error_meta <= 1'b0;
-      rx_error_sync <= 1'b0;
       kill_meta     <= 1'b0;
       kill_sync     <= 1'b0;
       kill_debounced <= 1'b0;
       kill_debounce_cnt <= '0;
     end else begin
-      rx_error_meta <= rx_error;
-      rx_error_sync <= rx_error_meta;
       kill_meta     <= ~hw_kill_switch_n;   // active-low pin -> active-high kill
       kill_sync     <= kill_meta;
 
@@ -237,6 +233,7 @@ module commontrader_top
   //--------------------------------------------------------------------------
   logic [7:0] mac_tdata;
   logic       mac_tvalid, mac_tlast;
+  logic       mac_tuser;      // 1 on the tlast beat of a bad frame
 
   rx_mac_core #(
     .RX_IDELAY_TAPS (RX_IDELAY_TAPS)
@@ -249,7 +246,7 @@ module commontrader_top
     .m_axis_tdata  (mac_tdata),
     .m_axis_tvalid (mac_tvalid),
     .m_axis_tlast  (mac_tlast),
-    .rx_error      (rx_error)
+    .m_axis_tuser  (mac_tuser)
   );
 
   //--------------------------------------------------------------------------
@@ -260,18 +257,25 @@ module commontrader_top
   // The RX MAC has no tready (the PHY cannot be back-pressured), so
   // s_axis_tready is deliberately left unconsumed -- it must never go low, and
   // the integration testbench asserts exactly that.
+  //
+  // The FIFO is 9 bits wide: {tuser, tdata}. tuser (bad frame) rides with the
+  // last byte so the parser sees it on its own clock.
   //--------------------------------------------------------------------------
   logic [7:0] rx_fifo_tdata;
+  logic       rx_fifo_tuser;
   logic       rx_fifo_tvalid, rx_fifo_tlast, rx_fifo_tready;
   logic       rx_fifo_wr_ready;
+  logic [8:0] rx_fifo_rd_word;
+
+  assign {rx_fifo_tuser, rx_fifo_tdata} = rx_fifo_rd_word;
 
   axis_cdc_fifo #(
-    .DATA_W (8),
+    .DATA_W (9),
     .ADDR_W (5)               // 32 entries
   ) u_rx_fifo (
     .s_axis_aclk    (rgmii_rx_clk_bufg),
     .s_axis_aresetn (phy_rst_n),
-    .s_axis_tdata   (mac_tdata),
+    .s_axis_tdata   ({mac_tuser, mac_tdata}),
     .s_axis_tvalid  (mac_tvalid),
     .s_axis_tlast   (mac_tlast),
     .s_axis_tready  (rx_fifo_wr_ready),
@@ -279,7 +283,7 @@ module commontrader_top
 
     .m_axis_aclk    (core_clk),
     .m_axis_aresetn (core_rst_n),
-    .m_axis_tdata   (rx_fifo_tdata),
+    .m_axis_tdata   (rx_fifo_rd_word),
     .m_axis_tvalid  (rx_fifo_tvalid),
     .m_axis_tlast   (rx_fifo_tlast),
     .m_axis_tready  (rx_fifo_tready)
@@ -294,10 +298,11 @@ module commontrader_top
   // so this is monitoring only. The integration testbench asserts it stays high.
   logic                     upd_tready;
   // Parser checksum result. r_valid is a level (last packet's verdict) and is
-  // left unconnected; the Risk Gateway uses the parser_error pulse instead
-  // (one cycle, accepted packet with a bad UDP checksum).
+  // left unconnected; the Risk Gateway uses the frame_* signals instead:
+  // frame_open is high while an accepted packet is in flight, then frame_good
+  // or frame_bad pulses once for it (bad FCS or bad UDP checksum).
   logic                     r_valid;
-  logic                     parser_error;
+  logic                     frame_open, frame_good, frame_bad;
 
   cut_through_parser u_parser (
     .core_clk      (core_clk),
@@ -305,12 +310,16 @@ module commontrader_top
     .s_axis_tdata  (rx_fifo_tdata),
     .s_axis_tvalid (rx_fifo_tvalid),
     .s_axis_tlast  (rx_fifo_tlast),
+    .s_axis_tuser  (rx_fifo_tuser),
     .s_axis_tready (rx_fifo_tready),
     .timestamp_now (timestamp_now),
     .m_axis_tdata  (upd_tdata),
     .m_axis_tvalid (upd_tvalid),
+    .m_axis_tready (upd_tready),
     .r_valid       (r_valid),
-    .parser_error  (parser_error)
+    .frame_open    (frame_open),
+    .frame_good    (frame_good),
+    .frame_bad     (frame_bad)
   );
 
   //--------------------------------------------------------------------------
@@ -323,6 +332,8 @@ module commontrader_top
   logic [TIMESTAMP_W-1:0] tob_timestamp [NUM_ASSETS];
   logic [NUM_ASSETS-1:0]  tob_updated;
   logic [NUM_ASSETS-1:0]  book_busy;
+  // REDUCEs for a price not in the book. No port yet; for the future register file.
+  logic [15:0]            reduce_miss_count;
 
   logic [DEPTH_ADDR_W-1:0] depth_rd_addr;
   logic                    depth_rd_en;
@@ -341,6 +352,7 @@ module commontrader_top
     .tob_timestamp (tob_timestamp),
     .tob_updated   (tob_updated),
     .book_busy     (book_busy),
+    .reduce_miss_count (reduce_miss_count),
     .depth_rd_addr (depth_rd_addr),
     .depth_rd_en   (depth_rd_en),
     .depth_rd_data (depth_rd_data)
@@ -379,13 +391,16 @@ module commontrader_top
   //--------------------------------------------------------------------------
   // Pre-Trade Risk Gateway
   //
-  // All six checks are live. rx_error_sync (bad Ethernet FCS) and parser_error
-  // (bad UDP checksum) open the gateway's corrupt-frame drop window (viol_crc,
-  // CORRUPT_DROP_CYCLES). The blacklist is built in but empty by default
+  // All six checks are live. Orders wait in the gateway's queue while the
+  // parser's frame is open; frame_bad (bad FCS or bad UDP checksum) drops them
+  // (viol_crc) and frame_good releases them. The output holds tvalid until the
+  // TX Generator's tready. The blacklist is built in but empty by default
   // (BLACKLIST_N = 0); see the gateway header.
   //--------------------------------------------------------------------------
   logic [TRADE_W-1:0] tx_tdata;
   logic               tx_tuser, tx_tvalid;
+  logic               trade_tready;     // from the TX Generator (declared here for the gateway)
+  logic               queue_drop;       // 1-cycle pulse: order lost to a full queue
 
   pre_trade_risk_gateway #(
     .RATE_TOKENS(RISK_RATE_TOKENS),
@@ -396,16 +411,22 @@ module commontrader_top
     .s_axis_order_tdata  (order_tdata),
     .s_axis_order_tuser  (order_tuser),
     .s_axis_order_tvalid (order_tvalid),
-    .rx_error            (rx_error_sync),
-    .parser_error        (parser_error),
     .hw_kill_switch      (kill_debounced),
+    .frame_open          (frame_open),
+    .frame_good         (frame_good),
+    .frame_bad           (frame_bad),
     .m_axis_tx_tdata     (tx_tdata),
     .m_axis_tx_tuser     (tx_tuser),
-    .m_axis_tx_tvalid    (tx_tvalid)
+    .m_axis_tx_tvalid    (tx_tvalid),
+    .m_axis_tx_tready    (trade_tready),
+    .queue_drop          (queue_drop)
   );
 
   //--------------------------------------------------------------------------
   // Portfolio State Tracker
+  //
+  // Sees only orders the TX Generator really takes (tvalid and tready), so the
+  // position never counts an order that was held back.
   //--------------------------------------------------------------------------
   portfolio_state #(
     .PORTFOLIO_INITIAL_CASH(TOP_INITIAL_CASH)
@@ -414,7 +435,7 @@ module commontrader_top
     .rst_n             (core_rst_n),
     .s_axis_tx_tdata   (tx_tdata),
     .s_axis_tx_tuser   (tx_tuser),
-    .s_axis_tx_tvalid  (tx_tvalid),
+    .s_axis_tx_tvalid  (tx_tvalid && trade_tready),
     .m_portfolio_state (p_state)
   );
 
@@ -423,7 +444,6 @@ module commontrader_top
   //--------------------------------------------------------------------------
   logic [7:0] tx_byte_tdata;
   logic       tx_byte_tvalid, tx_byte_tlast;
-  logic       trade_tready;
   logic       tx_fifo_almost_full;    // from the TX CDC FIFO write side
 
   outbound_tx_generator u_tx_gen (
@@ -443,18 +463,19 @@ module commontrader_top
   //--------------------------------------------------------------------------
   // Dropped-order telemetry
   //
-  // The Risk Gateway has no tready input, so an approved trade arriving while
-  // trade_tready is low is LOST. trade_tready is low while the TX Generator is
-  // serialising a frame AND while the TX CDC FIFO cannot hold another frame, so
-  // under sustained load the generator paces itself to the wire and the excess
-  // is dropped HERE -- cleanly, and counted -- rather than overrunning the FIFO
-  // mid-frame. This is a real ceiling, not a bug to paper over: a full Ethernet
-  // frame occupies the wire for 920 ns, so sustained order rates above ~1.09 M/s
+  // Orders wait in the gateway's 8-entry queue while the TX Generator is busy.
+  // trade_tready is low while the generator is serialising a frame AND while
+  // the TX CDC FIFO cannot hold another frame. A drop now means the queue was
+  // full: the gateway pulses queue_drop and the order is lost, counted here.
+  // This is a real ceiling, not a bug to paper over: a full Ethernet frame
+  // occupies the wire for 920 ns, so sustained order rates above ~1.09 M/s
   // cannot physically be carried. Counting the losses makes it observable.
+  // (Orders dropped for a bad frame are not counted here; see the gateway's
+  // corrupt_drop_count.)
   //--------------------------------------------------------------------------
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n)                        order_drop_count <= 16'd0;
-    else if (tx_tvalid && !trade_tready &&
+    else if (queue_drop &&
              order_drop_count != 16'hFFFF)  order_drop_count <= order_drop_count + 16'd1;
   end
 
@@ -465,9 +486,9 @@ module commontrader_top
   // has no per-byte back-pressure, so this crossing is kept LOSSLESS by a START
   // GATE rather than by depth alone. s_axis_almost_full asserts once the FIFO can
   // no longer hold a whole outbound frame; the generator will not START a frame
-  // while it is high (u_tx_gen.fifo_has_room). Excess orders are then dropped
-  // cleanly at the gateway boundary (order_drop_count) instead of being truncated
-  // mid-frame on the wire. (Previously the depth alone was load-bearing and a
+  // while it is high (u_tx_gen.fifo_has_room). Excess orders then
+  // wait in the gateway queue (dropped only if it fills, order_drop_count)
+  // instead of being truncated mid-frame on the wire. (Previously the depth alone was load-bearing and a
   // second order 308-920 ns behind the first overran the FIFO; fixed by the start gate.)
   //
   // DEPTH must be >= one frame: the generator starts only with >= TX_FRAME_BYTES

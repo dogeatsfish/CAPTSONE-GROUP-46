@@ -286,6 +286,12 @@ module outbound_tx_generator_tb
   logic tready_low_seen;
   logic tready_high_at_idle;
 
+  // tlast must only ever come with a valid byte, never while idle.
+  int tlast_idle_cnt = 0;
+  always @(negedge core_clk) begin
+    if (core_rst_n && m_axis_tlast && !m_axis_tvalid) tlast_idle_cnt = tlast_idle_cnt + 1;
+  end
+
   //--------------------------------------------------------------------------
   // Test sequence
   //--------------------------------------------------------------------------
@@ -399,6 +405,9 @@ module outbound_tx_generator_tb
       repeat (PKT_LEN + 8) @(negedge core_clk);
       check_int("tready restored after frame", int'(s_axis_trade_tready), 1);
     end
+
+    // tlast was never high without tvalid, in any idle or stalled cycle above.
+    check_int("no tlast while idle", tlast_idle_cnt, 0);
 
     //------------------------------------------------------------------ Summary
     $display("\n==================================================");

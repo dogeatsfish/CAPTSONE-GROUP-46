@@ -11,23 +11,25 @@ running it on the board is [`setup/README.md`](../setup/README.md).
        |                                                                 ^
  ======|============ rgmii_rx_clk, 125 MHz (from the PHY) ===============|=====
        v                                                                 |
-   rx_mac_core ------------------------- rx_error ----+              tx_mac_core
-   (strip preamble/L2, CRC check,                     |          (L2 header, FCS)
-    drop non-IPv4)                                    |                  ^
-       |                                              |                  |
-   [ RX CDC FIFO, 32 ]                                |          [ TX CDC FIFO, 128 ]
- ======|============ core_clk, 225 MHz (MMCM) ========|==================|=====
-       v                                              v                  |
-   cut_through_parser --- parser_error ----> pre_trade_risk_gateway      |
-   (IPv4/UDP:50001 filter,                    (6 checks, 5 cycles)       |
-    MoldUDP64 + ITCH decode,                          |                  |
-    order ref table)                                  v                  |
-       | price-level update                  outbound_tx_generator ------+
-       v                                     (IPv4/UDP/OUCH 'O' bytes)
-   order_book_array --- top of book --> alpha_engine_core
+   rx_mac_core                                                   tx_mac_core
+   (strip preamble/L2, CRC check,                            (L2 header, FCS)
+    drop non-IPv4; bad-frame bit                                     ^
+    on a frame's last byte)                                          |
+       |                                                             |
+   [ RX CDC FIFO, 32 x 9 bit + tlast ]                    [ TX CDC FIFO, 128 ]
+ ======|============ core_clk, 225 MHz (MMCM) ===========================|=====
+       v                                                             |
+   cut_through_parser - frame_open/good/bad -> pre_trade_risk_gateway    |
+   (IPv4/UDP:50001 filter,                    (6 checks, 8-entry         |
+    MoldUDP64 + ITCH decode,                   order queue)              |
+    order ref table)                                  |                  |
+       | book update (valid/ready)                    v                  |
+       v                                     outbound_tx_generator ------+
+   order_book_array --- top of book --> alpha_engine_core  (IPv4/UDP/OUCH 'O')
    (5 assets x 2 sides x 16 levels)     (EMA mean reversion or pair spread)
                                                |
-                                        portfolio_state (cash, positions)
+                                        portfolio_state (cash, positions;
+                                         sees only orders the TX generator takes)
 
  board_clk, 200 MHz (oscillator): reset sequencing, link watchdog, IDELAYCTRL
 ```
@@ -37,20 +39,55 @@ back out on the right. Each block's header comment in `rtl/` explains its
 internals. Two things are worth knowing up front:
 
 - **Cut-through.** The parser emits a book update as soon as each ITCH message
-  ends, before the packet's checksum is known. If the packet turns out bad,
-  `rx_error` / `parser_error` make the risk gateway drop every order for the
-  next 64 cycles.
+  ends, before the packet's checksum is known. The MAC marks a frame with a bad
+  CRC or RXER by setting the bad-frame bit on its last byte. The parser raises
+  `frame_open` when a packet passes its filter, and pulses `frame_good` or
+  `frame_bad` after the frame's last update has been taken (bad = MAC error bit
+  or bad UDP checksum). The risk gateway holds orders that arrive while a frame
+  is open: `frame_good` releases them, `frame_bad` drops them (and any late
+  order from that frame) and refunds their rate-limit tokens. Not fixed, by
+  design: the book has already applied a bad frame's updates.
 - **No back-pressure on ingress.** The PHY can't be paused, so nothing in the
-  RX path stalls. When the TX side is busy, approved orders are dropped (and
-  counted) at the gateway, and LED3 flashes.
+  RX path stalls. Orders wait in the gateway's 8-entry queue until the TX
+  generator is ready. If the queue is full the new order is dropped (counted
+  in `order_drop_count`) and LED3 flashes. The kill switch empties the queue.
+- **Two rate limits.** The alpha engine keeps a per-asset cooldown counter
+  (`RATE_LIMIT` cycles, default 25,000 = 111 µs): the next order for an asset
+  needs its trigger at least `RATE_LIMIT + 4` cycles after the previous issued
+  one. The gateway's token bucket holds `RATE_TOKENS` (any value ≥ 1) and gets
+  one token back every `RATE_PERIOD` cycles (default `CORE_CLK_HZ / 1000`).
 
-| Block | Latency | Notes |
+Book update types (`ct_pkg::msg_type_e`). The book takes an update with a
+`tvalid`/`tready` handshake; `tready` is high only when the book is idle.
+
+| Type | Effect |
+|---|---|
+| `MSG_ADD` N | add N shares at a price; insert the level if it is new |
+| `MSG_REDUCE` N | subtract N at an existing price; level removed at ≤ 0. A price not in the book does nothing and counts in `reduce_miss_count` |
+| `MSG_DELETE` | reserved: never sent, ignored by the book |
+
+Latency of the chip, measured by `integration` test T11 (lines prefixed
+`[LAT]`, one Add per frame). Total: the last message byte on the RX pins to the
+first preamble byte on the TX pins (STAC-T0 "actionable latency"). PHY and
+cable are not included.
+
+| Stage | Time | Core cycles |
 |---|---|---|
-| parser: last ITCH byte → book update | 7 cycles | FS-2 asks 1 ([TODO.md](../TODO.md) item 5) |
-| order book update | 7 cycles (8 if rejected) | `book_busy` while it runs |
-| alpha engine: ToB change → order | 4 cycles | FS-7 limit |
-| risk gateway | 5 cycles | |
-| TX generator | 77 cycles per frame | one frame at a time |
+| RX MAC holds 4 byte-times to strip the FCS | 32.0 ns | |
+| RX MAC output | 12.0 ns | |
+| RX CDC FIFO | 17.2–21.0 ns | |
+| parser (FS-2 asked 1; restated as "Adds within 2 cycles") | 8.9 ns | 2 |
+| order book (`book_busy` high for 8) | 44.4 ns | 10 |
+| alpha engine (FS-7 limit) | 17.8 ns | 4 |
+| risk gateway (nothing waiting) | 26.7 ns | 6 |
+| TX generator | 8.9 ns | 2 |
+| TX CDC FIFO | 24.3–28.2 ns | |
+| TX MAC | 16.0 ns | |
+| **Total** | **212.0 ns** | core logic 24 = 107 ns |
+
+The parser's 2 cycles are for an Add. A message that names an order (`D`
+4 cycles, `X`/`E` 5) takes longer; an unknown order emits nothing. The TX
+generator builds one frame at a time (77 bytes).
 
 ## Board facts
 
@@ -77,7 +114,7 @@ Keys read low when pressed; LEDs are active-low.
 | L19 | KEY1, kill | stops all trading (5 ms debounce). **Latched**: stays off until reset |
 | L13 | LED1 | 1 Hz heartbeat: core clock running and out of reset |
 | M13 | LED2 | lit while KEY1 is held |
-| K14 | LED3 | 100 ms flash per order dropped because the TX path was busy |
+| K14 | LED3 | 100 ms flash per order dropped because the gateway's order queue was full |
 | K13 | LED4 | latches on if the TX FIFO ever overflows (should never happen) |
 
 ### Reset and the link watchdog
@@ -110,11 +147,11 @@ bytes and doesn't search, so the offsets above are exact.
 
 | ITCH | Length | Effect on the book |
 |---|---|---|
-| `A` Add Order | 36 B | add shares at a price level |
-| `X` Order Cancel | 23 B | set the level to the order's remaining shares (0 → remove) |
+| `A` Add Order | 36 B | `MSG_ADD` of the shares at the price |
+| `X` Order Cancel | 23 B | `MSG_REDUCE` by min(N, order's remaining shares) |
 | `E` Order Executed | 31 B | same as `X` |
-| `D` Order Delete | 19 B | remove the level |
-| `U` Order Replace | 35 B | delete old + add new ([TODO.md](../TODO.md) item 0: the add is lost) |
+| `D` Order Delete | 19 B | `MSG_REDUCE` by the order's remaining shares |
+| `U` Order Replace | 35 B | `MSG_REDUCE` at the old price, then `MSG_ADD` at the new price once the book has taken the first |
 
 - **Asset** = low byte of Stock Locate, 0–4 (5+ is dropped). Assets map to
   AAPL, MSFT, AMZN, GOOG, TSLA for outgoing orders.
@@ -164,28 +201,33 @@ their order streams to agree.
 
 ## Timing
 
-Last build (H2, Dec 2026): **all constraints met** at 225 MHz.
+Last build (H3, 2026-12-08, reports in `vivado/report_h3/`, gitignored):
+**all constraints met** at 225 MHz.
 
 | Clock | Worst setup slack | Worst hold slack |
 |---|---|---|
-| core 225 MHz | +0.006 ns | +0.055 ns |
-| RGMII RX 125 MHz | +0.732 ns | +0.114 ns |
-| board 200 MHz | +0.965 ns | +0.121 ns |
+| core 225 MHz | +0.072 ns | +0.021 ns |
+| RGMII RX 125 MHz | +0.469 ns | +0.100 ns |
+| board 200 MHz | +1.562 ns | +0.121 ns |
 | RGMII TX pins | +0.181 ns | +0.221 ns |
 
-Uses 6.75 % of LUTs, 6.50 % of flip-flops, 1 % of BRAM and DSP.
+Uses 10,286 LUTs (7.6 %), 18,042 flip-flops (6.7 %), 3.5 block RAM tiles
+(1 %) and 8 DSPs (1 %). CDC: no Critical (63 CDC-1 and 14 CDC-7 endpoints
+waived). New methodology warning PDRC-190 x8 (TX FIFO pointer synchroniser
+flops not in one slice): noted, not fixed.
 
 - **Why 225 and not 250 MHz.** The spec says 250 MHz. Nineteen rounds of
   pipelining in Jul 2026 got the design to about 216–234 MHz, where results
   were dominated by placement luck (the same path moved 0.49 ns between runs
   with no RTL change). The MMCM was set to 225 MHz; one timestamp tick is
   4.444 ns, still within FS-5 (≤ 5 ns).
-- **The worst path is thin.** +0.006 ns, in `portfolio_state.sv`'s position
-  update. The next RTL change may push it negative; the fix is in
-  [TODO.md](../TODO.md).
+- **The worst path is thin.** Setup +0.072 ns: the parser's checksum adder
+  (`pkt_idx` → `csum_acc`, 12 logic levels). Worst hold +0.021 ns is in the
+  order book (LOAD). The next RTL change may push them negative
+  ([TODO.md](../TODO.md) item 1).
 - **RGMII pins.** Constraints use the JL2121 datasheet (preliminary) numbers and
   assume matched board traces. The RX sample point is set by `RX_IDELAY_TAPS`
-  (8 today, 11 is the most balanced).
+  (11 today): RX pins setup +0.469 ns, hold +0.405 ns.
 - **History.** RTL comments saying "ROUND n" or "TIMING" refer to the round
   reports, removed in Dec 2026 and readable with
   `git show 47463b4:docs/reports/timing_closure.md`.
@@ -202,4 +244,4 @@ How to build and check timing: [`vivado/README.md`](../vivado/README.md).
 | TX MAC and CDC FIFOs are vendor IP | all custom RTL |
 | 250 MHz core clock | 225 MHz |
 | order book in BRAM | flip-flops (~10k); the only BRAM is the parser's order table |
-| FS-2 forward in 1 cycle | 7 cycles |
+| FS-2 forward in 1 cycle | Adds within 2 cycles |

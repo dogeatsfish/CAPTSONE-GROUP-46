@@ -38,10 +38,15 @@
 //       simulated time per order. M5 checks no order was dropped for an empty
 //       bucket.
 //     - the alpha engine's per-asset RATE_LIMIT (25,000 cycles, 111 us),
-//       compared on the 16-bit wrapping timestamp (291 us range). For gaps
-//       longer than 291 us the outcome depends on where in the wrap the next
-//       order lands. On the board that is not reproducible; here it is fixed
-//       by the simulated gaps. See TODO.md, "Alpha rate limit uses a wrapping timestamp".
+//       is a per-asset cooldown counter that does not wrap: it is loaded when
+//       an order for that asset issues and counts down to 0. A second signal
+//       for the same asset inside the cooldown is blocked. A capped gap
+//       shorter than 111 us (the 50 us default) would block an order the
+//       board issues after the longer SW gap. So, like the token bucket, the
+//       bench keeps idling after a capped gap while any cooldown is running,
+//       until the SW gap is used up (one shared budget). The extra idle time
+//       is printed. The bench also counts signals blocked by the cooldown
+//       and checks none was blocked after a SW gap longer than the cooldown.
 //   Reset. The real reset timers run (about 22 ms of simulated time before the
 //   first frame), so this bench is slower than the others.
 //   Headers the kernel writes (IP Identification, UDP source port) follow
@@ -49,13 +54,15 @@
 //
 // Checks:
 //   M1  every ITCH message reached the order book (one per frame)
-//   M2  no rx_error, no parser_error
+//   M2  no frame_bad pulses
 //   M3  RX CDC FIFO never back-pressured, TX FIFO never overflowed, no order
-//       dropped at the TX generator
+//       dropped for a full gateway queue
 //   M4  every OUCH frame decodes cleanly (ct_tb_pkg::check_egress_frame),
 //       quantity 1..LOT_SIZE, UserRefNum increasing, latency in the window
+//       (LAT_MAX plus the longest frame's wire time: orders wait for the verdict)
 //   M5  OUCH frames at the pins == orders approved by the gateway; the
-//       gateway made no rate-limit drop (see above)
+//       gateway made no rate-limit drop (see above); no signal was blocked by
+//       the alpha cooldown after a SW gap longer than the cooldown
 //   M6  at least one OUCH order
 //   M7  the decoded orders match sim/board_mirror/golden.txt, line for line
 //==============================================================================
@@ -153,8 +160,7 @@ module commontrader_board_mirror_tb
   // Monitors. Counters, not flags (see commontrader_replay_tb).
   //--------------------------------------------------------------------------
   int n_book_msgs     = 0;   // ITCH messages accepted by the order book
-  int n_parser_err    = 0;
-  int n_rx_err        = 0;
+  int n_frame_bad     = 0;   // parser frame_bad pulses (bad FCS or UDP checksum)
   int n_rx_fifo_stall = 0;
   int n_alpha_orders  = 0;   // alpha engine order strobes
   int n_approved      = 0;   // gateway approvals
@@ -162,15 +168,64 @@ module commontrader_board_mirror_tb
 
   always @(posedge dut.core_clk) if (dut.core_rst_n) begin
     if (dut.upd_tvalid && dut.upd_tready) n_book_msgs++;
-    if (dut.parser_error)                 n_parser_err++;
-    if (dut.rx_error_sync)                n_rx_err++;
+    if (dut.frame_bad)                    n_frame_bad++;
     if (dut.order_tvalid)                 n_alpha_orders++;
-    if (dut.tx_tvalid)                    n_approved++;
+    if (dut.tx_tvalid && dut.trade_tready) n_approved++;   // orders the TX generator took
     if (dut.u_risk.tvalid[3] && dut.u_risk.viol_rate_limit[3]) n_rate_drops++;
   end
 
   always @(negedge rgmii_rx_clk)
     if (dut.phy_rst_n && dut.mac_tvalid && !dut.rx_fifo_wr_ready) n_rx_fifo_stall++;
+
+  // Cooldown watch. sw_time_cyc is the time the board would have reached: the
+  // sum of the SW gaps of the frames sent so far, in RGMII cycles (8 ns). It
+  // is set by the main loop just before each frame is sent.
+  int     last_sent = -1;          // index of the last ITCH frame sent
+  longint sw_time_cyc = 0;
+  longint ord_rt   [NUM_ASSETS];   // sw_time_cyc at each asset's last order
+  int     ord_seen [NUM_ASSETS];
+  int n_cool_blocked = 0;   // signals blocked only by the cooldown
+  int n_cool_board   = 0;   // ... where the SW gap since the last order was longer
+  longint cool_stretch_cyc;  // idle cycles spent waiting for a cooldown
+  int cw_asset;
+
+  // True while any asset's cooldown counter is still running.
+  function automatic bit cool_running();
+    for (int i = 0; i < NUM_ASSETS; i++)
+      if (dut.u_alpha.cool_cnt[i] != 0 || !dut.u_alpha.cool_ok[i]) return 1'b1;
+    return 1'b0;
+  endfunction
+  logic cw_base, cw_blk, cw_iss;
+  real  cw_real_ns;
+
+  // Same decision as the engine's S3 `issue`; "blocked" is the same terms
+  // with s2_rate_ok at 0.
+  always @(posedge dut.core_clk) if (dut.core_rst_n && dut.u_alpha.s2_valid) begin
+    cw_asset = int'(dut.u_alpha.s2_asset);
+    if (dut.u_alpha.s2_do_buy)
+      cw_base = dut.u_alpha.s2_ask_nz && dut.u_alpha.s2_cash_pos;
+    else
+      cw_base = dut.u_alpha.s2_do_sell && dut.u_alpha.s2_bid_nz;
+    cw_iss = cw_base &&  dut.u_alpha.s2_rate_ok;
+    cw_blk = cw_base && !dut.u_alpha.s2_rate_ok;
+    if (cw_iss) begin
+      ord_rt[cw_asset]   = sw_time_cyc;
+      ord_seen[cw_asset] = 1;
+    end
+    if (cw_blk) begin
+      n_cool_blocked++;
+      cw_real_ns = real'(sw_time_cyc - ord_rt[cw_asset]) * 8.0;
+      if (ord_seen[cw_asset] != 0 &&
+          cw_real_ns > real'(dut.u_alpha.RATE_LIMIT + 4) * CORE_PERIOD_NS) begin
+        n_cool_board++;
+        $display("  [info] cooldown blocked asset %0d after frame %0d, SW gap since its last order %0.1f us",
+                 cw_asset, last_sent, cw_real_ns / 1000.0);
+      end else begin
+        $display("  [info] cooldown blocked asset %0d after frame %0d, SW gap since its last order %0.1f us (board blocks too)",
+                 cw_asset, last_sent, cw_real_ns / 1000.0);
+      end
+    end
+  end
 
   //--------------------------------------------------------------------------
   // Egress capture. tx_start_in records which ITCH frame was the last one sent
@@ -182,7 +237,6 @@ module commontrader_board_mirror_tb
     .tx_ctl (rgmii_tx_ctl)
   );
 
-  int last_sent = -1;
   int tx_start_in[$];
 
   always @(posedge rgmii_tx_ctl) tx_start_in.push_back(last_sent);
@@ -193,6 +247,12 @@ module commontrader_board_mirror_tb
   int    orders_out    = 0;
   int    frame_defects = 0;
   int unsigned last_userref = 0;
+
+  // The Risk Gateway holds an order until its frame is judged good, and the
+  // telemetry latency counts from the parser's stamp, so it includes the rest of
+  // the frame. Upper bound = LAT_MAX plus the wire time of the longest frame
+  // (8 ns per byte, plus preamble and FCS). Set in main.
+  int lat_max_held = LAT_MAX;
 
   // One decoded order in golden.txt's format (sim/tools/ouch_decode.cpp).
   function automatic string order_line(int in_idx, ouch_enter_t o);
@@ -232,9 +292,9 @@ module commontrader_board_mirror_tb
                                    o.userref, last_userref));
         last_userref = o.userref;
         checks++;
-        if (o.latency < LAT_MIN || o.latency > LAT_MAX)
+        if (o.latency < LAT_MIN || o.latency > lat_max_held)
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
-                                   o.latency, LAT_MIN, LAT_MAX));
+                                   o.latency, LAT_MIN, lat_max_held));
       end
       if (errs.size() != 0) begin
         errors++;
@@ -299,6 +359,7 @@ module commontrader_board_mirror_tb
     longint waited;
     longint stretch_cyc;
     int     n_golden_bad;
+    cool_stretch_cyc = 0;
 
     void'($value$plusargs("FRAMES=%s",  f_frames));
     void'($value$plusargs("LENS=%s",    f_lens));
@@ -321,6 +382,14 @@ module commontrader_board_mirror_tb
     $display("   frames = %0d, source = %s", n_frames, f_frames);
     $display("   golden = %0d orders, %s", golden.size(), f_golden);
     $display("==============================================================");
+
+    begin
+      int max_len;
+      max_len = 0;
+      for (int i = 0; i < n_frames; i++)
+        if (int'(fr_lens[i]) > max_len) max_len = int'(fr_lens[i]);
+      lat_max_held = LAT_MAX + int'(real'(max_len + 24) * 8.0 / CORE_PERIOD_NS) + 1;
+    end
 
     if (n_frames == 0) begin
       $display("  [FAIL] no frames loaded -- run sim/tools/board_mirror.sh");
@@ -352,14 +421,17 @@ module commontrader_board_mirror_tb
       gap    = int'(fr_gaps[f][31:0]);
       sw_gap = longint'(fr_gaps[f][63:32]);
       repeat (gap) @(posedge rgmii_rx_clk);
-      // If the SW gap was longer, keep idling while the token bucket is empty,
-      // until the SW gap is used up (see the header).
+      // If the SW gap was longer, keep idling while the token bucket is empty
+      // or an asset cooldown is running, until the SW gap is used up (see the
+      // header).
       waited = gap;
-      while (waited < sw_gap && dut.u_risk.token_bucket == 0) begin
+      while (waited < sw_gap && (dut.u_risk.token_bucket == 0 || cool_running())) begin
+        if (cool_running()) cool_stretch_cyc++;
         @(posedge rgmii_rx_clk);
         waited++;
       end
       stretch_cyc += waited - gap;
+      sw_time_cyc += sw_gap;
       send_frame(offset, int'(fr_lens[f]));
       offset += int'(fr_lens[f]);
       last_sent = f;
@@ -372,20 +444,23 @@ module commontrader_board_mirror_tb
 
     $display("\n  sent %0d frames, %0d bytes; stream ended at %0.3f ms", n_frames, offset,
              $realtime / 1e6);
-    $display("  gaps stretched for token-bucket refill: %0.3f ms in total", real'(stretch_cyc) * 8.0e-6);
+    $display("  gaps stretched for token-bucket refill and cooldown: %0.3f ms in total", real'(stretch_cyc) * 8.0e-6);
+    $display("  extra idle while an asset cooldown was running: %0.3f ms", real'(cool_stretch_cyc) * 8.0e-6);
     $display("  funnel: alpha orders %0d -> gateway approved %0d (rate-limit drops %0d) -> OUCH frames %0d",
              n_alpha_orders, n_approved, n_rate_drops, orders_out);
+    $display("  cooldown: %0d signals blocked, %0d of them after a SW gap longer than the cooldown",
+             n_cool_blocked, n_cool_board);
     $display("  capture written to %s\n", f_capture);
 
     check_int("M1 ITCH messages accepted by the book",   n_book_msgs,        n_frames);
-    check_int("M2 rx_error pulses",                      n_rx_err,           0);
-    check_int("M2 parser_error pulses",                  n_parser_err,       0);
+    check_int("M2 frame_bad pulses",                     n_frame_bad,        0);
     check_int("M3 RX CDC FIFO back-pressure cycles",     n_rx_fifo_stall,    0);
     check_int("M3 TX CDC FIFO overflow",                 int'(dut.tx_fifo_overflow), 0);
-    check_int("M3 orders dropped at the TX generator",   int'(dut.order_drop_count), 0);
+    check_int("M3 orders dropped, gateway queue full",   int'(dut.order_drop_count), 0);
     check_int("M4 OUCH frames with a defect",            frame_defects,      0);
     check_int("M5 OUCH frames vs gateway approvals",     orders_out,         n_approved);
     check_int("M5 gateway rate-limit drops",             n_rate_drops,       0);
+    check_int("M5 cooldown blocks after a long SW gap",  n_cool_board,       0);
 
     checks++;
     if (orders_out == 0) begin

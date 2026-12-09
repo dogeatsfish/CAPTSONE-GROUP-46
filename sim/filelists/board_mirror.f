@@ -22,4 +22,5 @@ tb/sva/order_book_array_sva.sv
 tb/sva/pre_trade_risk_gateway_sva.sv
 tb/sva/outbound_tx_generator_sva.sv
 tb/sva/clk_rst_gen_sva.sv
+tb/sva/alpha_engine_core_sva.sv
 tb/top/commontrader_board_mirror_tb.sv

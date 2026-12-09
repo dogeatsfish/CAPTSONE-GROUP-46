@@ -1,11 +1,13 @@
 //==============================================================================
 // order_book_array_sva  -  assertions for order_book_array (bound)
 //
-//   a_tvalid_idle   s_axis_tvalid only while the FSM is in IDLE. s_axis_tready
-//                   is tied high, so an update arriving in any other state is
-//                   lost. This is TODO.md "Replace loses the new order": a Replace makes the parser
-//                   emit DELETE and ADD on consecutive cycles and the ADD is
-//                   dropped. It only fires with +REPLACE_PCT in integration_crv.
+//   a_axis_hold     AXI-stream hold: while s_axis_tvalid && !s_axis_tready, the
+//                   next cycle tvalid is still high and tdata is unchanged.
+//                   s_axis_tready is high only in IDLE, so the sender must hold
+//                   an update until the book takes it (TODO.md "Replace loses
+//                   the new order").
+//   a_reduce_miss_quiet  a REDUCE that is rejected (no exact price) never
+//                   pulses tob_updated and never reaches STORE.
 //   a_busy_bound    book_busy[a] falls within 8 cycles of rising
 //   a_tob_store     tob_updated[a] only in the cycle after STORE for asset a,
 //                   and never while book a is busy
@@ -19,18 +21,26 @@ module order_book_array_sva
   input logic                  core_rst_n,
   input logic                  core_rst_sync,   // registered ~core_rst_n (sync reset)
   input logic                  s_axis_tvalid,
+  input logic                  s_axis_tready,
+  input logic [BOOK_UPDATE_W-1:0] s_axis_tdata,
   input logic [NUM_ASSETS-1:0] book_busy,
   input logic [NUM_ASSETS-1:0] tob_updated,
   input logic                  in_idle,         // state == IDLE
   input logic                  in_store,        // state == STORE
+  input logic                  in_dist,         // state == SEARCH_DIST
+  input logic                  reduce_miss,     // REDUCE with no exact price
   input logic [ASSET_IDX_W-1:0] tgt_asset
 );
 
   default clocking cb @(posedge core_clk); endclocking
 
-  a_tvalid_idle: assert property (disable iff (!core_rst_n || core_rst_sync)
-      s_axis_tvalid |-> in_idle)
-    else $error("[SVA-FAIL] order_book_array.a_tvalid_idle: update presented outside IDLE (lost; see TODO.md: Replace loses the new order)");
+  a_axis_hold: assert property (disable iff (!core_rst_n || core_rst_sync)
+      (s_axis_tvalid && !s_axis_tready) |=> (s_axis_tvalid && $stable(s_axis_tdata)))
+    else $error("[SVA-FAIL] order_book_array.a_axis_hold: tvalid dropped or tdata changed while tready was low");
+
+  a_reduce_miss_quiet: assert property (disable iff (!core_rst_n || core_rst_sync)
+      (in_dist && reduce_miss) |=> (in_idle && !(|tob_updated)) ##1 !(|tob_updated))
+    else $error("[SVA-FAIL] order_book_array.a_reduce_miss_quiet: rejected REDUCE left IDLE-bound path or pulsed tob_updated");
 
   for (genvar a = 0; a < NUM_ASSETS; a++) begin : g_asset
     a_busy_bound: assert property (disable iff (!core_rst_n || core_rst_sync)
@@ -59,5 +69,7 @@ endmodule
 bind order_book_array order_book_array_sva u_sva (
   .in_idle  (state == IDLE),
   .in_store (state == STORE),
+  .in_dist  (state == SEARCH_DIST),
+  .reduce_miss (tgt_type == MSG_REDUCE && !hit_exact_central),
   .*
 );

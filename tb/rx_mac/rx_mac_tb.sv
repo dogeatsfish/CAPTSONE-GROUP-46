@@ -13,7 +13,7 @@ module tb_rx_mac_core();
     logic [7:0] m_axis_tdata;
     logic       m_axis_tvalid;
     logic       m_axis_tlast;
-    logic       rx_error;
+    logic       m_axis_tuser;
 
     // =========================================================================
     // Clock Generation (125 MHz)
@@ -36,7 +36,7 @@ module tb_rx_mac_core();
         .m_axis_tdata (m_axis_tdata),
         .m_axis_tvalid(m_axis_tvalid),
         .m_axis_tlast (m_axis_tlast),
-        .rx_error     (rx_error)
+        .m_axis_tuser (m_axis_tuser)
     );
 
     // =========================================================================
@@ -66,42 +66,37 @@ module tb_rx_mac_core();
     logic [7:0] rx_buf [0:255];   // bytes the DUT streamed up
     int         rx_idx;           // how many, for the current frame
 
-    // Counters, not single-bit flags. rx_error is only meaningful on the one
-    // cycle the packet ends, so it has to be accumulated across the frame
-    // rather than sampled at a fixed offset afterwards -- and counting how
-    // many times it fired is strictly more informative than a sticky bit.
+    // Counters, not single-bit flags. m_axis_tuser is only meaningful on the
+    // tlast beat, so it is recorded per beat and compared after the frame.
+    //   tuser_last_n  tlast beats that carried tuser = 1 (bad frames)
+    //   tuser_off_n   beats with tuser = 1 that were NOT the tlast beat
+    //   tuser_first   tuser on the first tlast beat since arming
     int         rx_tlast_n;
-    int         rx_error_n;
+    int         tuser_last_n;
+    int         tuser_off_n;
+    int         tuser_first;
 
-    // Free-running cycle count plus the cycle of the most recent tlast and
-    // rx_error, so the bench can check that rx_error trails tlast by exactly
-    // one cycle (registered pulse).
     int         cyc;
-    int         tlast_cyc;
-    int         error_cyc;
     int         tlast_idx;        // rx_idx after the byte that carried tlast
-    int         first_tlast_cyc;  // cycle of the first tlast since arming
 
     initial begin
         rx_idx          = 0;
         rx_tlast_n      = 0;
-        rx_error_n      = 0;
+        tuser_last_n    = 0;
+        tuser_off_n     = 0;
+        tuser_first     = -1;
         cyc             = 0;
-        tlast_cyc       = -100;
-        error_cyc       = -200;
         tlast_idx       = -1;
-        first_tlast_cyc = -100;
     end
 
     // Zero the recorder at the start of a scenario.
     task automatic arm_recorder();
         rx_idx          = 0;
         rx_tlast_n      = 0;
-        rx_error_n      = 0;
-        tlast_cyc       = -100;
-        error_cyc       = -200;
+        tuser_last_n    = 0;
+        tuser_off_n     = 0;
+        tuser_first     = -1;
         tlast_idx       = -1;
-        first_tlast_cyc = -100;
     endtask
 
     // PURE RECORDER. A clocked `always` block that only ever WRITES scoreboard
@@ -115,18 +110,15 @@ module tb_rx_mac_core();
     // dependence.
     always @(negedge rgmii_rx_clk) begin
         cyc++;
-        if (rx_error) begin
-            rx_error_n++;
-            error_cyc = cyc;
-        end
+        if (m_axis_tuser && !(m_axis_tvalid && m_axis_tlast)) tuser_off_n++;
         if (m_axis_tvalid) begin
             if (rx_idx < 256) rx_buf[rx_idx] = m_axis_tdata;
             rx_idx++;
             if (m_axis_tlast) begin
                 rx_tlast_n++;
-                tlast_cyc = cyc;
                 tlast_idx = rx_idx;
-                if (rx_tlast_n == 1) first_tlast_cyc = cyc;
+                if (m_axis_tuser) tuser_last_n++;
+                if (rx_tlast_n == 1) tuser_first = int'(m_axis_tuser);
             end
         end
     end
@@ -305,13 +297,12 @@ module tb_rx_mac_core();
                   rx_tlast_n, 1);
         check_int($sformatf("F%0d tlast on the last payload byte", frame_num),
                   tlast_idx, payload.size());
-        // Exactly one pulse for a bad frame, none for a good one.
-        check_int($sformatf("F%0d rx_error pulse count", frame_num),
-                  rx_error_n, int'(expect_err));
-        // rx_error is registered: it follows the tlast cycle by exactly one.
-        if (expect_err)
-            check_int($sformatf("F%0d rx_error one cycle after tlast", frame_num),
-                      error_cyc - tlast_cyc, 1);
+        // tuser is 1 on the tlast beat of a bad frame, 0 for a good one, and
+        // never 1 on any other beat.
+        check_int($sformatf("F%0d tuser on tlast beat", frame_num),
+                  tuser_first, int'(expect_err));
+        check_int($sformatf("F%0d tuser never off the tlast beat", frame_num),
+                  tuser_off_n, 0);
     endtask
 
     // Send a frame that the DUT must swallow completely.
@@ -330,7 +321,7 @@ module tb_rx_mac_core();
         repeat(4) @(posedge rgmii_rx_clk);
         check_int({name, ": no tvalid"},   rx_idx,     0);
         check_int({name, ": no tlast"},    rx_tlast_n, 0);
-        check_int({name, ": no rx_error"}, rx_error_n, 0);
+        check_int({name, ": no tuser"},    tuser_last_n + tuser_off_n, 0);
     endtask
 
     // =========================================================================
@@ -388,7 +379,7 @@ module tb_rx_mac_core();
         send_idle(3, 1, 8'h00);
         send_idle(4);
         repeat(4) @(posedge rgmii_rx_clk);
-        check_int("T-a idle RXER: no rx_error", rx_error_n, 0);
+        check_int("T-a idle RXER: no tuser", tuser_last_n + tuser_off_n, 0);
         check_int("T-a idle RXER: no tvalid",   rx_idx,     0);
         check_int("T-a idle RXER: no tlast",    rx_tlast_n, 0);
         send_frame(payload_1, 0, 7);   // MAC still healthy afterwards
@@ -431,7 +422,7 @@ module tb_rx_mac_core();
         check_int("T-e total byte count", rx_idx, payload_1.size() + payload_2.size());
         check_int("T-e contents",         exp_mismatch, 0);
         check_int("T-e one tlast per frame", rx_tlast_n, 2);
-        check_int("T-e no rx_error",      rx_error_n, 0);
+        check_int("T-e no tuser",         tuser_last_n + tuser_off_n, 0);
 
         // T-f: reset in the middle of a frame, then a good frame.
         $display("\n---> Test 10 (T-f): Reset mid-frame");
@@ -442,14 +433,14 @@ module tb_rx_mac_core();
         rgmii_rx_ctl = 0;
         @(negedge rgmii_rx_clk);
         check_int("T-f tvalid low in reset",   m_axis_tvalid, 0);
-        check_int("T-f rx_error low in reset", rx_error,      0);
+        check_int("T-f tuser low in reset",    m_axis_tuser,  0);
         repeat(3) @(posedge rgmii_rx_clk);
         #2;
         rgmii_rst_n = 1;
         arm_recorder();
         repeat(4) @(posedge rgmii_rx_clk);
         check_int("T-f nothing streamed after reset", rx_idx,     0);
-        check_int("T-f no rx_error after reset",      rx_error_n, 0);
+        check_int("T-f no tuser after reset",         tuser_last_n + tuser_off_n, 0);
         send_frame(payload_2, 0, 7);
         send_frame(payload_3, 1, 7);   // and the error path still works
 
@@ -503,9 +494,32 @@ module tb_rx_mac_core();
         repeat(4) @(posedge rgmii_rx_clk);
         check_int("T-l total byte count", rx_idx, payload_3.size() + payload_1.size());
         check_int("T-l one tlast per frame", rx_tlast_n, 2);
-        check_int("T-l exactly one rx_error", rx_error_n, 1);
-        check_int("T-l rx_error belongs to the first frame",
-                  error_cyc - first_tlast_cyc, 1);
+        check_int("T-l exactly one bad tuser", tuser_last_n, 1);
+        check_int("T-l bad tuser is on the first frame", tuser_first, 1);
+        check_int("T-l tuser never off the tlast beat", tuser_off_n, 0);
+
+        // T-n: preamble and SFD bytes on the data pins with RXDV low do not
+        // start a frame. The frame body that
+        // follows, also with RXDV low, must produce nothing.
+        $display("\n---> Test 17 (T-n): Preamble pattern with RXDV low");
+        arm_recorder();
+        send_idle(7, 0, 8'h55);
+        send_idle(1, 0, 8'hD5);
+        for (int i = 0; i < payload_big.size(); i++) send_idle(1, 0, payload_big[i]);
+        send_idle(6);
+        repeat(4) @(posedge rgmii_rx_clk);
+        check_int("T-n no tvalid",  rx_idx,     0);
+        check_int("T-n no tlast",   rx_tlast_n, 0);
+        check_int("T-n no tuser",   tuser_last_n + tuser_off_n, 0);
+        // Preamble with RXDV low in the middle of a real preamble: the frame
+        // is lost (no SFD seen with RXDV high) and the MAC recovers.
+        arm_recorder();
+        for (int i = 0; i < 3; i++) send_byte(8'h55);
+        send_idle(1, 0, 8'hD5);
+        send_idle(10);
+        repeat(4) @(posedge rgmii_rx_clk);
+        check_int("T-n SFD with RXDV low: no tvalid", rx_idx, 0);
+        send_frame(payload_1, 0, 7);   // MAC still healthy afterwards
 
         // T-m: EtherType compared on both bytes. High byte wrong (0x1800) and
         // low byte wrong (0x0801) are both dropped.

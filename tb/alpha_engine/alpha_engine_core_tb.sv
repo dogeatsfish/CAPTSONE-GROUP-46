@@ -22,6 +22,17 @@
 //   B2 spread diverges high -> SELL the rich leg (PAIR_A), identity/ticker
 //   B3 spread diverges low  -> BUY  the cheap leg
 //   B4 the spread DUT ignores assets outside its configured pair
+//
+// Rate limit (per-asset cooldown counter). dut_rl has
+// RATE_LIMIT=40; dut_ema has RATE_LIMIT=0. Boundary: an order is issued only if
+// its strobe comes at least RATE_LIMIT + 4 cycles after the strobe of the
+// previous issued order for that asset (4 = pipeline latency, load in S3).
+//   C1 second signal inside the cooldown (+10) is blocked
+//   C2 +43 (one cycle early) is blocked, +44 (RATE_LIMIT + 4) is issued
+//   C3 the cooldown is per asset: another asset trades during it
+//   C4 timestamps that differ by only 4 (mod 65,536) after a long wait: the
+//      old 16-bit timestamp compare blocked this, the order must now issue
+//   C5 RATE_LIMIT=0: back-to-back signals (7 cycles apart) all issue
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -66,6 +77,31 @@ module alpha_engine_core_tb
   logic               e_tvalid, s_tvalid;
   logic [DEPTH_ADDR_W-1:0] e_rd_addr, s_rd_addr;
   logic                    e_rd_en,   s_rd_en;
+  logic [TRADE_W-1:0] r_tdata;
+  logic               r_tuser, r_tvalid;
+  logic [DEPTH_ADDR_W-1:0] r_rd_addr;
+  logic                    r_rd_en;
+
+  localparam int RL = 40;   // dut_rl cooldown
+  localparam logic [63:0] TICK_GOOG = "GOOG    ";
+  localparam logic [63:0] TICK_TSLA = "TSLA    ";
+
+  // EMA DUT with a 40-cycle cooldown
+  alpha_engine_core #(
+    .EMA_SHIFT(EMA_SHIFT), .THRESHOLD(THRESHOLD),
+    .STRATEGY_SEL(0), .PAIR_A(0), .PAIR_B(1), .LOT_SIZE(LOT_SIZE),
+    .RATE_LIMIT(RL)
+  ) dut_rl (
+    .core_clk(core_clk), .core_rst_n(core_rst_n),
+    .tob_bid_price(tob_bid_price), .tob_bid_qty(tob_bid_qty),
+    .tob_ask_price(tob_ask_price), .tob_ask_qty(tob_ask_qty),
+    .tob_timestamp(tob_timestamp), .tob_updated(tob_updated),
+    .book_busy(book_busy),
+    .portfolio_state(mock_portfolio_state),
+    .depth_rd_addr(r_rd_addr), .depth_rd_en(r_rd_en), .depth_rd_data(64'd0),
+    .m_axis_order_tdata(r_tdata), .m_axis_order_tuser(r_tuser),
+    .m_axis_order_tvalid(r_tvalid)
+  );
 
   alpha_engine_core #(
     .EMA_SHIFT(EMA_SHIFT), .THRESHOLD(THRESHOLD),
@@ -126,8 +162,15 @@ module alpha_engine_core_tb
   //--------------------------------------------------------------------------
   trade_t e_ord [0:63];  logic e_dir [0:63];  int e_n;
   trade_t s_ord [0:63];  logic s_dir [0:63];  int s_n;
+  trade_t r_ord [0:63];  logic r_dir [0:63];  int r_n;
+  int r0, e0;                                  // order counts at the start of a case
 
   always @(posedge core_clk) begin
+    if (core_rst_n && r_tvalid) begin
+      r_ord[r_n] = trade_t'(r_tdata);
+      r_dir[r_n] = r_tuser;
+      r_n        = r_n + 1;
+    end
     if (core_rst_n && e_tvalid) begin
       e_ord[e_n] = trade_t'(e_tdata);
       e_dir[e_n] = e_tuser;
@@ -158,6 +201,20 @@ module alpha_engine_core_tb
     repeat (5) @(negedge core_clk);      // 2-stage pipeline + margin
   endtask
 
+  // One strong buy signal (mid 100 against an EMA near 1000) on `asset`. The
+  // strobe is one cycle; the next call starts `gap` cycles after this one starts.
+  task automatic rl_strobe(input int asset, input logic [15:0] ts, input int gap);
+    @(negedge core_clk);
+    tob_bid_price[asset] = 32'd95;  tob_bid_qty[asset] = 32'd500;
+    tob_ask_price[asset] = 32'd105; tob_ask_qty[asset] = 32'd500;
+    tob_timestamp[asset] = ts;
+    tob_updated          = '0;
+    tob_updated[asset]   = 1'b1;
+    @(negedge core_clk);
+    tob_updated = '0;
+    repeat (gap - 2) @(negedge core_clk);
+  endtask
+
   task automatic expect_order(input string label, input trade_t o, input logic dir,
                               input logic exp_dir, input logic [31:0] exp_price,
                               input logic [31:0] exp_qty, input logic [63:0] exp_tick,
@@ -180,7 +237,7 @@ module alpha_engine_core_tb
     end
     tob_updated = '0;
     book_busy   = '0;
-    e_n = 0; s_n = 0;
+    e_n = 0; s_n = 0; r_n = 0;
 
     core_rst_n = 1'b0;
     repeat (5) @(posedge core_clk);
@@ -279,6 +336,75 @@ module alpha_engine_core_tb
     check_int("B3 reversion emits one order", s_n, 1);
     expect_order("B3 buy-cheap", s_ord[0], s_dir[0], DIR_BUY,
                  32'd105, 32'd100, TICK_AAPL, 16'h2003);
+
+    //================================================================ PHASE C
+    // Rate limit. Prime the EMA of assets 3 and 4 at mid 1000; every strobe
+    // after that (mid 100) is a buy signal on both the EMA DUTs.
+    $display("\n[C] Rate limit (dut_rl RATE_LIMIT=%0d, dut_ema RATE_LIMIT=0)", RL);
+    r0 = r_n;
+    tob_update(3, 32'd990, 32'd500, 32'd1010, 32'd500, 16'h3000);
+    tob_update(4, 32'd990, 32'd500, 32'd1010, 32'd500, 16'h3000);
+    check_int("C0 priming emits nothing (rl)", r_n - r0, 0);
+
+    // C1: second signal 10 cycles after an issued order is blocked.
+    r0 = r_n;  e0 = e_n;
+    rl_strobe(3, 16'h3001, 10);
+    rl_strobe(3, 16'h3002, 100);
+    check_int("C1 rl: only the first order issues", r_n - r0, 1);
+    check_int("C1 no-limit DUT issues both",        e_n - e0, 2);
+    expect_order("C1 first order", r_ord[r0], r_dir[r0], DIR_BUY,
+                 32'd105, 32'd100, TICK_GOOG, 16'h3001);
+
+    // C2: +43 is one cycle too early, +44 (RATE_LIMIT + 4) is issued.
+    r0 = r_n;
+    rl_strobe(3, 16'h3003, RL + 3);
+    rl_strobe(3, 16'h3004, 100);
+    check_int("C2 +43 cycles is blocked", r_n - r0, 1);
+    r0 = r_n;
+    rl_strobe(3, 16'h3005, RL + 4);
+    rl_strobe(3, 16'h3006, 100);
+    check_int("C2 +44 cycles is issued", r_n - r0, 2);
+    expect_order("C2 second order", r_ord[r0 + 1], r_dir[r0 + 1], DIR_BUY,
+                 32'd105, 32'd100, TICK_GOOG, 16'h3006);
+
+    // C3: asset 4 trades while asset 3 is cooling down; asset 3 stays blocked.
+    r0 = r_n;
+    rl_strobe(3, 16'h3007, 10);
+    rl_strobe(4, 16'h3008, 10);
+    rl_strobe(3, 16'h3009, 100);
+    check_int("C3 asset 3 issues, asset 3 again blocked, asset 4 issues", r_n - r0, 2);
+    expect_order("C3 other asset", r_ord[r0 + 1], r_dir[r0 + 1], DIR_BUY,
+                 32'd105, 32'd100, TICK_TSLA, 16'h3008);
+
+    // C4: the old bug. Timestamps 0x4000 and 0x4004 differ by 4 (the second one
+    // is 65,536 + 4 cycles later), so the old 16-bit compare said "too soon".
+    // The cooldown has long expired, so the order must issue.
+    r0 = r_n;
+    rl_strobe(3, 16'h4000, 100);
+    rl_strobe(3, 16'h4004, 100);
+    check_int("C4 wrapped timestamp difference still issues", r_n - r0, 2);
+    expect_order("C4 second order", r_ord[r0 + 1], r_dir[r0 + 1], DIR_BUY,
+                 32'd105, 32'd100, TICK_GOOG, 16'h4004);
+
+    // C5: RATE_LIMIT=0 -- four signals 7 cycles apart all issue.
+    e0 = e_n;
+    for (int k = 0; k < 4; k++)
+      rl_strobe(3, 16'h5000 + 16'(k), (k == 3) ? 100 : 7);
+    check_int("C5 RATE_LIMIT=0 back-to-back all issue", e_n - e0, 4);
+
+    //================================================================ PHASE D
+    // Cash gate. Asset 4 on the no-limit EMA DUT still sees a buy signal
+    // (mid 100 against a high average).
+    $display("\n[D] A BUY needs available_cash > 0");
+    mock_portfolio_state.available_cash = 64'd0;
+    e0 = e_n;
+    rl_strobe(4, 16'h6000, 100);
+    check_int("D1 BUY with zero cash is not issued", e_n - e0, 0);
+
+    mock_portfolio_state.available_cash = 64'd1000000;
+    e0 = e_n;
+    rl_strobe(4, 16'h6001, 100);
+    check_int("D1 same BUY with cash is issued", e_n - e0, 1);
 
     //------------------------------------------------------------------ Summary
     $display("\n==================================================");

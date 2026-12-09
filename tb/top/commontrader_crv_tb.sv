@@ -22,7 +22,8 @@
 //   msg_kind   weighted message type (Add / Delete / Execute / Cancel, plus
 //              Replace with +REPLACE_PCT), how an Execute/Cancel reduces the
 //              order (partial / exact / more than it has), side, asset
-//   pick_body  which live order or which free price, and the share count
+//   shared_kind  new price shared with a live order, or a fresh one
+//   pick_body  which live order or which price, and the share count
 //   reduce_amt the Execute/Cancel share count, given the order's shares
 //   pkt_kind   weighted error-frame type and inter-frame-gap class
 //   pkt_body   message count and exact inter-frame gap
@@ -41,29 +42,30 @@
 //   never share a table slot. A reference is reused only after its order is
 //   dead, oldest first.
 //
-//   At most ONE live order per {asset, side, price}. The parser turns
-//   Execute/Cancel into a MODIFY carrying the order's remaining shares as the
-//   ABSOLUTE level quantity, which is only right while a level holds one order.
+//   Several live orders may share one {asset, side, price}. +SHARED_PCT
+//   (default 20) is the percent of Adds and Replace new prices that pick a
+//   price already held by a live order on that side, with its level still in
+//   the book. The book adds the quantity to that level.
 //
-//   Delete/Execute/Cancel/Replace name a live order whose price level is still
-//   in the book. An order whose level was evicted (book full, better prices
-//   arrived) stays live in the parser's table but is never targeted, because
-//   order_book_array treats a MODIFY/DELETE for a missing price as a hit on the
-//   insertion point and overwrites or removes a live level. +STALE_REFS=1 lifts
-//   this restriction; the model then expects the intended no-op, so the bench
-//   fails on the current RTL (TODO.md, "Modify/delete of a missing price clobbers a level").
+//   The parser sends Delete/Cancel/Execute as a REDUCE by min(N, remaining
+//   shares); Delete uses all remaining shares. The book subtracts it from the
+//   level and removes the level when its quantity is <= the reduce. So an order
+//   can die while its level stays (other orders hold it).
 //
-//   Replace (+REPLACE_PCT, default 0): the parser emits its DELETE and ADD
-//   beats on consecutive cycles, but the book only accepts in IDLE and its
-//   s_axis_tready is tied high, so the ADD beat is lost. Default 0 until that
-//   is fixed; any non-zero value fails on the current RTL
-//   (TODO.md, "Replace loses the new order").
+//   +STALE_REFS (default 1): orders whose level was evicted (book full) are
+//   also targeted. The book ignores the REDUCE and counts it in
+//   reduce_miss_count (C5). If a later Add re-creates that price, the stale
+//   order's reduce hits the new level; the model does the same.
+//
+//   Replace (+REPLACE_PCT, default 10): REDUCE the old order's remaining shares
+//   at the old price, then ADD the new price. The second beat waits for the book.
 //
 // ERROR FRAMES (phase A, +ERR_PCT percent of packets, default 20)
 //   E_FCS       bad Ethernet FCS. The RX MAC is cut-through, so the messages
-//               still reach the book; the Risk Gateway drops orders for 64
-//               cycles after rx_error. The model applies the messages.
-//   E_UDP_CSUM  bad UDP checksum: same, via parser_error.
+//               still reach the book (the model applies them). Orders wait in
+//               the Risk Gateway queue; the parser's frame_bad pulse drops
+//               them, so none reaches the TX Generator (check B1).
+//   E_UDP_CSUM  bad UDP checksum: same, via frame_bad.
 //   E_PORT      UDP destination port 50002: the parser filter drops it.
 //   E_ETHERTYPE EtherType 0x86DD (IPv6): the RX MAC filter drops it.
 //   E_PROTO     IPv4 protocol 6 (TCP): the parser filter drops it.
@@ -81,8 +83,8 @@
 //   Parameters: ENGINE_RATE_LIMIT 0 and RISK_RATE_PERIOD 64 cycles (one token
 //   per ~284 ns, bucket depth 16) so phase C produces a real order burst. The
 //   board default refills one token per ms, which would stop orders after the
-//   first 16. RISK_RATE_TOKENS stays at 16: the gateway's bucket arithmetic
-//   only holds up to 31 (TODO.md, "Token bucket breaks at 32+ tokens").
+//   first 16. The bench keeps 16 tokens with this fast refill so phase C
+//   produces an order burst.
 //
 //------------------------------------------------------------------------------
 // CHECKS (every compare below adds to the check count)
@@ -94,10 +96,11 @@
 //     F3  OUCH Enter Order fields, quantity 1..LOT_SIZE, known ticker
 //     F4  802.3 FCS residue
 //     F5  UserRefNum strictly increasing
-//     F6  latency telemetry inside [LAT_MIN, LAT_MAX] core ticks
+//     F6  latency telemetry inside [LAT_MIN, LAT_MAX + longest frame + queue
+//         drain] core ticks (orders wait for the frame verdict; see below)
 //   Continuous invariants (counted every cycle):
 //     I1  RX CDC FIFO never back-pressures the RX MAC
-//     I2  Order Book never de-asserts tready on the parser
+//     I2  parser's upd_tvalid never waits for upd_tready more than 9 cycles
 //     I3  tob_updated never asserts while that book is busy
 //     I4  no X on the telemetry or top-of-book buses after reset
 //   End of run:
@@ -105,6 +108,17 @@
 //     C2  orders were dropped during phase C (the drop path was reached)
 //     C3  at least one egress frame was checked
 //     C4  every coverage bin was hit (cg_msg, cg_pkt)
+//     C5  the book's reduce_miss_count equals the model's count of misses
+//     C6  seen at least once: an Add aggregated into a level, a reduce that
+//         killed an order but kept a shared level, a reduce miss, an
+//         over-cancel (N > remaining), a Replace
+//   Bad frames (independent of the gateway; see TODO "Orders can leave before
+//   a bad frame is detected"):
+//     B1  no order handed to the TX Generator carries the timestamp of a book
+//         update from a bad frame (recorded within the last 20,000 cycles)
+//     B2  frame_bad pulses = bad frames sent that pass the packet filter
+//     B3  frame_good pulses = good frames sent
+//     B4  at least one order was dropped as corrupt (B1 is not vacuous)
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -122,8 +136,9 @@ module commontrader_crv_tb
   int unsigned N_PKT_B     = 20;     // phase B packets
   int unsigned N_PKT_C     = 30;     // phase C packets
   int unsigned ERR_PCT     = 20;     // phase A error frames, percent
-  int unsigned REPLACE_PCT = 0;      // Replace weight (see header)
-  int unsigned STALE_REFS  = 0;      // 1: target orders evicted from the book
+  int unsigned REPLACE_PCT = 10;     // Replace weight (see header)
+  int unsigned STALE_REFS  = 1;      // 1: target orders evicted from the book
+  int unsigned SHARED_PCT  = 20;     // Adds that join a live order's price
 
   localparam int REF_POOL    = 1024; // refs 1..1023 (parser table is 1024 deep)
   localparam int PRICE_TICKS = 20;   // > NUM_LEVELS so books can fill and evict
@@ -155,6 +170,12 @@ module commontrader_crv_tb
     // Asset 0 gets 40% of the Adds so its books fill up and evict; the rest
     // share 60%.
     constraint c_a   { asset dist { 0 := 40, [1:NUM_ASSETS-1] :/ 60 }; }
+  endclass
+
+  class shared_kind;
+    int unsigned pct = 20;
+    rand bit shared;
+    constraint c_sh { shared dist { 1 := pct, 0 := 100 - pct }; }
   endclass
 
   class pick_body;
@@ -294,7 +315,9 @@ module commontrader_crv_tb
   // reads them at the end.
   //--------------------------------------------------------------------------
   int inv_rx_stall   = 0;
-  int inv_book_stall = 0;
+  int inv_book_stall = 0;   // cycles beyond 9 that upd_tvalid waited
+  int stall_run      = 0;
+  int stall_max      = 0;
   int inv_upd_busy   = 0;
   int inv_x_seen     = 0;
 
@@ -303,7 +326,12 @@ module commontrader_crv_tb
 
   always @(negedge dut.core_clk) begin
     if (dut.core_rst_n) begin
-      if (dut.upd_tvalid && !dut.upd_tready) inv_book_stall++;
+      if (dut.upd_tvalid && !dut.upd_tready) begin
+        stall_run++;
+        if (stall_run > stall_max) stall_max = stall_run;
+        if (stall_run > 9) inv_book_stall++;
+      end else
+        stall_run = 0;
 
       // A top-of-book strobe while that book is still mid-update would let the
       // Alpha Engine sample a torn top of book.
@@ -315,6 +343,63 @@ module commontrader_crv_tb
       for (int a = 0; a < NUM_ASSETS; a++)
         if ((^dut.tob_bid_price[a] === 1'bx) || (^dut.tob_ask_price[a] === 1'bx))
           inv_x_seen++;
+    end
+  end
+
+  //--------------------------------------------------------------------------
+  // B1-B3: bad-frame monitor. Uses only the parser's frame_* pulses, the book
+  // update stream and the gateway output, not the gateway's own drop logic.
+  //
+  // Every book update the parser emits is remembered by its timestamp until
+  // the frame's verdict pulse. On frame_bad those stamps are kept; a later
+  // order handed to the TX Generator with one of them was made from a bad
+  // frame. Timestamps are 16 bits and wrap, so a stamp only counts for
+  // BAD_STAMP_AGE cycles.
+  //--------------------------------------------------------------------------
+  localparam int BAD_STAMP_AGE = 20_000;
+
+  int pend_stamp [$];       // updates since the last verdict pulse
+  int bad_stamp  [$];       // stamps from bad frames
+  int bad_cycle  [$];       // cycle number each bad stamp was recorded
+  int mon_cycle        = 0;
+  int n_frame_bad_seen  = 0;
+  int n_frame_good_seen = 0;
+  int n_bad_leak        = 0;   // orders at the TX Generator from a bad frame
+
+  always @(negedge dut.core_clk) begin
+    if (dut.core_rst_n) begin
+      book_update_t bu;
+      trade_t       tr;
+      mon_cycle++;
+      if (dut.upd_tvalid && dut.upd_tready) begin
+        bu = dut.upd_tdata;
+        pend_stamp.push_back(int'(bu.timestamp));
+      end
+      if (dut.frame_bad) begin
+        n_frame_bad_seen++;
+        foreach (pend_stamp[i]) begin
+          bad_stamp.push_back(pend_stamp[i]);
+          bad_cycle.push_back(mon_cycle);
+        end
+        pend_stamp = {};
+      end else if (dut.frame_good) begin
+        n_frame_good_seen++;
+        pend_stamp = {};
+      end
+      while (bad_cycle.size() > 0 && mon_cycle - bad_cycle[0] > BAD_STAMP_AGE) begin
+        void'(bad_stamp.pop_front());
+        void'(bad_cycle.pop_front());
+      end
+      if (dut.tx_tvalid && dut.trade_tready) begin
+        tr = dut.tx_tdata;
+        foreach (bad_stamp[i])
+          if (bad_stamp[i] == int'(tr.timestamp)) begin
+            n_bad_leak++;
+            $display("  [FAIL] B1 order with timestamp %0d reached the TX Generator, from a bad frame (%0d cycles ago)",
+                     tr.timestamp, mon_cycle - bad_cycle[i]);
+            break;
+          end
+      end
     end
   end
 
@@ -358,12 +443,38 @@ module commontrader_crv_tb
     free_refs.push_back(r);
   endfunction
 
-  function automatic bit price_taken(int a, bit s, logic [PRICE_W-1:0] px);
+  // Counters for the C5/C6 checks.
+  int unsigned n_miss = 0;           // reduces for a price not in the book
+  int unsigned n_kept = 0;           // order died, shared level stayed
+  int unsigned n_over = 0;           // Execute/Cancel N above remaining
+  int unsigned n_agg  = 0;           // Adds that joined an existing level
+
+  // Reduce a live order by min(n, its remaining shares) at its price, and
+  // update the order table. The book subtracts by price, whatever order
+  // created the level.
+  function automatic book_out_e reduce_order(int r, logic [QTY_W-1:0] n);
+    logic [QTY_W-1:0] q;
+    int               idx;
+    book_out_e        b;
+    q = (n > o_shares[r]) ? o_shares[r] : n;
+    b = bk[o_asset[r]][o_side[r]].reduce(o_price[r], q, idx);
+    if (n > o_shares[r]) n_over++;
+    if (b == OP_MISS) n_miss++;
+    if (q == o_shares[r]) begin
+      if (b == MOD_HIT) n_kept++;
+      ref_died(r);
+    end else
+      o_shares[r] = o_shares[r] - q;
+    return b;
+  endfunction
+
+  // Prices of live orders on {a, s} whose level is still in the book.
+  function automatic void shared_prices(int a, bit s, output logic [PRICE_W-1:0] p[$]);
+    p = {};
     foreach (live_refs[i])
       if (o_asset[live_refs[i]] == a && o_side[live_refs[i]] == s &&
-          o_price[live_refs[i]] == px)
-        return 1'b1;
-    return 1'b0;
+          bk[a][s].has(o_price[live_refs[i]]))
+        p.push_back(o_price[live_refs[i]]);
   endfunction
 
   // Live orders that may be targeted (see STIMULUS CONSTRAINTS).
@@ -377,13 +488,14 @@ module commontrader_crv_tb
     end
   endfunction
 
-  // Prices from the pool not held by a live order on {a, s}.
+  // Prices from the pool with no level in the book on {a, s}. A stale order
+  // may still hold one of them; a new Add re-creates the level.
   function automatic void free_prices(int a, bit s, output logic [PRICE_W-1:0] p[$]);
     p = {};
     for (int i = 0; i < PRICE_TICKS; i++) begin
       logic [PRICE_W-1:0] px;
       px = PRICE_W'(PRICE_BASE + PRICE_STEP * i);
-      if (!price_taken(a, s, px)) p.push_back(px);
+      if (!bk[a][s].has(px)) p.push_back(px);
     end
   endfunction
 
@@ -395,8 +507,7 @@ module commontrader_crv_tb
     option.per_instance = 1;
     cp_type   : coverpoint t     { bins add = {M_ADD}; bins del = {M_DELETE};
                                    bins exec = {M_EXEC}; bins cancel = {M_CANCEL}; }
-    // Weight 0: counted only when +REPLACE_PCT is set (see report_coverage).
-    cp_repl   : coverpoint t     { option.weight = 0; bins replace = {M_REPLACE}; }
+    cp_repl   : coverpoint t     { bins replace = {M_REPLACE}; }
     cp_reduce : coverpoint how iff (t == M_EXEC || t == M_CANCEL);
     cp_side   : coverpoint side  { bins bid = {SIDE_BID}; bins ask = {SIDE_ASK}; }
     cp_asset  : coverpoint asset { bins a[] = {[0:NUM_ASSETS-1]}; }
@@ -411,6 +522,9 @@ module commontrader_crv_tb
                                    bins add_drop  = {ADD_DROP};
                                    bins modify    = {MOD_HIT};
                                    bins remove    = {DEL_HIT}; }
+    // Weight 0: reported only when +SHARED_PCT / +STALE_REFS ask for them.
+    cp_agg    : coverpoint out   { option.weight = 0; bins add_agg = {ADD_AGG}; }
+    cp_miss   : coverpoint out   { option.weight = 0; bins miss = {OP_MISS}; }
     x_type_depth : cross cp_type, cp_depth {
       // A targeted order's level is in the book, so its book is never empty.
       ignore_bins no_target = binsof(cp_type) intersect {M_DELETE, M_EXEC, M_CANCEL} &&
@@ -556,6 +670,7 @@ module commontrader_crv_tb
   endtask
 
   realtime t_last_byte;
+  int      max_frame_bytes = 0;   // longest frame sent on the wire (for the F6 bound)
 
   task automatic send_packet(input int ifg_cycles, input err_e err);
     logic [7:0]  frame [0:2047];
@@ -568,6 +683,7 @@ module commontrader_crv_tb
     else                    begin frame[12] = 8'h08; frame[13] = 8'h00; end
     for (int i = 0; i < pkt_len; i++) frame[14 + i] = pkt[i];
     flen_l = 14 + pkt_len;
+    if (flen_l + 12 > max_frame_bytes) max_frame_bytes = flen_l + 12;   // + preamble, SFD, FCS
 
     crc = 32'hFFFF_FFFF;
     for (int i = 0; i < flen_l; i++) crc = crc32_byte(crc, frame[i]);
@@ -656,10 +772,18 @@ module commontrader_crv_tb
   int unsigned n_side_buy = 0, n_side_sell = 0;
   phase_e      cur_phase = PH_A;
 
+  // Telemetry latency counts from the parser's stamp, and the Risk Gateway holds
+  // an order until its frame is judged good, then until the TX Generator is
+  // free. So the upper bound is LAT_MAX plus the wire time of the longest frame
+  // sent so far (8 ns per byte) plus the full 8-entry order queue draining at
+  // one order per ~207 ticks (a 920 ns OUCH frame on the wire).
+  localparam int LAT_QUEUE_TICKS = 8 * 207;
+
   initial begin : egress_checker
     egress_frame fr;
     ouch_enter_t o;
     string       errs[$];
+    int          lat_hi;
     forever begin
       wait (u_txmon.frames.size() > 0);
       fr = u_txmon.frames.pop_front();
@@ -674,9 +798,11 @@ module commontrader_crv_tb
                                    o.userref, last_userref));
         last_userref = o.userref;
         checks++;
-        if (o.latency < LAT_MIN || o.latency > LAT_MAX)
+        lat_hi = LAT_MAX + int'(real'(max_frame_bytes) * 8.0 / CORE_PERIOD_NS) + 1
+                 + LAT_QUEUE_TICKS;
+        if (o.latency < LAT_MIN || o.latency > lat_hi)
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
-                                   o.latency, LAT_MIN, LAT_MAX));
+                                   o.latency, LAT_MIN, lat_hi));
         if (o.latency < lat_min) lat_min = o.latency;
         if (o.latency > lat_max) lat_max = o.latency;
         if (o.side == 8'h42) n_side_buy++; else n_side_sell++;
@@ -695,6 +821,7 @@ module commontrader_crv_tb
   // Stimulus
   //--------------------------------------------------------------------------
   msg_kind   mk;
+  shared_kind sk;
   pick_body  pb;
   reduce_amt ra;
   pkt_kind   pk;
@@ -715,10 +842,11 @@ module commontrader_crv_tb
     int                  a, r, nr, idx, depth;
     bit                  s;
     int                  tg[$];
-    logic [PRICE_W-1:0]  fp[$];
+    logic [PRICE_W-1:0]  fp[$], sp[$];
     logic [PRICE_W-1:0]  px;
-    logic [QTY_W-1:0]    sh, rem;
+    logic [QTY_W-1:0]    sh;
     book_out_e           bo;
+    bit                  use_sh;
 
     emitted = 1'b0;
     if (!mk.randomize()) $fatal(1, "msg_kind randomize() failed");
@@ -739,19 +867,22 @@ module commontrader_crv_tb
           for (int ss = 0; ss < 2; ss++)
             if (bk[aa][ss].depth() == NUM_LEVELS) begin a = aa; s = ss; end
       free_prices(a, s, fp);
-      // Pool prices worse than the last level are usually still held by
-      // evicted (live) orders, so use four ticks just outside the pool on the
-      // worse side instead: below the lowest bid, above the highest phase C ask.
+      shared_prices(a, s, sp);
+      if (!sk.randomize()) $fatal(1, "shared_kind randomize() failed");
+      use_sh = sk.shared && sp.size() > 0 && !mk.worst;
+      // Use four ticks just outside the pool on the worse side: below the
+      // lowest bid, above the highest phase C ask.
       if (mk.worst && bk[a][s].depth() == NUM_LEVELS) begin
         logic [PRICE_W-1:0] w[$];
         for (int k = 1; k <= 4; k++) begin
           logic [PRICE_W-1:0] px_out;
           px_out = (s == SIDE_BID) ? PRICE_W'(PRICE_BASE - PRICE_STEP * k)
                                    : PRICE_W'(PRICE_BASE + PRICE_STEP * (PRICE_TICKS + 1 + k));
-          if (!price_taken(a, s, px_out)) w.push_back(px_out);
+          if (!bk[a][s].has(px_out)) w.push_back(px_out);
         end
         if (w.size() > 0) fp = w;
       end
+      if (use_sh) fp = sp;
       r = apply ? alloc_ref() : (free_refs.size() > 0 ? free_refs[0] : 0);
       if (fp.size() == 0 || r == 0) return;
       pb.n_pick = fp.size();
@@ -762,6 +893,7 @@ module commontrader_crv_tb
       if (!apply) return;
       depth = bk[a][s].depth();
       bo    = bk[a][s].add(px, pb.shares, idx);
+      if (bo == ADD_AGG) n_agg++;
       ref_born(r, a, s, px, pb.shares);
       n_type[M_ADD]++;
       cov_msg.sample(M_ADD, mk.how, s, a, depth, bo);
@@ -780,8 +912,7 @@ module commontrader_crv_tb
         itch_delete(a, r);
         emitted = 1'b1;
         if (!apply) return;
-        bo = bk[a][s].remove(o_price[r], idx);
-        ref_died(r);
+        bo = reduce_order(r, o_shares[r]);
       end
 
       M_EXEC, M_CANCEL: begin
@@ -792,18 +923,14 @@ module commontrader_crv_tb
         else             itch_cancel(a, r, ra.taken);
         emitted = 1'b1;
         if (!apply) return;
-        rem = (o_shares[r] > ra.taken) ? (o_shares[r] - ra.taken) : '0;
-        if (rem == 0) begin
-          bo = bk[a][s].remove(o_price[r], idx);
-          ref_died(r);
-        end else begin
-          bo = bk[a][s].modify(o_price[r], rem, idx);
-          o_shares[r] = rem;
-        end
+        bo = reduce_order(r, ra.taken);
       end
 
       default: begin                   // M_REPLACE
         free_prices(a, s, fp);
+        shared_prices(a, s, sp);
+        if (!sk.randomize()) $fatal(1, "shared_kind randomize() failed");
+        if (sk.shared && sp.size() > 0) fp = sp;
         nr = apply ? alloc_ref() : (free_refs.size() > 0 ? free_refs[0] : 0);
         if (fp.size() == 0 || nr == 0) return;
         pb.n_pick = fp.size();
@@ -813,10 +940,10 @@ module commontrader_crv_tb
         itch_replace(a, r, nr, sh, px);
         emitted = 1'b1;
         if (!apply) return;
-        void'(bk[a][s].remove(o_price[r], idx));
-        ref_died(r);
+        void'(reduce_order(r, o_shares[r]));
         depth = bk[a][s].depth();
         bo    = bk[a][s].add(px, sh, idx);
+        if (bo == ADD_AGG) n_agg++;
         ref_born(nr, a, s, px, sh);
       end
     endcase
@@ -861,9 +988,12 @@ module commontrader_crv_tb
 
   task automatic report_coverage();
     cov_line("cg_msg.type",    cov_msg.cp_type.get_inst_coverage());
-    if (REPLACE_PCT != 0)
-      cov_line("cg_msg.replace", cov_msg.cp_repl.get_inst_coverage());
+    cov_line("cg_msg.replace", cov_msg.cp_repl.get_inst_coverage());
     cov_line("cg_msg.reduce",  cov_msg.cp_reduce.get_inst_coverage());
+    if (SHARED_PCT != 0)
+      cov_line("cg_msg.add_agg", cov_msg.cp_agg.get_inst_coverage());
+    if (STALE_REFS != 0)
+      cov_line("cg_msg.miss",    cov_msg.cp_miss.get_inst_coverage());
     cov_line("cg_msg.side",    cov_msg.cp_side.get_inst_coverage());
     cov_line("cg_msg.asset",   cov_msg.cp_asset.get_inst_coverage());
     cov_line("cg_msg.depth",   cov_msg.cp_depth.get_inst_coverage());
@@ -893,8 +1023,12 @@ module commontrader_crv_tb
     void'($value$plusargs("ERR_PCT=%d",     ERR_PCT));
     void'($value$plusargs("REPLACE_PCT=%d", REPLACE_PCT));
     void'($value$plusargs("STALE_REFS=%d",  STALE_REFS));
+    void'($value$plusargs("SHARED_PCT=%d",  SHARED_PCT));
+    if (SHARED_PCT > 100) SHARED_PCT = 100;
     process::self().srandom(SEED);
     mk  = new();
+    sk  = new();
+    sk.pct = SHARED_PCT;
     pb  = new();
     ra  = new();
     pk  = new();
@@ -907,12 +1041,8 @@ module commontrader_crv_tb
     $display(" CommonTrader constrained-random integration bench");
     $display("   seed = %0d   packets = %0d/%0d/%0d (A/B/C)",
              SEED, N_PKT_A, N_PKT_B, N_PKT_C);
-    $display("   error frames %0d%%, replace weight %0d, stale refs %0d",
-             ERR_PCT, REPLACE_PCT, STALE_REFS);
-    if (REPLACE_PCT != 0)
-      $display("   NOTE: Replace is known to lose its ADD beat on the current RTL");
-    if (STALE_REFS != 0)
-      $display("   NOTE: stale-ref MODIFY/DELETE is known to clobber a level on the current RTL");
+    $display("   error frames %0d%%, replace weight %0d, stale refs %0d, shared %0d%%",
+             ERR_PCT, REPLACE_PCT, STALE_REFS, SHARED_PCT);
     $display("==============================================================");
 
     sys_rst_n        = 1'b0;
@@ -998,8 +1128,7 @@ module commontrader_crv_tb
         void'(bk[0][SIDE_BID].add(pc[m % 2], 32'd50, idx));
         ref_born(r, 0, SIDE_BID, pc[m % 2], 32'd50);
         itch_delete(0, r);
-        void'(bk[0][SIDE_BID].remove(pc[m % 2], idx));
-        ref_died(r);
+        void'(reduce_order(r, o_shares[r]));
       end
       finalize_packet(8, E_NONE);
       send_packet(MIN_IFG, E_NONE);
@@ -1031,6 +1160,8 @@ module commontrader_crv_tb
              n_err[E_NONE], n_err[E_FCS], n_err[E_UDP_CSUM], n_err[E_PORT],
              n_err[E_ETHERTYPE], n_err[E_PROTO]);
     $display("  live orders left      : %0d", live_refs.size());
+    $display("  book events           : %0d agg adds, %0d shared-level kept, %0d reduce misses, %0d over-cancels",
+             n_agg, n_kept, n_miss, n_over);
 
     //------------------------------------------------------------------------
     $display("\n[Checks]");
@@ -1038,13 +1169,35 @@ module commontrader_crv_tb
     check_int("P1 packets with a ToB mismatch (per asset)", tob_mismatches, 0);
     check_int("F  egress frames with a defect",      frame_defects,  0);
     check_int("I1 RX CDC FIFO never back-pressured", inv_rx_stall,   0);
-    check_int("I2 Order Book never stalled parser",  inv_book_stall, 0);
+    $display("  longest upd_tvalid wait: %0d cycles", stall_max);
+    check_int("I2 upd_tvalid never waited > 9 cycles", inv_book_stall, 0);
     check_int("I3 tob_updated never asserted while busy", inv_upd_busy, 0);
     check_int("I4 no X on telemetry or top-of-book", inv_x_seen,     0);
     check_int("C1 TX CDC FIFO never overflowed",     int'(tx_fifo_overflow), 0);
     check_min("C2 orders dropped during phase C",
               int'(order_drop_count) - drops_before_c, 1);
     check_min("C3 egress frames checked",            int'(frames_checked), 1);
+    check_int("C5 book reduce_miss_count vs model",
+              int'(dut.u_order_book.reduce_miss_count),
+              (n_miss > 16'hFFFF) ? 16'hFFFF : int'(n_miss));
+    if (SHARED_PCT != 0) begin
+      check_min("C6 Adds aggregated into a level",     int'(n_agg),  1);
+      check_min("C6 shared level kept, order died",    int'(n_kept), 1);
+    end
+    if (STALE_REFS != 0)
+      check_min("C6 reduce misses",                    int'(n_miss), 1);
+    check_min("C6 over-cancels (N > remaining)",     int'(n_over), 1);
+    check_min("C6 Replaces",                         int'(n_type[M_REPLACE]), 1);
+    $display("  bad frames sent %0d (fcs %0d, udp_csum %0d); frame_bad %0d, frame_good %0d; corrupt drops %0d",
+             n_err[E_FCS] + n_err[E_UDP_CSUM], n_err[E_FCS], n_err[E_UDP_CSUM],
+             n_frame_bad_seen, n_frame_good_seen, int'(dut.u_risk.corrupt_drop_count));
+    check_int("B1 orders at the TX Generator from a bad frame", n_bad_leak, 0);
+    check_int("B2 frame_bad pulses vs bad frames sent",
+              n_frame_bad_seen, int'(n_err[E_FCS] + n_err[E_UDP_CSUM]));
+    check_int("B3 frame_good pulses vs good frames sent",
+              n_frame_good_seen, int'(n_err[E_NONE]));
+    check_min("B4 orders dropped as corrupt",
+              int'(dut.u_risk.corrupt_drop_count), 1);
 
     $display("\n[Coverage]");
     report_coverage();

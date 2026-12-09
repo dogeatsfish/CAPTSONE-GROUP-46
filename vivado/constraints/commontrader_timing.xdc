@@ -12,7 +12,7 @@
 #   board_clk     200 MHz  board oscillator; reset debounce, PHY reset timer,
 #                          MMCM sequencer and link-flap watchdog (clk_rst_gen)
 # The only legal crossings are the two CDC FIFOs (rtl/ip/cdc_fifo), the
-# rx_error/kill_switch synchronisers (commontrader_top) and the reset/status
+# kill_switch synchroniser (commontrader_top) and the reset/status
 # synchronisers in clk_rst_gen. Everything below exists to constrain them.
 #==============================================================================
 
@@ -54,7 +54,7 @@ set_clock_groups -name async_phy_core -asynchronous \
 #
 #    - RX/TX FIFO gray-pointer syncs: wq1/wq2_rgray (read ptr -> write domain),
 #      rq1/rq2_wgray (write ptr -> read domain), inside each cdc_fifo.
-#    - Control syncs: rx_error_meta/sync, kill_meta/sync (commontrader_top).
+#    - Control syncs: kill_meta/sync (commontrader_top).
 #    - Reset syncs: core_rst_meta/sync, phy_rst_meta/sync (clk_rst_gen). The
 #      output stages core_rst_q / phy_rst_q (active high) and core_up_q are
 #      deliberately NOT marked: the first two drive the whole domain and must
@@ -72,8 +72,6 @@ set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *wq1_rgray
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *wq2_rgray_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *rq1_wgray_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *rq2_wgray_reg*}]
-set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *rx_error_meta_reg*}]
-set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *rx_error_sync_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *kill_meta_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *kill_sync_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *core_rst_meta_reg*}]

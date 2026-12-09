@@ -33,7 +33,7 @@
 // adders in a single cycle (17 logic levels, -4.7 ns slack in the 4 ns / 250 MHz closure run).
 // Every stage now holds at most two chained adders fed from local registers.
 // Accumulator read (S0) and write-back (S2/S3) are 2-3 cycles apart, which is
-// hazard-free because tob_updated strobes for the same book are >= 7 cycles
+// hazard-free because tob_updated strobes for the same book are >= 10 cycles
 // apart (one book transaction is at minimum that long).
 //
 // BOTH strategies are instantiated and evaluated concurrently (FS-7 requires a
@@ -180,7 +180,24 @@ module alpha_engine_core
   
   logic signed [31:0]      s0_inventory;
   logic signed [63:0]      s0_cash;
-  logic [TIMESTAMP_W-1:0]  s0_last_trade_ts;
+  logic                    s0_cool_ok;
+
+  //--------------------------------------------------------------------------
+  // Per-asset cooldown (a counter, so nothing wraps).
+  // The engine owns the timer: S3 loads cool_cnt[a] with RATE_LIMIT when it
+  // issues an order for asset a, then it counts down to 0. cool_ok[a] is a
+  // flop that is 1 when the counter is 0. S0 only copies the flag, so there is
+  // no arithmetic on the path to the issue decision. RATE_LIMIT = 0 means no
+  // cooldown. The cooldown starts when the engine issues, even if the risk
+  // gateway rejects the order later.
+  // Strobes for one book are >= 10 cycles apart, so the S3 load for one decision
+  // has always landed before S0 of the next decision for that asset reads it.
+  // Boundary: a strobe is issued only if it comes at least RATE_LIMIT + 4
+  // cycles after the strobe of the previous order (4 = S0..S3 latency).
+  //--------------------------------------------------------------------------
+  localparam int CW = (RATE_LIMIT > 0) ? $clog2(RATE_LIMIT + 1) : 1;
+  logic [CW-1:0] cool_cnt [NUM_ASSETS];
+  logic          cool_ok  [NUM_ASSETS];
 
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
@@ -193,7 +210,7 @@ module alpha_engine_core
       s0_mid_a      <= '0;        s0_mid_b      <= '0;
       s0_spread_avg <= '0;        s0_spread_primed <= 1'b0;
       s0_inventory  <= '0;        s0_cash       <= '0;
-      s0_last_trade_ts <= '0;
+      s0_cool_ok   <= 1'b0;
     end else begin
       s0_valid <= sel_valid;
       if (sel_valid) begin
@@ -218,7 +235,7 @@ module alpha_engine_core
         s0_spread_primed <= spread_primed;
         s0_inventory  <= portfolio_state.assets[tgt_idx].net_position;
         s0_cash       <= portfolio_state.available_cash;
-        s0_last_trade_ts <= portfolio_state.assets[tgt_idx].last_trade_timestamp;
+        s0_cool_ok    <= cool_ok[tgt_idx];
       end
     end
   end
@@ -252,7 +269,7 @@ module alpha_engine_core
   
   logic signed [31:0]      s1_inventory;
   logic signed [63:0]      s1_cash;
-  logic [TIMESTAMP_W-1:0]  s1_last_trade_ts;
+  logic                    s1_cool_ok;
 
   // px_sum is carried at the full working width so every operand of the add
   // and the shift already matches, so there is no implicit widening.
@@ -280,7 +297,7 @@ module alpha_engine_core
       s1_bid_price <= '0;    s1_ask_price <= '0;
       s1_bid_qty   <= '0;    s1_ask_qty   <= '0;  s1_ts <= '0;
       s1_inventory <= '0;    s1_cash      <= '0;
-      s1_last_trade_ts <= '0;
+      s1_cool_ok   <= 1'b0;
       for (int i = 0; i < NUM_ASSETS; i++) mid_reg[i] <= '0;
     end else begin
       s1_valid <= s0_valid;
@@ -303,7 +320,7 @@ module alpha_engine_core
         s1_ts        <= s0_ts;
         s1_inventory <= s0_inventory;
         s1_cash      <= s0_cash;
-        s1_last_trade_ts <= s0_last_trade_ts;
+        s1_cool_ok   <= s0_cool_ok;
       end
     end
   end
@@ -314,7 +331,7 @@ module alpha_engine_core
   // Each accumulator is PRIMED on its first observation (avg := mid) so the
   // cold-start transient cannot masquerade as a huge mean-reversion signal.
   // Write-back lands 2 cycles after the S0 snapshot -- hazard-free, since the
-  // next strobe for the same book is >= 7 cycles away.
+  // next strobe for the same book is >= 10 cycles away.
   //--------------------------------------------------------------------------
   logic                    s2_valid;
   logic [ASSET_IDX_W-1:0]  s2_asset;
@@ -326,11 +343,12 @@ module alpha_engine_core
   logic [TIMESTAMP_W-1:0]  s2_ts;
   // Registered S3 issue conditions (TIMING, H1 run, -1.82 ns). S3 used to
   // evaluate `s2_cash > 0` (a 64-bit signed compare, 8 CARRY4) and the 16-bit
-  // `s2_ts - s2_last_trade_ts > RATE_LIMIT` in front of the trade-register
-  // clock enables. Both operands are S1 registers, so the results are computed
-  // here, one stage early, exactly like s2_ask_nz/s2_bid_nz below.
+  // a 16-bit timestamp subtract-and-compare in front of the trade-register
+  // clock enables. The cash compare is still computed here, one stage early,
+  // exactly like s2_ask_nz/s2_bid_nz below; the rate limit is now a flag copied
+  // from the per-asset cooldown (cool_ok), so S2 does no arithmetic for it.
   logic                    s2_cash_pos;   // available_cash > 0
-  logic                    s2_rate_ok;    // time since this asset's last trade > RATE_LIMIT
+  logic                    s2_rate_ok;    // this asset's cooldown has expired
 
   // Registered "this side has liquidity" flags (TIMING -- ROUND 18).
   //
@@ -413,7 +431,7 @@ module alpha_engine_core
         s2_bid_qty   <= s1_bid_qty;    s2_ask_qty   <= s1_ask_qty;
         s2_ts        <= s1_ts;
         s2_cash_pos  <= (s1_cash > 0);
-        s2_rate_ok   <= ((s1_ts - s1_last_trade_ts) > TIMESTAMP_W'(RATE_LIMIT));
+        s2_rate_ok   <= s1_cool_ok;
 
         //-- Liquidity flags for S3's issue decision (TIMING -- ROUND 18).
         //   Registered here so the trade clock-enables see a register, not the
@@ -441,8 +459,19 @@ module alpha_engine_core
       m_axis_order_tvalid <= 1'b0;
       spread_avg          <= '0;
       spread_primed       <= 1'b0;
+      for (int i = 0; i < NUM_ASSETS; i++) begin
+        cool_cnt[i] <= '0;
+        cool_ok[i]  <= 1'b1;
+      end
     end else begin
       m_axis_order_tvalid <= 1'b0;          // single-cycle strobe
+
+      // Cooldown counters count down every cycle until 0. cool_ok is set on
+      // the same edge the counter reaches 0. A load in S3 below overrides this.
+      for (int i = 0; i < NUM_ASSETS; i++) begin
+        if (cool_cnt[i] != '0) cool_cnt[i] <= cool_cnt[i] - 1'b1;
+        cool_ok[i] <= (cool_cnt[i] <= CW'(1));
+      end
 
       if (s2_valid) begin
         automatic logic        do_buy, do_sell, issue;
@@ -476,7 +505,7 @@ module alpha_engine_core
         //   neither           -> no order
         // 
         //   For buys, we also require available_cash > 0.
-        //   For all orders, we require the time since the last trade to exceed RATE_LIMIT.
+        //   For all orders, we require the asset's cooldown to have expired.
         //   Both are registered in S2 (s2_cash_pos, s2_rate_ok), so this is
         //   one LUT over six S2 flops.
         issue = do_buy ? (s2_ask_nz && s2_cash_pos && s2_rate_ok) : (do_sell && s2_bid_nz && s2_rate_ok);
@@ -488,6 +517,10 @@ module alpha_engine_core
           trade.timestamp <= s2_ts;
           m_axis_order_tuser  <= do_buy ? DIR_BUY : DIR_SELL;
           m_axis_order_tvalid <= 1'b1;
+
+          // Start this asset's cooldown (RATE_LIMIT = 0: no cooldown).
+          cool_cnt[s2_asset] <= CW'(RATE_LIMIT);
+          cool_ok[s2_asset]  <= (RATE_LIMIT == 0);
         end
       end
     end

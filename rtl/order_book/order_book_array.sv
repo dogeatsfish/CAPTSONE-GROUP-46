@@ -18,11 +18,25 @@
 // timestamp is not interpreted here, only stored with the ToB state and
 // forwarded toward the TX Generator for latency telemetry (FS-12).
 //
-// Worst-case update (top-of-book insertion into a full book):
-//   1 (load) + 2 (search) + 1 (shift) + 3 (commit) = 7 cycles  (ROUND 8: the
-//   shift is now a single parallel cycle, was NUM_LEVELS sequential slides)
-// versus 168 cycles of minimum packet inter-arrival, so s_axis_tready never
-// needs to de-assert.
+// Update types (msg_type):
+//   ADD    price on the side already: level quantity += N. Otherwise insert a
+//          new level in price order. Worse than all 16 levels of a full side:
+//          dropped.
+//   REDUCE price on the side: level quantity -= N, and the level is removed
+//          (levels below shift up) when its quantity <= N. Price not on the
+//          side: nothing happens and reduce_miss_count goes up by one.
+//   DELETE, RSVD  ignored (book unchanged, no tob_updated).
+// KNOWN LIMIT: a level pushed past level 16 is forgotten, so a later REDUCE
+// for that price is a miss. A miss must never touch the book.
+//
+// Every applied update takes the same time:
+//   1 (accept in IDLE) + 1 (load) + 4 (search) + 1 (shift) + 3 (commit)
+//   = 10 cycles from the update being presented to tob_updated; book_busy is
+//   high for 8 of them. A rejected update is back in IDLE after 6. (Measured
+//   by the integration bench, T11.)
+// versus 151 cycles of minimum packet inter-arrival. s_axis_tready is high only
+// in IDLE, so an update that arrives while the book is busy waits (AXI-stream:
+// the sender holds tvalid and tdata until tready).
 //
 // TIMING PIPELINE (closure history; the runs below targeted the original 250 MHz
 //   -- the core clock is now 225 MHz -- see rtl/README.md, Timing; the round
@@ -78,7 +92,7 @@
 //   levels but 77% route (hit_idx -> sel_reg/D). Replaced by a fixed-neighbour
 //   shift (each level reads sel[k-1]/sel[k+1], gated by k vs hit_idx) done in one
 //   cycle; the placer keeps each lane local so the long mux net is gone. Also
-//   collapses the slide from NUM_LEVELS cycles to 1 (worst-case update 22 -> 7).
+//   collapses the slide from NUM_LEVELS cycles to 1.
 //   Behaviour/final book contents identical (non-blocking reads the old slice).
 //
 // FS-6 (real-time database, zero-wait), FS-7 (feeds Alpha Engine)
@@ -104,6 +118,7 @@ module order_book_array
 
   output logic [NUM_ASSETS-1:0]      tob_updated,  // pulses on real ToB change
   output logic [NUM_ASSETS-1:0]      book_busy,    // multi-cycle update in flight
+  output logic [15:0]                reduce_miss_count, // REDUCEs for a price not in the book (saturates)
 
   // --- Depth read port to Alpha Engine --------------------------------------
   input  logic [DEPTH_ADDR_W-1:0]    depth_rd_addr,  // {asset, side, level}
@@ -117,9 +132,7 @@ module order_book_array
   book_update_t upd;
   assign upd = book_update_t'(s_axis_tdata);
 
-  // Never back-pressures: the worst-case update completes well inside the
-  // minimum packet inter-arrival time. See QTA.
-  assign s_axis_tready = 1'b1;
+  // s_axis_tready is assigned after `state` is declared (below).
 
   //--------------------------------------------------------------------------
   // Storage
@@ -199,6 +212,7 @@ module order_book_array
   logic [LEVEL_IDX_W-1:0] hit_idx_central;
   logic                   hit_exact_central;
   logic                   hit_valid_central;
+  logic                   hit_le_central;   // REDUCE only: matching level quantity <= N
 
   (* max_fanout = 8 *) logic [LEVEL_IDX_W-1:0] hit_idx;    // level the update targets
   (* max_fanout = 16 *) logic                   hit_exact;  // price matches an existing level
@@ -217,6 +231,14 @@ module order_book_array
   //                 left with only a mux. Valid because an exact-price ADD never
   //                 shifts (needs_shift is false), so sel is unchanged between
   //                 SEARCH_CMP and WRITE_COMMIT for the case that reads it.
+  //   red_qty    -- per-level sel[l].quantity - tgt_qty, same idea as agg_qty,
+  //                 for a REDUCE that keeps the level.
+  //   red_le     -- per-level sel[l].quantity <= tgt_qty. For the level that
+  //                 matches the price it says "remove this level".
+  //   wc_sel     -- which value WRITE_COMMIT writes: 0 = tgt_qty (new level),
+  //                 1 = agg_qty[k] (ADD at an existing price), 2 = red_qty[k]
+  //                 (REDUCE that keeps the level). Set in SEARCH_DIST so
+  //                 WRITE_COMMIT is only a mux of registers.
   //   commit_tob -- the ToB candidate, registered in WRITE_COMMIT so the
   //                 64-bit "did the top change" compare and the ToB registers'
   //                 clock-enables live in their own cycle (STORE_CMP -> STORE).
@@ -229,6 +251,9 @@ module order_book_array
   //                 is a flag-gated write with no wide compare in its cone.
   //--------------------------------------------------------------------------
   logic [QTY_W-1:0] agg_qty [NUM_LEVELS];
+  logic [QTY_W-1:0] red_qty [NUM_LEVELS];
+  logic [NUM_LEVELS-1:0] red_le;
+  (* max_fanout = 16 *) logic [1:0] wc_sel;
   level_t           commit_tob;
   level_t           orig_tob;
   logic             tob_changed;
@@ -258,6 +283,12 @@ module order_book_array
   // unused, the long routes are pure fanout reach, not detours -- so more, shorter
   // replicas are both safe and the correct lever.
   (* max_fanout = 64 *) book_state_e state;
+
+  // Ready only in IDLE. An update presented while a transaction is in flight is
+  // not taken; the sender holds it until tready (TODO.md "Replace loses the new
+  // order": a Replace sends two updates back to back). An update with
+  // symbol_id >= NUM_ASSETS is still taken in IDLE and dropped there.
+  assign s_axis_tready = (state == IDLE);
 
   //--------------------------------------------------------------------------
   // REGISTERED WRITE ENABLES (TIMING -- ROUND 19)
@@ -356,9 +387,11 @@ module order_book_array
 
   //--------------------------------------------------------------------------
   // Whether this update needs a level shift.
-  //   - ADD at a new price      -> insert, shift down
-  //   - DELETE (or qty -> 0)    -> remove, shift up
-  //   - MODIFY at existing price-> write in place, no shift
+  //   - ADD at a new price        -> insert, shift down
+  //   - REDUCE with qty <= N      -> remove the level, shift up
+  //   - ADD at an existing price,
+  //     REDUCE that keeps the level -> write in place, no shift
+  //   - REDUCE miss, DELETE, RSVD -> rejected in SEARCH_DIST, never get here
   //
   // TIMING (ROUND 18): these were COMBINATIONAL from tgt_type/hit_exact and sat
   // directly in front of the `sel` write-enable decode:
@@ -421,6 +454,9 @@ module order_book_array
       hit_idx_central <= '0;
       hit_exact_central <= 1'b0;
       hit_valid_central <= 1'b0;
+      hit_le_central    <= 1'b0;
+      wc_sel            <= '0;
+      reduce_miss_count <= '0;
       hit_idx     <= '0;
       hit_exact   <= 1'b0;
       hit_valid   <= 1'b0;
@@ -534,6 +570,9 @@ module order_book_array
           // 32-bit add leaves WRITE_COMMIT's write path entirely.
           for (int unsigned l = 0; l < NUM_LEVELS; l++) begin
             agg_qty[l] <= sel[l].quantity + tgt_qty;
+            // Same for REDUCE: the new quantity and the "remove it" flag.
+            red_qty[l] <= sel[l].quantity - tgt_qty;
+            red_le[l]  <= (sel[l].quantity <= tgt_qty);
           end
 
           state <= SEARCH_ENC;
@@ -551,12 +590,16 @@ module order_book_array
         // same edge, so the drop decision simply moves to SEARCH_DIST where it
         // reads a flop. Cost: a REJECTED update takes one extra cycle to return
         // to IDLE (and holds book_busy one cycle longer). Accepted transactions
-        // are unchanged at 7 cycles, and the benches bound book_busy by
+        // are unchanged, and the benches bound book_busy by
         // NUM_LEVELS+5 = 21 against an observed maximum of 8.
         SEARCH_ENC: begin
           hit_idx_central   <= srch_idx;
           hit_exact_central <= srch_exact;
           hit_valid_central <= srch_valid;
+          // A price is on a side at most once, so the OR picks the matching
+          // level's flag. red_le and cmp_exact were both registered in
+          // SEARCH_CMP, so both are valid here.
+          hit_le_central    <= |(cmp_exact & red_le);
           state             <= SEARCH_DIST;
         end
 
@@ -574,18 +617,34 @@ module order_book_array
           // instead of a 2-LUT cone in front of every `sel` clock-enable
           // (TIMING -- ROUND 18, see the declaration note).
           begin
-            automatic logic rem_c, nsh_c, wc_c;
+            automatic logic rem_c, nsh_c, wc_c, rej_c;
 
-            rem_c = (tgt_type == MSG_DELETE);
+            // All inputs are flops. REDUCE of the exact level with qty <= N
+            // removes it; REDUCE with qty > N keeps it and writes qty - N.
+            rem_c = (tgt_type == MSG_REDUCE) && hit_exact_central && hit_le_central;
             nsh_c = (tgt_type == MSG_ADD && !hit_exact_central) || rem_c;
-            // A level is written by WRITE_COMMIT only for ADD / MODIFY. DELETE
-            // writes nothing (the shift already removed the level) and MSG_RSVD
-            // is ignored -- this reproduces the `unique case (tgt_type)` with its
-            // empty DELETE arm and `default: ;` EXACTLY, including MSG_RSVD.
-            wc_c  = (tgt_type == MSG_ADD) || (tgt_type == MSG_MODIFY);
+            // A level is written by WRITE_COMMIT for every ADD and for a REDUCE
+            // that keeps its level. A removal writes nothing (the shift already
+            // removed the level).
+            wc_c  = (tgt_type == MSG_ADD) ||
+                    (tgt_type == MSG_REDUCE && hit_exact_central && !hit_le_central);
+
+            // Reject: no level found, REDUCE with no exact price (the
+            // insertion point is not a hit), or a type the
+            // book ignores (DELETE, RSVD).
+            rej_c = !hit_valid_central ||
+                    (tgt_type == MSG_REDUCE && !hit_exact_central) ||
+                    (tgt_type == MSG_DELETE) || (tgt_type == MSG_RSVD);
+
+            // REDUCE miss counter, saturating at 16'hFFFF.
+            if (tgt_type == MSG_REDUCE && !hit_exact_central &&
+                reduce_miss_count != 16'hFFFF)
+              reduce_miss_count <= reduce_miss_count + 16'd1;
 
             is_removal  <= rem_c;
             needs_shift <= nsh_c;
+            wc_sel      <= (tgt_type == MSG_REDUCE) ? 2'd2
+                         : (hit_exact_central      ? 2'd1 : 2'd0);
 
             // Per-level enables (TIMING -- ROUND 19). Constant k against a
             // registered hit_idx_central, one cycle before the write, so SHIFT
@@ -600,20 +659,21 @@ module order_book_array
                                  : ((k >= 1) && (k > hit_idx_central)));
               wc_en[k] <= wc_c && (k == hit_idx_central);
             end
-          end
 
           // A price worse than every tracked level, on a full book, falls
-          // outside the maintained depth window and is simply dropped. Decided
+          // outside the maintained depth window and is simply dropped; rejected
+          // REDUCEs and ignored types leave the same way. Decided
           // here (ROUND 19) rather than in SEARCH_ENC so the test reads the
           // REGISTERED hit_valid_central instead of the priority cascade -- see
           // the SEARCH_ENC note. The sh_en/wc_en written above are harmless on
           // this path: nothing consumes them before the next transaction
           // overwrites them in its own SEARCH_DIST.
-          if (!hit_valid_central) begin
+          if (rej_c) begin
             book_busy[tgt_asset] <= 1'b0;
             state                <= IDLE;
           end else begin
             state                <= SHIFT;
+          end
           end
         end
 
@@ -621,7 +681,8 @@ module order_book_array
         // SHIFT: keep each side price-ordered, in a SINGLE cycle.
         //   insert -> slide levels [hit_idx .. N-2] down one slot
         //   remove -> slide levels [hit_idx+1 .. N-1] up one slot
-        // A modify at an existing price skips the slide entirely.
+        // An ADD at an existing price, or a REDUCE that keeps its level, skips
+        // the slide entirely.
         //
         // TIMING (ROUND 8): the previous version slid ONE slot per cycle using a
         // variable-indexed copy `sel[dst_i] <= sel[src_i]`. That is a 16:1 read
@@ -633,8 +694,8 @@ module order_book_array
         // let the placer keep each 64-bit lane as a local chain, so the long mux
         // net is gone. Non-blocking assignment reads the OLD slice, so doing all
         // levels at once is equivalent to the old tail-to-head ordering. The
-        // whole slide now costs 1 cycle instead of up to NUM_LEVELS (worst-case
-        // update 22 -> ~7); the benches wait a fixed 30 cycles and bound
+        // whole slide now costs 1 cycle instead of up to NUM_LEVELS; the
+        // benches wait a fixed 30 cycles and bound
         // book_busy by <= NUM_LEVELS+5, both of which a shorter slide satisfies.
         //--------------------------------------------------------------------
         // ROUND 19: the per-level "is this level written" test is no longer
@@ -677,28 +738,32 @@ module order_book_array
         //--------------------------------------------------------------------
         // ROUND 19: the `unique case (tgt_type)` + `k == hit_idx` decode that
         // gated these writes is now the registered `wc_en[k]` from SEARCH_DIST.
-        // Equivalent arm for arm -- wc_en is set only for ADD and MODIFY, so
-        // DELETE (level already removed by the shift) and MSG_RSVD still write
-        // nothing -- and the quantity mux folds the two live arms exactly:
-        //   ADD  + hit_exact -> agg_qty[k]   (aggregate into the existing level)
-        //   ADD  + !hit_exact-> tgt_qty      (fresh level opened by the shift)
-        //   MODIFY           -> tgt_qty
+        // wc_en is set for every ADD and for a REDUCE that keeps its level. A
+        // removal writes nothing (the shift already removed the level), and
+        // rejected updates never get here. The quantity is picked by the
+        // registered wc_sel, a plain mux with no arithmetic:
+        //   0 -> tgt_qty      (fresh level opened by the shift)
+        //   1 -> agg_qty[k]   (ADD at an existing price)
+        //   2 -> red_qty[k]   (REDUCE that keeps the level)
         WRITE_COMMIT: begin
           for (int unsigned k = 0; k < NUM_LEVELS; k++) begin
             if (wc_en[k]) begin
               sel[k].price    <= tgt_price;
-              sel[k].quantity <= (tgt_type == MSG_ADD && hit_exact) ? agg_qty[k]
-                                                                   : tgt_qty;
+              sel[k].quantity <= (wc_sel == 2'd2) ? red_qty[k]
+                               : (wc_sel == 2'd1) ? agg_qty[k]
+                                                  : tgt_qty;
             end
           end
 
-          // The new top of book is level 0 after this update. For a delete the
+          // The new top of book is level 0 after this update. For a removal the
           // shift has already moved the successor into place (sel[0] is final
-          // by now); for an add/modify at index 0 it is the level being written
-          // this cycle.
-          if (tgt_type != MSG_DELETE && hit_idx == '0) begin
-            commit_tob.price <= tgt_price;
-            commit_tob.quantity <= (tgt_type == MSG_ADD && hit_exact) ? agg_qty[0] : tgt_qty;
+          // by now); for any other update that reaches here the level at index
+          // 0 is the one being written this cycle.
+          if (!is_removal && hit_idx == '0) begin
+            commit_tob.price    <= tgt_price;
+            commit_tob.quantity <= (wc_sel == 2'd2) ? red_qty[0]
+                                 : (wc_sel == 2'd1) ? agg_qty[0]
+                                                    : tgt_qty;
           end else begin
             commit_tob <= sel[0];
           end

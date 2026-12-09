@@ -6,18 +6,22 @@
 // reference book, checking the FULL 16-level array after every transaction,
 // not just the top of book.
 //
-// WHY THIS BLOCK: it is the most stateful in the design. Three different
-// mutation paths (aggregate-in-place, insert + shift down, remove + shift up)
-// all have to keep one invariant -- each side price-ordered with no gaps --
-// across 5 assets x 2 sides x 16 levels.
+// WHY THIS BLOCK: it is the most stateful in the design. Four different
+// mutation paths (aggregate-in-place, insert + shift down, reduce-in-place,
+// remove + shift up) all have to keep one invariant -- each side price-ordered
+// with no gaps -- across 5 assets x 2 sides x 16 levels.
 //
 //------------------------------------------------------------------------------
 // STIMULUS: SV classes, randomize(), constraint blocks
 //   book_kind  the weighted choices: symbol (90% legal, 10% out of range),
-//              message type (ADD 60 / MODIFY 20 / DELETE 20), side, and the
-//              spacing class before the update (back-to-back / short / long).
+//              message type (ADD 55 / REDUCE 35 / DELETE 5 / RSVD 5; the last
+//              two are ignored by the book), side, whether a REDUCE targets a
+//              price that may not be live, how big it is (partial / exact /
+//              over-reduction), the spacing class before the update
+//              (back-to-back / short / long), and whether the next update is
+//              presented while this one is still in flight.
 //   book_body  everything that depends on the book's current state: the price
-//              tick, the quantity, which live level a MODIFY/DELETE targets,
+//              tick, the quantity, which live level a REDUCE targets,
 //              and the exact idle gap.
 //
 //   The split is an xsim workaround, verified on 2025.2: if a variable with a
@@ -35,18 +39,21 @@
 // STIMULUS CONSTRAINTS
 //   price     : one of 24 ticks against a 16-level book, so books fill up and
 //               the worst level gets evicted.
-//   MODIFY / DELETE always target a price that is live on that book. The parser
-//               only emits them after resolving an existing order, and the RTL
-//               treats a missing price as the insertion point and overwrites a
-//               live level (see integration_crv, +STALE_REFS). A MODIFY/DELETE
-//               drawn for an empty book becomes an ADD.
+//   REDUCE    : mostly targets a live price, in three sizes: partial (level
+//               stays), exact (quantity == level), over (more than the level
+//               holds). 25% target a random tick, which is often a miss (price
+//               not in the book, or a level that was pushed past level 16 and
+//               forgotten). A miss must change nothing and bump
+//               reduce_miss_count.
 //   spacing   : the next update is presented 0..MAX_GAP cycles after the book
-//               returns to IDLE. 0 is the tightest legal spacing: s_axis_tready
-//               is tied high and the book only accepts in IDLE.
+//               returns to IDLE. 0 is the tightest legal spacing. In 15% of
+//               transactions the next update is instead presented while this
+//               one is busy; the bench holds tvalid until s_axis_tready (high
+//               only in IDLE) and the model sees the updates in order.
 //
 // REFERENCE MODEL
 //   ct_tb_pkg::ref_book, a sorted list per {asset, side} (find / insert /
-//   delete / truncate). It does not copy the DUT's comparator.
+//   reduce / truncate). It does not copy the DUT's comparator.
 //
 // CHECKS after every transaction:
 //   C1  full 16-level array matches the reference model, both sides
@@ -56,6 +63,8 @@
 //   C4  tob_updated pulsed on this asset if and only if its top of book
 //       changed, and on no other asset
 //   C5  book_busy stays high for at most BOOK_MAX_BUSY cycles
+//   C8  reduce_miss_count equals the model's count of REDUCE misses
+//   C9  s_axis_tready is low while an update is held against a busy book
 // At the end:
 //   C6  total tob_updated pulses seen == top-of-book changes expected
 //   C7  every coverage bin was hit (see cg_book)
@@ -79,8 +88,8 @@ module order_book_crv_tb
   localparam int PRICE_STEP  = 10;
   localparam int MAX_GAP     = 24;      // idle cycles between updates, upper bound
 
-  // order_book_array header: an accepted update is 7 cycles, a rejected one
-  // (worse than a full book) one more. book_busy covers LOAD..STORE.
+  // book_busy is high from LOAD to STORE: 8 cycles for an applied update,
+  // fewer for a rejected one.
   localparam int BOOK_MAX_BUSY = 8;
 
   //--------------------------------------------------------------------------
@@ -94,14 +103,21 @@ module order_book_crv_tb
     rand msg_type_e           mt;
     rand bit                  side;
     rand gap_e                gap_kind;
-    rand bit                  pick_last;    // MODIFY/DELETE the deepest live level
+    rand bit                  pick_last;    // REDUCE the deepest live level
+    rand bit                  red_miss;     // REDUCE a random tick, may not be live
+    rand int unsigned         red_mode;     // 0 partial, 1 exact, 2 over
+    rand bit                  overlap;      // present the next update while busy
 
     constraint c_sym { sym dist { [0:NUM_ASSETS-1] :/ 90, [NUM_ASSETS:7] :/ 10 }; }
-    constraint c_mt  { mt dist { MSG_ADD := 60, MSG_MODIFY := 20, MSG_DELETE := 20 }; }
+    constraint c_mt  { mt dist { MSG_ADD := 55, MSG_REDUCE := 35,
+                                 MSG_DELETE := 5, MSG_RSVD := 5 }; }
     constraint c_gap { gap_kind dist { GAP_B2B := 30, GAP_SHORT := 35, GAP_LONG := 35 }; }
     // A uniform pick reaches level 15 of a full book 1 time in 16; bias it so
-    // the bottom-level MODIFY/DELETE bins are hit on every seed.
+    // the bottom-level REDUCE bins are hit on every seed.
     constraint c_last { pick_last dist { 1 := 20, 0 := 80 }; }
+    constraint c_miss { red_miss  dist { 1 := 25, 0 := 75 }; }
+    constraint c_mode { red_mode  dist { 0 := 50, 1 := 20, 2 := 30 }; }
+    constraint c_ovl  { overlap   dist { 1 := 15, 0 := 85 }; }
   endclass
 
   // State-dependent fields. gap_kind and n_live are set before randomize().
@@ -125,7 +141,12 @@ module order_book_crv_tb
 
   // What happened to one transaction, for coverage.
   typedef enum int {
-    T_ADD_NEW, T_ADD_AGG, T_ADD_EVICT, T_ADD_DROP, T_MODIFY, T_DELETE, T_BAD_SYMBOL
+    T_ADD_NEW, T_ADD_AGG, T_ADD_EVICT, T_ADD_DROP,
+    T_REDUCE,       // REDUCE, level kept with less quantity
+    T_REMOVE,       // REDUCE, quantity <= N, level removed
+    T_RED_MISS,     // REDUCE of a price not in the book
+    T_IGNORED,      // DELETE / RSVD
+    T_BAD_SYMBOL
   } txn_out_e;
 
   //--------------------------------------------------------------------------
@@ -151,6 +172,7 @@ module order_book_crv_tb
   logic [TIMESTAMP_W-1:0] tob_timestamp [NUM_ASSETS];
   logic [NUM_ASSETS-1:0]  tob_updated;
   logic [NUM_ASSETS-1:0]  book_busy;
+  logic [15:0]            reduce_miss_count;
 
   logic [DEPTH_ADDR_W-1:0] depth_rd_addr;
   logic                    depth_rd_en;
@@ -169,6 +191,7 @@ module order_book_crv_tb
     .tob_timestamp (tob_timestamp),
     .tob_updated   (tob_updated),
     .book_busy     (book_busy),
+    .reduce_miss_count (reduce_miss_count),
     .depth_rd_addr (depth_rd_addr),
     .depth_rd_en   (depth_rd_en),
     .depth_rd_data (depth_rd_data)
@@ -184,6 +207,8 @@ module order_book_crv_tb
   int unsigned n_out [txn_out_e];       // per-outcome tallies for the summary
   int unsigned n_strobe_exp = 0;        // top-of-book changes the model predicts
   int unsigned max_busy     = 0;
+  int unsigned n_miss_exp   = 0;        // REDUCE misses the model predicts
+  int unsigned n_overlap    = 0;        // updates presented against a busy book
 
   task automatic fail(input string msg);
     errors++;
@@ -211,8 +236,9 @@ module order_book_crv_tb
     option.per_instance = 1;
 
     cp_mt    : coverpoint mt   { bins add    = {MSG_ADD};
-                                 bins modify = {MSG_MODIFY};
-                                 bins delete = {MSG_DELETE}; }
+                                 bins reduce = {MSG_REDUCE};
+                                 bins delete = {MSG_DELETE};
+                                 bins rsvd   = {MSG_RSVD}; }
     cp_side  : coverpoint side { bins bid = {SIDE_BID}; bins ask = {SIDE_ASK}; }
     cp_asset : coverpoint sym  { bins asset[]      = {[0:NUM_ASSETS-1]};
                                  bins out_of_range = {[NUM_ASSETS:255]}; }
@@ -236,12 +262,11 @@ module order_book_crv_tb
     cp_tob   : coverpoint tob_chg iff (sym < NUM_ASSETS)
                                { bins changed = {1}; bins unchanged = {0}; }
 
-    x_mt_depth : cross cp_mt, cp_depth {
-      // The generator turns a MODIFY/DELETE on an empty book into an ADD.
-      ignore_bins no_target = binsof(cp_mt) intersect {MSG_MODIFY, MSG_DELETE} &&
-                              binsof(cp_depth.empty);
+    x_mt_depth : cross cp_mt, cp_depth;
+    x_mt_level : cross cp_mt, cp_level {
+      // DELETE / RSVD and REDUCE misses land on no level (idx = -1).
+      ignore_bins no_level = binsof(cp_mt.delete) || binsof(cp_mt.rsvd);
     }
-    x_mt_level : cross cp_mt, cp_level;
     x_mt_gap   : cross cp_mt, cp_gap;
   endgroup
 
@@ -310,17 +335,23 @@ module order_book_crv_tb
   //--------------------------------------------------------------------------
   // Drive one update and check everything that follows from it.
   //
-  // Called on a negedge with the book in IDLE. Presents the update for one
-  // cycle, then waits for book_busy to fall. On the negedge where it falls the
-  // STORE edge has just written the book and the ToB, and tob_updated is high
-  // for exactly that cycle, so everything is checked there.
+  // Called on a negedge. Presents the update (unless `presented`: it is already
+  // being held from the previous call) and holds it until s_axis_tready is
+  // high at a clock edge, then waits for book_busy to fall. On the negedge
+  // where it falls the STORE edge has just written the book and the ToB, and
+  // tob_updated is high for exactly that cycle, so everything is checked there.
+  // If `ovl`, the next update `nxt` is driven while the book is busy and is left
+  // held for the next call.
   //--------------------------------------------------------------------------
   task automatic do_txn(input logic [SYMBOL_W-1:0] sym,
                         input logic                side,
                         input logic [PRICE_W-1:0]  price,
                         input logic [QTY_W-1:0]    qty,
                         input msg_type_e           mt,
-                        input int                  gap);
+                        input int                  gap,
+                        input bit                  presented,
+                        input bit                  ovl,
+                        input book_update_t        nxt);
     book_update_t u;
     bit           legal;
     int           a, idx, depth, busy;
@@ -341,12 +372,32 @@ module order_book_crv_tb
     u.msg_type  = mt;
     u.timestamp = TIMESTAMP_W'(txn_id);
 
-    s_axis_tdata  = u;
-    s_axis_tvalid = 1'b1;
+    if (!presented) begin
+      s_axis_tdata  = u;
+      s_axis_tvalid = 1'b1;
+    end
+    // Handshake: the update is taken at the first edge with tready high.
+    for (int w = 0; w < 100; w++) begin
+      @(posedge core_clk);
+      if (s_axis_tready) break;
+    end
     @(negedge core_clk);
     s_axis_tvalid = 1'b0;
     s_axis_tdata  = '0;
     @(negedge core_clk);                // LOAD has raised book_busy by now
+
+    if (ovl) begin
+      // Present the next update against the busy book. For a legal update the
+      // book is busy here, so tready must be low and the update just waits.
+      s_axis_tdata  = nxt;
+      s_axis_tvalid = 1'b1;
+      n_overlap++;
+      if (legal) begin
+        checks++;
+        if (s_axis_tready || book_busy == '0)
+          fail("tready high (or book idle) while an update is in flight");
+      end
+    end
 
     busy = 0;
     while (book_busy != '0 && busy <= 4 * BOOK_MAX_BUSY) begin
@@ -377,24 +428,24 @@ module order_book_crv_tb
     tob_before[SIDE_ASK] = rb[a][SIDE_ASK].level(0);
     depth = rb[a][side].depth();
 
-    case (mt)
-      MSG_ADD:    bo = rb[a][side].add(price, qty, idx);
-      MSG_MODIFY: bo = rb[a][side].modify(price, qty, idx);
-      default:    bo = rb[a][side].remove(price, idx);
-    endcase
-
-    case (bo)
-      ADD_NEW:   out = T_ADD_NEW;
-      ADD_AGG:   out = T_ADD_AGG;
-      ADD_EVICT: out = T_ADD_EVICT;
-      ADD_DROP:  out = T_ADD_DROP;
-      MOD_HIT:   out = T_MODIFY;
-      DEL_HIT:   out = T_DELETE;
-      default: begin
-        out = T_MODIFY;
-        fail("stimulus targeted a price that is not live (bench bug)");
-      end
-    endcase
+    if (mt == MSG_ADD || mt == MSG_REDUCE) begin
+      if (mt == MSG_ADD) bo = rb[a][side].add(price, qty, idx);
+      else               bo = rb[a][side].reduce(price, qty, idx);
+      case (bo)
+        ADD_NEW:   out = T_ADD_NEW;
+        ADD_AGG:   out = T_ADD_AGG;
+        ADD_EVICT: out = T_ADD_EVICT;
+        ADD_DROP:  out = T_ADD_DROP;
+        MOD_HIT:   out = T_REDUCE;
+        DEL_HIT:   out = T_REMOVE;
+        default: begin
+          out = T_RED_MISS;
+          n_miss_exp++;
+        end
+      endcase
+    end else begin
+      out = T_IGNORED;                  // DELETE / RSVD: the book ignores them
+    end
 
     tob_changed = (rb[a][SIDE_BID].level(0) != tob_before[SIDE_BID]) ||
                   (rb[a][SIDE_ASK].level(0) != tob_before[SIDE_ASK]);
@@ -404,6 +455,10 @@ module order_book_crv_tb
     check_tob(a);
     check_ordering(a);
 
+    checks++;
+    if (int'(reduce_miss_count) != n_miss_exp)
+      fail($sformatf("reduce_miss_count = %0d, expected %0d (%s)",
+                     reduce_miss_count, n_miss_exp, out.name()));
     checks++;
     if (tob_updated[a] !== tob_changed)
       fail($sformatf("asset %0d tob_updated = %0b, top of book %s",
@@ -450,14 +505,58 @@ module order_book_crv_tb
   endtask
 
   //--------------------------------------------------------------------------
+  // Stimulus generation: one update from the current model state
+  //--------------------------------------------------------------------------
+  book_kind k;
+  book_body b;
+
+  task automatic gen_txn(output book_update_t u, output int gap, output bit ovl);
+    int                 a, n_live, pos, lq;
+    bit                 legal;
+    logic [PRICE_W-1:0] price;
+    logic [QTY_W-1:0]   qty;
+
+    if (!k.randomize()) $fatal(1, "book_kind randomize() failed");
+    legal  = (k.sym < SYMBOL_W'(NUM_ASSETS));
+    a      = int'(k.sym);
+    n_live = legal ? rb[a][k.side].depth() : 0;
+
+    b.gap_kind = k.gap_kind;
+    b.n_live   = n_live;
+    if (!b.randomize()) $fatal(1, "book_body randomize() failed");
+
+    price = PRICE_W'(PRICE_BASE + PRICE_STEP * b.tick);
+    qty   = b.qty;
+    // A REDUCE normally targets a live level (red_miss picks a random tick
+    // instead, which is often not live).
+    if (k.mt == MSG_REDUCE && legal && !k.red_miss && n_live > 0) begin
+      pos   = k.pick_last ? (n_live - 1) : int'(b.live_pick);
+      price = rb[a][k.side].lv[pos].px;
+      lq    = int'(rb[a][k.side].lv[pos].qty);
+      case (k.red_mode)
+        0:       qty = QTY_W'((lq > 1) ? (1 + (int'(b.qty) % (lq - 1))) : lq);  // partial
+        1:       qty = QTY_W'(lq);                                              // exact
+        default: qty = QTY_W'(lq + 1 + (int'(b.qty) % 100));                    // over
+      endcase
+    end
+
+    u.symbol_id = k.sym;
+    u.price     = price;
+    u.quantity  = qty;
+    u.side      = k.side;
+    u.msg_type  = k.mt;
+    u.timestamp = TIMESTAMP_W'(txn_id);
+    gap         = int'(b.gap);
+    ovl         = k.overlap;
+  endtask
+
+  //--------------------------------------------------------------------------
   // Main
   //--------------------------------------------------------------------------
   initial begin
-    book_kind           k;
-    book_body           b;
-    logic [PRICE_W-1:0] price;
-    msg_type_e          mt;
-    int                 a, n_live;
+    book_update_t       cur, pend;
+    int                 cur_gap, pend_gap;
+    bit                 cur_ovl, pend_ovl, have_pend, presented;
 
     void'($value$plusargs("SEED=%d", SEED));
     void'($value$plusargs("NTXN=%d", NTXN));
@@ -485,28 +584,27 @@ module order_book_crv_tb
     core_rst_n = 1'b1;
     repeat (4) @(negedge core_clk);
 
+    have_pend = 1'b0;
     for (txn_id = 1; txn_id <= NTXN; txn_id++) begin
-      if (!k.randomize()) $fatal(1, "book_kind randomize() failed");
+      if (have_pend) begin
+        cur       = pend;               // already being held against tready
+        cur_gap   = 0;
+        cur_ovl   = pend_ovl;
+        presented = 1'b1;
+      end else begin
+        gen_txn(cur, cur_gap, cur_ovl);
+        presented = 1'b0;
+        repeat (cur_gap) @(negedge core_clk);
+      end
 
-      a      = int'(k.sym);
-      n_live = (k.sym < SYMBOL_W'(NUM_ASSETS)) ? rb[a][k.side].depth() : 0;
-      mt     = k.mt;
-      // MODIFY / DELETE need a live level; on an empty book this is an ADD.
-      if (mt != MSG_ADD && k.sym < SYMBOL_W'(NUM_ASSETS) && n_live == 0) mt = MSG_ADD;
+      // Maybe present the next update while this one is busy. It is generated
+      // from the book as it stands now; the model applies the updates in order,
+      // so a REDUCE aimed at a level this update removes is simply a miss.
+      have_pend = cur_ovl && (txn_id < NTXN);
+      if (have_pend) gen_txn(pend, pend_gap, pend_ovl);
 
-      b.gap_kind = k.gap_kind;
-      b.n_live   = n_live;
-      if (!b.randomize()) $fatal(1, "book_body randomize() failed");
-
-      if (mt == MSG_ADD || k.sym >= SYMBOL_W'(NUM_ASSETS))
-        price = PRICE_W'(PRICE_BASE + PRICE_STEP * b.tick);
-      else if (k.pick_last)
-        price = rb[a][k.side].lv[n_live-1].px;
-      else
-        price = rb[a][k.side].lv[b.live_pick].px;
-
-      repeat (b.gap) @(negedge core_clk);
-      do_txn(k.sym, k.side, price, b.qty, mt, b.gap);
+      do_txn(cur.symbol_id, cur.side, cur.price, cur.quantity,
+             msg_type_e'(cur.msg_type), cur_gap, presented, have_pend, pend);
     end
 
     repeat (4) @(negedge core_clk);
@@ -523,9 +621,12 @@ module order_book_crv_tb
     $display("    ADD (aggregated)     %0d", n_out[T_ADD_AGG]);
     $display("    ADD (tail evicted)   %0d", n_out[T_ADD_EVICT]);
     $display("    ADD (dropped, full)  %0d", n_out[T_ADD_DROP]);
-    $display("    MODIFY               %0d", n_out[T_MODIFY]);
-    $display("    DELETE               %0d", n_out[T_DELETE]);
+    $display("    REDUCE (level kept)  %0d", n_out[T_REDUCE]);
+    $display("    REDUCE (removed)     %0d", n_out[T_REMOVE]);
+    $display("    REDUCE miss          %0d", n_out[T_RED_MISS]);
+    $display("    ignored (DELETE/RSVD) %0d", n_out[T_IGNORED]);
     $display("    dropped (bad symbol) %0d", n_out[T_BAD_SYMBOL]);
+    $display("    held against busy    %0d", n_overlap);
     $display("    ToB changes          %0d", n_strobe_exp);
     $display("    longest book_busy    %0d cycles", max_busy);
 

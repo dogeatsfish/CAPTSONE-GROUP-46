@@ -43,10 +43,11 @@ package ct_tb_pkg;
   // we out-rank" comparator, so a mistake in the RTL's search cannot be copied
   // into the model.
   //
-  // modify()/remove() of a price that is not in the list is a no-op here: that
-  // is the intended behaviour. order_book_array instead treats the insertion
-  // point as the hit and overwrites or removes a live level (see the
-  // integration_crv header, +STALE_REFS).
+  // reduce() is what order_book_array does for MSG_REDUCE: subtract, and remove
+  // the level when its quantity <= N. A price not in the list is a no-op
+  // (OP_MISS), as in the RTL. add() forgets a level pushed past NUM_LEVELS, so a later reduce()
+  // of that price is a miss, like the RTL. modify() and remove() are older
+  // helpers, not DUT operations any more; the top-level benches still call them.
   //
   // The list is rebuilt with push_back instead of using insert()/delete(i).
   // On xsim 2025.2, insert() at the tail of a queue of packed structs that has
@@ -140,6 +141,17 @@ package ct_tb_pkg;
       idx = find(px);
       if (idx < 0) return OP_MISS;
       lv[idx].qty = qty;
+      return MOD_HIT;
+    endfunction
+
+    // MSG_REDUCE. MOD_HIT: level kept with less quantity. DEL_HIT: level
+    // removed (quantity <= qty). OP_MISS: price not in the list.
+    function book_out_e reduce(logic [PRICE_W-1:0] px, logic [QTY_W-1:0] qty,
+                               output int idx);
+      idx = find(px);
+      if (idx < 0) return OP_MISS;
+      if (lv[idx].qty <= qty) return remove(px, idx);
+      lv[idx].qty = lv[idx].qty - qty;
       return MOD_HIT;
     endfunction
 

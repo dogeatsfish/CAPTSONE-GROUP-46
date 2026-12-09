@@ -108,8 +108,34 @@ module portfolio_state_tb
     check("Realized PnL == 2000", m_portfolio_state.assets[0].realized_pnl === 2000);
     check("Cash == 9,978,000", m_portfolio_state.available_cash === 64'd9_978_000);
 
+    // Two trades for the same asset 8 cycles apart (send_trade takes 2 cycles,
+    // so wait 6 more). The second trade reads the position the first one wrote.
+    $display("\n[T4] Buy 100 MSFT @ 50, then buy 100 MSFT @ 70 eight cycles later");
+    send_trade(DIR_BUY, "MSFT    ", 100, 50);
+    repeat(6) @(posedge core_clk);
+    send_trade(DIR_BUY, "MSFT    ", 100, 70);
+
+    repeat(40) @(posedge core_clk);
+
+    check("T4 Net Position == 200", m_portfolio_state.assets[1].net_position === 200);
+    check("T4 Total Value == 12000", m_portfolio_state.assets[1].total_position_value === 12000);
+    check("T4 Avg Price == 60", m_portfolio_state.assets[1].avg_entry_price === 60);
+    check("T4 Cash == 9,966,000", m_portfolio_state.available_cash === 64'd9_966_000);
+
+    $display("\n[T5] Sell 50 MSFT @ 80, then sell 50 MSFT @ 100 eight cycles later");
+    send_trade(DIR_SELL, "MSFT    ", 50, 80);
+    repeat(6) @(posedge core_clk);
+    send_trade(DIR_SELL, "MSFT    ", 50, 100);
+
+    repeat(10) @(posedge core_clk);
+
+    check("T5 Net Position == 100", m_portfolio_state.assets[1].net_position === 100);
+    check("T5 Total Value == 6000", m_portfolio_state.assets[1].total_position_value === 6000);
+    check("T5 Realized PnL == 3000", m_portfolio_state.assets[1].realized_pnl === 3000);
+    check("T5 Cash == 9,975,000", m_portfolio_state.available_cash === 64'd9_975_000);
+
     $display("\n==============================================================");
-    $display("portfolio_state : %0d checks, %0d failures", num_checks, num_fails);
+    $display("portfolio_state :%0d checks, %0d failures", num_checks, num_fails);
     $display("==============================================================");
     $finish;
   end

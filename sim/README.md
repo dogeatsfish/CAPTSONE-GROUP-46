@@ -5,7 +5,7 @@ Every testbench runs on Vivado's **xsim** (Vivado 2025.2). Put its tools on
 `export PATH="/c/AMDDesignTools/2025.2/Vivado/bin:$PATH"`.
 
 ```bash
-./sim/run_all_tb.sh                     # all 15 benches, ~6 min (half of it board_mirror)
+./sim/run_all_tb.sh                     # all 15 benches, several minutes (most of it board_mirror)
 ./sim/run_all_tb.sh parser order_book   # just these
 ./sim/run_all_tb.sh +SEED=42            # pass a plusarg to every bench
 ./sim/regression_crv.sh                 # both random benches, seeds 1..20, with coverage
@@ -42,12 +42,12 @@ Everything the scripts write is gitignored (`sim/xsim_*`, `sim/logs`,
 | `order_book` | directed book transactions, top-of-book strobes | 10–20 s |
 | `order_book_crv` | **random** book traffic vs an independent reference book, after every transaction | < 1 min |
 | `alpha_engine`, `portfolio_state` | strategy decisions; cash and position updates | 10–20 s |
-| `risk_gateway` | all six checks, corrupt-frame window, blacklist, token refunds | 10–20 s |
+| `risk_gateway` | all six checks, 8-entry order queue (`frame_open`/`frame_good`/`frame_bad`), blacklist, token refunds | 10–20 s |
 | `tx_gen` | OUCH bytes, IPv4/UDP wrapping, start gate | 10–20 s |
-| `integration` | **whole chip**, hand-built packets, field-by-field OUCH check | ~20 s |
+| `integration` | **whole chip**, hand-built packets, field-by-field OUCH check. T9c / T9d: a two-message frame with a bad / good FCS (the order waits for the verdict, then is dropped / leaves). T11: latency probe, prints the `[LAT]` table | ~20 s |
 | `replay` | whole chip, 400 events of the SW's market data, book vs a Python model | ~20 s |
-| `integration_crv` | whole chip, **random** traffic, error frames, every egress frame decoded | ~20 s |
-| `board_mirror` | whole chip **as built** (no parameter overrides), fed exactly what the SW sends, decoded with the SW's own code | ~3 min |
+| `integration_crv` | whole chip, **random** traffic, error frames, every egress frame decoded; checks B1–B4: no order from a bad frame reaches the TX generator | ~20 s |
+| `board_mirror` | whole chip **as built** (no parameter overrides), fed exactly what the SW sends, decoded with the SW's own code; 28 orders in the golden file. It also waits out the alpha cooldown within the software's real gap | several minutes |
 
 The chip-level benches except `board_mirror` set `SIM_FAST_TIMERS` on
 `commontrader_top`, which shrinks the 5 ms / 10 ms / 1 ms reset timers to
@@ -60,7 +60,7 @@ real timers.
 |---|---|---|
 | `order_book_crv` | `+SEED` (`0xC0FFEE01`), `+NTXN` (2000) | seed, transactions |
 | `integration_crv` | `+SEED` (`0xBEEF0001`), `+NPKT_A` (80), `+NPKT_B` (20), `+NPKT_C` (30), `+ERR_PCT` (20) | seed, packets per phase (A mixed, B min gap, C order burst), % error frames |
-| | `+REPLACE_PCT` (0), `+STALE_REFS` (0) | turn on traffic that fails today (TODO.md items 0, 1) |
+| | `+REPLACE_PCT` (10), `+STALE_REFS` (1), `+SHARED_PCT` (20) | % Replace messages; 1 = also target orders whose level left the book (the book counts a `reduce_miss_count`); % of Adds that join an existing price |
 | `replay` | `+FRAMES`, `+LENS`, `+TOB` | stimulus files (default `sim/replay_*.hex`) |
 | `board_mirror` | `+FRAMES`, `+LENS`, `+GAPS`, `+GOLDEN`, `+CAPTURE` | stimulus, expected orders, capture file |
 
@@ -111,8 +111,9 @@ g++ isn't in Git Bash, so on Windows the tools build in WSL (pick a distro that
 has g++). When the chip's output changes on purpose (strategy, risk limits, TX
 format, or the SW protocol), the bench fails its golden check: confirm the new
 orders are right, run `golden`, rerun. The bench caps the SW's multi-second
-gaps at 50 µs but waits while the token bucket is empty, so it accepts the same
-orders the board would.
+gaps at 50 µs but keeps waiting, within the software's real gap, while the token
+bucket is empty or an alpha cooldown is running, so it accepts the same orders
+the board would.
 
 ## Writing a new bench
 
@@ -141,10 +142,11 @@ that module is checked in every bench that lists the file. The RTL and
 | Checker | Checks |
 |---|---|
 | `cdc_fifo` | no write when full, no read when empty, Gray pointers move 1 bit |
-| `rx_mac_core` | `rx_error` one cycle, right after `tlast`; `tvalid` only while streaming |
-| `cut_through_parser` | ≥ 21 cycles between messages; resolver idle at each; `parser_error` 2 cycles after `tlast` |
-| `order_book_array` | updates only in IDLE (fires on TODO.md item 0); `book_busy` ≤ 8 cycles; `tob_updated` only after STORE |
-| `pre_trade_risk_gateway` | output 5 cycles after input, same data; bucket ≤ `RATE_TOKENS` |
+| `rx_mac_core` | bad-frame bit (`tuser`) only on a `tlast` beat; `tvalid` only while streaming; `tlast` only with `tvalid` |
+| `cut_through_parser` | ≥ 21 cycles between messages; resolver idle at each; output holds until `tready`; no `msg_done` while the output register is full; `frame_good`/`frame_bad` never together, only after `frame_open`, never while an update is in the output register; `frame_open` never rises with a verdict pending |
+| `order_book_array` | tvalid and tdata hold until tready; a rejected REDUCE never pulses `tob_updated`; `book_busy` ≤ 8 cycles; `tob_updated` only after STORE |
+| `alpha_engine_core` | an order appears exactly `FS7_BUDGET` (4) cycles after the trigger, never without one; order valid for one cycle |
+| `pre_trade_risk_gateway` | output holds until `tready`; queue pointers in order, ≤ 8 entries; no output once the kill switch is latched; bucket ≤ `RATE_TOKENS` |
 | `outbound_tx_generator` | `tready` low during a frame; one 77-byte frame per trade, one `tlast` |
 | `clk_rst_gen` | RX reset releases after core reset; each releases on its own clock edge |
 
@@ -177,7 +179,7 @@ The scripts above are faster for pass/fail. For the Vivado GUI, with the project
 open, in the Tcl console (keep the braces: the path has a space):
 
 ```tcl
-source {<repo>/vivado/create_sim_sets.tcl}   ;# once: one simulation set per bench
+source {<repo>/vivado/create_sim_sets.tcl}   ;# one set per bench; deletes and recreates them, re-run after adding a testbench file
 source {<repo>/vivado/run_bench.tcl}         ;# each session
 run_bench sim_order_book_crv {SEED=42}       ;# run to $finish with plusargs
 run_all_bench                                ;# every bench, pass/fail table

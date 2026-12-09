@@ -112,6 +112,21 @@ module clk_rst_gen_tb;
     n_phy_req_rise++;
     if (core_rst_n !== 1'b1) n_phy_req_early++;
   end
+  // Each reset output must be released on an edge of its own clock, never
+  // asynchronously. Count the releases that land off the clock edge.
+  realtime t_core_clk_edge = -1.0, t_rx_clk_edge = -1.0;
+  int n_rel_off_edge = 0, n_rel_seen = 0;
+  always @(posedge core_clk)    t_core_clk_edge = $realtime;
+  always @(posedge rgmii_rx_clk) t_rx_clk_edge  = $realtime;
+  always @(posedge core_rst_n) begin
+    n_rel_seen++;
+    if ($realtime != t_core_clk_edge) n_rel_off_edge++;
+  end
+  always @(posedge phy_rst_n) begin
+    n_rel_seen++;
+    if ($realtime != t_rx_clk_edge) n_rel_off_edge++;
+  end
+
   // Bring-up after the RX clock (re)started at t_clk_start:
   //   MMCM released CLK_STABLE later, then lock, core_rst_n, phy_rst_n in order.
   task automatic check_bringup(input string label, input realtime t_ref);
@@ -278,6 +293,9 @@ module clk_rst_gen_tb;
     check("ALL phy_rst_n request only released after core_rst_n (every bring-up)",
           n_phy_req_rise == 6 && n_phy_req_early == 0,   // P, T1, T2c, T3, T4, T5
           $sformatf("(%0d releases, %0d early)", n_phy_req_rise, n_phy_req_early));
+    check("Every reset release is on its own clock edge",
+          n_rel_seen == 12 && n_rel_off_edge == 0,   // core and phy, six bring-ups
+          $sformatf("(%0d releases, %0d off the edge)", n_rel_seen, n_rel_off_edge));
     //------------------------------------------------------------------------
     $display("\n==============================================================");
     $display("  clk_rst_gen_tb : %0d checks, %0d failures", checks, errors);

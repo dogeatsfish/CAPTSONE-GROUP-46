@@ -174,7 +174,7 @@ Total trades > 0? --no--> frames go to the wrong MAC (DST_MAC) or firewall block
 | `packet N FAILED to send` | no route / ARP entry | step 1 |
 | tcpdump shows board frames, zero trades | `DST_MAC` ≠ your card's MAC, or firewall | step 0; Windows firewall rule |
 | worked, then cable bumped, now silent | link flap | wait for LED1, redo step 1; if LED1 stays off, press RESET (F15), then reflash |
-| `rx_error` on every frame (ILA) | RX timing margin | rebuild with `RX_IDELAY_TAPS` 11 ([TODO.md](../TODO.md) item 7) |
+| `frame_bad` on every frame (ILA) | RX timing margin | sweep `RX_IDELAY_TAPS` around 11 ([TODO.md](../TODO.md) item 2) |
 | WSL: single `eth0` on `172.x` | still NAT mode | step 0, `.wslconfig`, `wsl --shutdown` |
 | WSL: silent after reboot | WSL ARP entry doesn't persist | rerun `sudo ./setup/net_setup.sh` |
 | browser on 192.168.0.1 hangs | the board doesn't speak HTTP | expected |
@@ -182,7 +182,7 @@ Total trades > 0? --no--> frames go to the wrong MAC (DST_MAC) or firewall block
 **After a cable unplug** the board should recover by itself: a watchdog on the
 200 MHz board clock resets the chip and restarts the clock once the link is
 back at 1 Gb/s (a few ms). Your OS still forgets the IP and ARP entry, so redo
-step 1. Board recovery is tested in simulation only so far ([TODO.md](../TODO.md) item 6).
+step 1. Board recovery is tested in simulation only so far.
 
 **Which MAC is the loaded bitstream sending to?** Read the destination MAC in
 the `tcpdump -e` output. That's authoritative; the RTL source may not match

@@ -5,30 +5,30 @@
 // Evaluates six risk conditions IN PARALLEL and suppresses any trade that fails
 // one. Protects the system from flawed user logic.
 //
-// 5-cycle latency: m_axis_tx_tvalid is high 5 cycles after the cycle in which
-// s_axis_order_tvalid was presented (4-deep tvalid/data shift register plus the
-// output register). The fast checks are delayed to align with the slower
-// max-value (DSP) check, then the flags are OR-reduced.
+// Pipeline: the four checks run in 4 stages. An order that passes at stage [3]
+// is pushed into an 8-entry queue on the 5th edge. A registered output stage
+// takes it from the queue one cycle later, so m_axis_tx_tvalid is high 6 cycles
+// after s_axis_order_tvalid when no frame is open and the TX generator is ready.
+// tvalid/tdata/tuser then hold until m_axis_tx_tready.
 //
-// CRC / corrupt-frame drop (viol_crc)
-//   The parser forwards book updates optimistically (cut-through), so by the time
-//   a frame is known to be bad the update has already left the parser. Two pulses
-//   report that: rx_error (RX MAC, bad Ethernet FCS, already synchronised into the
-//   core domain) and parser_error (parser, bad UDP checksum). Either one loads a
-//   down-counter with CORRUPT_DROP_CYCLES. An order whose s_axis_order_tvalid is
-//   presented in the same cycle as a pulse, or while the counter is non-zero
-//   (i.e. up to CORRUPT_DROP_CYCLES cycles after the pulse), is dropped. The
-//   error pulses reach the gateway before the corrupted frame's order does: the
-//   integration bench (T9/T9b) measures the order arriving about 20 cycles after
-//   rx_error / parser_error, so the default of 64 leaves margin. corrupt_drop_count
-//   (32 bit, internal, no port) counts the orders dropped this way.
-//
-//   KNOWN LIMITATION: the window only catches orders that arrive AFTER the error
-//   pulse. If one Ethernet frame carries several ITCH messages, orders from
-//   messages processed before the frame's CRC is known can already be out, and
-//   the order book has absorbed the corrupted data regardless of what this
-//   gateway does. The SW sends one message per datagram, so this does not occur
-//   in the current system.
+// Order queue
+//   The parser forwards book updates before the frame's checksum is known, so an
+//   order can be born from a frame that turns out bad. The queue holds such
+//   orders back until the parser gives its verdict:
+//     frame_open  an accepted RX frame is in flight: new orders are HELD
+//     frame_good  1-cycle pulse: held orders (and one pushed this cycle) leave
+//     frame_bad   1-cycle pulse: held orders (and one pushed this cycle) are
+//                 dropped; a later order of the same frame is dropped too, until
+//                 the next frame_open (last_bad)
+//   An order pushed with no frame open and no bad verdict is confirmed at once.
+//   Pointers (4 bit, one wrap bit): rd_ptr (next to send) <= conf_ptr (end of the
+//   confirmed entries) <= wr_ptr (end of all entries).
+//   A full queue drops the new order and pulses queue_drop. Every dropped order
+//   refunds its rate-limit token. The refund count is registered and added to the
+//   bucket one cycle later, so no pointer subtract sits in front of the bucket
+//   adder. corrupt_drop_count (32 bit, internal, no port) counts the orders
+//   dropped for a bad frame.
+//   After the kill switch latches, the queue and the output register are cleared.
 //
 // Blacklist (viol_blacklist)
 //   BLACKLIST_N (0..8, default 0 = check disabled) entries of BLACKLIST are
@@ -44,12 +44,14 @@
 // until rst_n is asserted; releasing the input does not re-enable trading.
 //
 // Dropped orders refund their rate-limit token (refund_pulse) for every
-// violation except the rate limit itself, including the two checks above.
+// violation except the rate limit itself, plus the queue drops above.
 //
-// Timing: the per-order flags max_qty, crc and blacklist are OR-ed one stage
-// early into viol_order3 (aligned at [3]), so refund_pulse, the token-bucket
-// add and the egress violation OR have the same input count as before the
-// crc and blacklist checks were added.
+// Token bucket: every width follows
+// RATE_TOKENS. RATE_TOKENS must be at least 1 (checked at elaboration).
+//
+// Timing: the per-order flags max_qty and blacklist are OR-ed one stage early
+// into viol_order3 (aligned at [3]), so refund_pulse, the token-bucket add and
+// the egress violation OR keep a small input count.
 //
 // Future Optimizations will have streamed, serial data from Alpha Engine
 //==============================================================================
@@ -60,9 +62,7 @@ module pre_trade_risk_gateway
   parameter int MAX_QTY        = 32'd10_000,      // max shares per order
   parameter int MAX_ORDER_VAL  = 32'd1_000_000,   // max price*qty
   parameter int RATE_TOKENS    = 16,               // token bucket depth
-  parameter int RATE_PERIOD    = 225_000,         // 1 ms @ 225 MHz
-  parameter int CORRUPT_DROP_CYCLES = 64,         // orders dropped for this many
-                                                  // cycles after rx_error/parser_error
+  parameter int RATE_PERIOD    = ct_pkg::CORE_CLK_HZ / 1000,  // 1 ms
   parameter int BLACKLIST_N    = 0,               // active BLACKLIST entries (0..8)
   parameter logic [63:0] BLACKLIST [8] = '{default: 64'h0}  // ASCII tickers,
                                                   // packed like trade_t.ticker
@@ -77,18 +77,26 @@ module pre_trade_risk_gateway
   input  logic                 s_axis_order_tvalid,
 
   // --- Kill inputs ----------------------------------------------------------
-  input  logic                 rx_error,         // from RX MAC CRC checker
-                                                 // (1-2 cycle pulse, core domain)
-  input  logic                 parser_error,     // from parser UDP checksum check
-                                                 // (1-cycle pulse)
   input  logic                 hw_kill_switch,   // physical IO / SW register
+
+  // --- Frame verdict from the parser ----------------------------------------
+  input  logic                 frame_open,       // an accepted RX frame is in flight
+  input  logic                 frame_good,       // 1-cycle pulse: that frame was clean
+  input  logic                 frame_bad,        // 1-cycle pulse: that frame was corrupt
 
   // --- AXI4-Stream master to Outbound TX Generator --------------------------
   output logic [TRADE_W-1:0]   m_axis_tx_tdata,  // trade_t, forwarded unchanged
   output logic                 m_axis_tx_tuser,
-  output logic                 m_axis_tx_tvalid  // high 5 cycles after input,
-                                                 // iff all checks pass
+  output logic                 m_axis_tx_tvalid, // holds until tready
+  input  logic                 m_axis_tx_tready, // TX generator can take an order
+
+  output logic                 queue_drop        // 1-cycle pulse: approved order
+                                                 // lost to a full queue
 );
+
+  initial begin
+    if (RATE_TOKENS < 1) $fatal(1, "pre_trade_risk_gateway: RATE_TOKENS must be >= 1");
+  end
 
   //--------------------------------------------------------------------------
   // Input unpacking
@@ -105,56 +113,16 @@ module pre_trade_risk_gateway
   logic [3:1] viol_blacklist;   // 2 stages (compare, OR) + 2 delay: ticker is restricted
   logic [3:0] viol_rate_limit;  // registered at [0], delayed to [3]: token bucket empty
   logic viol_kill_switch;       // registered, latched until reset: hw_kill_switch seen
-  logic [3:0] viol_crc;         // order arrived in the rx_error/parser_error window
 
   logic [3:0] tvalid;            // data-pipeline valid shift reg, declared here
                                   // (ahead of Data_Pipeline below) since the
                                   // rate limiter's refund_pulse reads tvalid[3]
 
-  // CRC drop: this is what makes the parser's optimistic cut-through forwarding
-  // safe. An order derived from a corrupt packet dies here (see the header).
+  logic [31:0] corrupt_drop_count;   // orders dropped for a bad frame
+  logic        viol_order3;          // [3] stage: viol_max_qty | viol_blacklist
+                                     // (see Timing above)
+
   // Blacklist: parameter-driven ticker compare (see the header).
-
-  // Corrupt-frame window
-  // corrupt_cnt counts the remaining window; corrupt_active mirrors
-  // (corrupt_cnt != 0) as a register so the per-order check is a 3-input OR.
-  localparam int CORRUPT_CNT_W = (CORRUPT_DROP_CYCLES < 2) ? 1 : $clog2(CORRUPT_DROP_CYCLES + 1);
-
-  logic                       corrupt_pulse;
-  logic [CORRUPT_CNT_W-1:0]   corrupt_cnt;
-  logic                       corrupt_active;
-  logic [31:0]                corrupt_drop_count;   // orders dropped as corrupt
-  logic                       viol_order3;          // [3] stage: viol_max_qty | viol_crc
-                                                    // | viol_blacklist (see Timing above)
-
-  assign corrupt_pulse = rx_error | parser_error;
-
-  always_ff @(posedge core_clk) begin: Corrupt_Window
-    if (~rst_n) begin
-      corrupt_cnt    <= '0;
-      corrupt_active <= 1'b0;
-    end else if (corrupt_pulse) begin
-      corrupt_cnt    <= CORRUPT_CNT_W'(CORRUPT_DROP_CYCLES);
-      corrupt_active <= (CORRUPT_DROP_CYCLES != 0);
-    end else if (corrupt_active) begin
-      corrupt_cnt    <= corrupt_cnt - 1'b1;
-      corrupt_active <= (corrupt_cnt != CORRUPT_CNT_W'(1));
-    end
-  end
-
-  always_ff @(posedge core_clk) begin: Corrupt_Check
-    if (~rst_n) begin
-      viol_crc <= '0;
-    end else begin
-      // Cycle 0: an order in the same cycle as a pulse, or inside the window.
-      viol_crc[0] <= corrupt_active | corrupt_pulse;
-      viol_crc[1] <= viol_crc[0];
-      viol_crc[2] <= viol_crc[1];
-      viol_crc[3] <= viol_crc[2];
-    end
-  end
-
-  // Blacklist
   // Stage 0: per-entry ticker equality (registered). Entries >= BLACKLIST_N are
   // tied to 0 at elaboration, so the default (BLACKLIST_N = 0) builds no logic.
   // BLACKLIST_N is clamped to the 8 available entries.
@@ -192,15 +160,7 @@ module pre_trade_risk_gateway
   // by refund_pulse and the egress OR (see Timing in the header).
   always_ff @(posedge core_clk) begin: Order_Flags_Or
     if (~rst_n) viol_order3 <= 1'b0;
-    else        viol_order3 <= viol_max_qty[2] | viol_crc[2] | viol_blacklist[2];
-  end
-
-  always_ff @(posedge core_clk) begin: Corrupt_Drop_Counter
-    if (~rst_n) begin
-      corrupt_drop_count <= '0;
-    end else if (tvalid[3] & viol_crc[3]) begin
-      corrupt_drop_count <= corrupt_drop_count + 32'd1;
-    end
+    else        viol_order3 <= viol_max_qty[2] | viol_blacklist[2];
   end
 
   // Max Quantity Check
@@ -224,20 +184,26 @@ module pre_trade_risk_gateway
   // No pipeline since it is not related to any one packet
   logic [$clog2(RATE_PERIOD)-1:0] cycle_cnt; 
   logic refill_pulse; 
-  logic [$clog2(RATE_TOKENS):0] token_bucket; 
+  localparam int TB_W = $clog2(RATE_TOKENS + 1);    // bucket holds 0..RATE_TOKENS
+  localparam int NB_W = $clog2(RATE_TOKENS + 12) + 1; // signed, -1 .. RATE_TOKENS+11
+  logic [TB_W-1:0] token_bucket;
   logic refund_pulse;
-  logic non_rate_limit_violation;  
-  
+  logic non_rate_limit_violation;
+  logic [3:0] refund_q;           // queue refunds, registered (see Order_Queue)
+
   // Refund a token on egress if trade is rejected
   assign non_rate_limit_violation = viol_order3 | viol_max_value | viol_kill_switch;
   assign refund_pulse = tvalid[3] & non_rate_limit_violation & ~viol_rate_limit[3];
-  
-  // Handle refill and refund collision
-  logic [1:0] tokens_to_add;
-  logic       tokens_to_sub; 
-  
-  assign tokens_to_add = refill_pulse + refund_pulse;
-  assign tokens_to_sub = s_axis_order_tvalid; 
+
+  // Handle refill and refund collision. The rate check sees the fast adds only;
+  // the queue refunds (up to 9) reach the bucket one cycle after the drop.
+  logic [1:0] tokens_fast;
+  logic [3:0] tokens_to_add;      // refill 1 + check refund 1 + queue refunds 9
+  logic       tokens_to_sub;
+
+  assign tokens_fast   = 2'(refill_pulse) + 2'(refund_pulse);
+  assign tokens_to_add = 4'(tokens_fast) + refund_q;
+  assign tokens_to_sub = s_axis_order_tvalid;
 
   always_ff @(posedge core_clk) begin: Rate_Limiter_Counter
     if (~rst_n) begin
@@ -258,26 +224,19 @@ module pre_trade_risk_gateway
       if (~rst_n) begin
           token_bucket <= RATE_TOKENS;
       end else begin
-          // TIMING (ROUND 11): next_bucket was declared `integer` -- a 32-BIT
-          // SIGNED intermediate for what is a 5-bit counter. Synthesis therefore
-          // built a 32-bit add/subtract AND 32-bit saturation compares, which is
-          // why this trivial token counter kept surfacing as a 4x CARRY4 cone
-          // (the -0.490 ns WNS self-loop token_bucket -> token_bucket/R, and the
-          // same cluster in runs 5 and 10). Sized to the real range instead:
-          //   token_bucket 0..RATE_TOKENS, + tokens_to_add (0..2),
-          //   - tokens_to_sub (0..1)  =>  -1 .. RATE_TOKENS+2
-          // which fits 7 bits signed. Arithmetic and saturation are unchanged.
-          automatic logic signed [6:0] next_bucket =
-                signed'({2'b00,     token_bucket})
-              + signed'({5'b00000,  tokens_to_add})
-              - signed'({6'b000000, tokens_to_sub});
+          // TIMING (ROUND 11): a 32-bit `integer` here built a long carry chain.
+          // Keep next_bucket only as wide as the real range (-1 .. RATE_TOKENS+11).
+          automatic logic signed [NB_W-1:0] next_bucket =
+                $signed(NB_W'(token_bucket))
+              + $signed(NB_W'(tokens_to_add))
+              - $signed(NB_W'(tokens_to_sub));
 
-          if (next_bucket > signed'(7'(RATE_TOKENS))) begin
-              token_bucket <= RATE_TOKENS;
+          if (next_bucket > $signed(NB_W'(RATE_TOKENS))) begin
+              token_bucket <= TB_W'(RATE_TOKENS);
           end else if (next_bucket < 0) begin
-              token_bucket <= 0;
+              token_bucket <= '0;
           end else begin
-              token_bucket <= next_bucket[4:0];
+              token_bucket <= TB_W'(next_bucket);
           end
        end
     end
@@ -286,30 +245,13 @@ module pre_trade_risk_gateway
       if (~rst_n) begin
         viol_rate_limit <= '0;
       end else begin
-        // '0 (context-sized) rather than a bare 0: the unsized literal is a
-        // 32-bit int, which widens the add into a 32-bit compare context for
-        // what is 5-bit + 2-bit arithmetic (same class of bug as next_bucket
-        // above, and this expression sits in the same token-bucket cone).
-        viol_rate_limit[0] <= s_axis_order_tvalid ? ((token_bucket + tokens_to_add) == '0)
-                                                  : 1'b0;
+        // Empty and nothing arriving this cycle (no add, so no wrap-around).
+        viol_rate_limit[0] <= s_axis_order_tvalid & (token_bucket == '0) & (tokens_fast == '0);
         viol_rate_limit[1] <= viol_rate_limit[0]; 
         viol_rate_limit[2] <= viol_rate_limit[1]; 
         viol_rate_limit[3] <= viol_rate_limit[2]; 
       end
     end
-
-//  always_ff @(posedge core_clk or negedge rst_n) begin: Token_Bucket
-//    if (~rst_n) begin
-//      token_bucket <= RATE_TOKENS; 
-//    end else if (m_axis_tx_tvalid && refill_pulse) begin
-//      token_bucket <= token_bucket; 
-//    end else if (m_axis_tx_tvalid) begin
-//      token_bucket <= (token_bucket > 0) ? token_bucket - 1 : token_bucket; 
-//    end else if (refill_pulse) begin
-//      token_bucket <= (token_bucket < RATE_TOKENS) ? token_bucket + 1 : token_bucket; 
-//    end
-//  end
-
 
   // Max Value Check 
 
@@ -380,33 +322,96 @@ module pre_trade_risk_gateway
 // Egress Generation 
 // -------------------------------------------------------------------------------------
 
-// All six checks: viol_order3 carries max_qty, crc and blacklist (each also
-// kept separately at [3] for debug and corrupt_drop_count).
+// All checks: viol_order3 carries max_qty and blacklist.
 logic violation;
 
 assign violation = viol_order3 | viol_max_value | viol_rate_limit[3] | viol_kill_switch;
 
-always_ff @(posedge core_clk) begin
-  if (~rst_n) begin
-    m_axis_tx_tvalid <= 0;
-    m_axis_tx_tdata  <= '0; 
-    m_axis_tx_tuser  <= 0; 
+// Order queue: 8 entries of plain flip-flops.
+//   rd_ptr <= conf_ptr <= wr_ptr (see the header). Entries from rd_ptr to
+//   conf_ptr may leave; entries from conf_ptr to wr_ptr wait for the verdict.
+trade_t q_trade [8];
+logic   q_user  [8];
+logic [3:0] rd_ptr, conf_ptr, wr_ptr;
+logic       last_bad;        // the last verdict was frame_bad (until the next frame_open)
+logic [3:0] bad_q;           // registered: orders dropped for a bad frame
+
+logic push;          // an approved order is at stage [3]
+logic q_full;        // 8 entries between rd_ptr and wr_ptr
+logic push_ok;       // push and room in the queue
+logic push_late;     // late order of a bad frame: dropped
+logic push_keep;     // stored in the queue
+logic push_conf;     // stored and confirmed at once (no frame open, nothing held)
+logic [3:0] flush_n; // entries a frame_bad would drop
+logic [3:0] wr_inc;
+logic [3:0] bad_next;
+
+assign push      = tvalid[3] & ~violation;
+assign q_full    = (wr_ptr[2:0] == rd_ptr[2:0]) & (wr_ptr[3] != rd_ptr[3]);
+assign push_ok   = push & ~q_full;
+assign push_late = push_ok & ~frame_open & last_bad;
+assign push_keep = push_ok & ~push_late & ~frame_bad;
+// If entries are still held for a pending verdict, a new order waits with them.
+assign push_conf = push_keep & ~frame_open & (conf_ptr == wr_ptr);
+assign flush_n   = wr_ptr - conf_ptr;
+assign wr_inc    = wr_ptr + 4'(push_keep);
+assign bad_next  = (frame_bad ? flush_n : 4'd0) + 4'(push_late | (push_ok & frame_bad));
+
+always_ff @(posedge core_clk) begin: Order_Queue
+  if (~rst_n || viol_kill_switch) begin
+    rd_ptr   <= '0;
+    conf_ptr <= '0;
+    wr_ptr   <= '0;
+    bad_q    <= '0;
+    refund_q <= '0;
+    queue_drop <= 1'b0;
+    // last_bad is only cleared by reset; after a kill nothing is pushed anyway
+    if (~rst_n) last_bad <= 1'b0;
   end else begin
-    if (tvalid[3]) begin
-      if (violation) begin
-        m_axis_tx_tvalid <= 0;
-        m_axis_tx_tdata  <= '0;
-        m_axis_tx_tuser  <= 0; 
-      end else begin
-        // Approved Trade
-        m_axis_tx_tvalid <= 1;
-        m_axis_tx_tdata  <= trade[3];
-        m_axis_tx_tuser  <= tuser[3];
-      end
+    if (push_keep) begin
+      q_trade[wr_ptr[2:0]] <= trade[3];
+      q_user [wr_ptr[2:0]] <= tuser[3];
+    end
+
+    wr_ptr <= frame_bad ? conf_ptr : wr_inc;
+    if (frame_good || push_conf) conf_ptr <= wr_inc;
+
+    if (frame_bad)       last_bad <= 1'b1;
+    else if (frame_good) last_bad <= 1'b0;
+    else if (frame_open) last_bad <= 1'b0;
+
+    // Drops: bad-frame drops and full-queue drops both refund a token.
+    queue_drop <= push & q_full;
+    bad_q      <= bad_next;
+    refund_q   <= bad_next + 4'(push & q_full);
+
+    // Output side: take the next confirmed entry when the register is free.
+    if (rd_ptr != conf_ptr && (~m_axis_tx_tvalid || m_axis_tx_tready))
+      rd_ptr <= rd_ptr + 4'd1;
+  end
+end
+
+always_ff @(posedge core_clk) begin: Corrupt_Drop_Counter
+  if (~rst_n) begin
+    corrupt_drop_count <= '0;
+  end else begin
+    corrupt_drop_count <= corrupt_drop_count + 32'(bad_q);
+  end
+end
+
+// Output register: holds until tready.
+always_ff @(posedge core_clk) begin: Output_Stage
+  if (~rst_n || viol_kill_switch) begin
+    m_axis_tx_tvalid <= 1'b0;
+    m_axis_tx_tdata  <= '0;
+    m_axis_tx_tuser  <= 1'b0;
+  end else if (~m_axis_tx_tvalid || m_axis_tx_tready) begin
+    if (rd_ptr != conf_ptr) begin
+      m_axis_tx_tvalid <= 1'b1;
+      m_axis_tx_tdata  <= q_trade[rd_ptr[2:0]];
+      m_axis_tx_tuser  <= q_user [rd_ptr[2:0]];
     end else begin
-      m_axis_tx_tvalid <= 0;
-      m_axis_tx_tdata  <= '0;
-      m_axis_tx_tuser  <= 0; 
+      m_axis_tx_tvalid <= 1'b0;
     end
   end
 end

@@ -32,7 +32,8 @@
 //   R6  every OUCH frame at the RGMII TX pins decodes cleanly: Ethernet, IPv4
 //       (including the header checksum), UDP, OUCH Enter Order fields and FCS
 //       (ct_tb_pkg::check_egress_frame), quantity 1..LOT_SIZE, UserRefNum
-//       strictly increasing, latency telemetry inside [LAT_MIN, LAT_MAX]
+//       strictly increasing, latency telemetry inside [LAT_MIN, LAT_MAX plus
+//       the longest frame's wire time] (orders wait for the frame verdict)
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -173,6 +174,12 @@ module commontrader_replay_tb
   int unsigned frame_defects = 0;
   int unsigned last_userref  = 0;
 
+  // The Risk Gateway holds an order until its frame is judged good, and the
+  // telemetry latency counts from the parser's stamp, so it now includes the
+  // rest of the frame. Upper bound = the usual LAT_MAX plus the wire time of the
+  // longest frame (8 ns per byte, plus preamble and FCS). Set in main.
+  int lat_max_held = LAT_MAX;
+
   // Drain the monitor and check each frame. Called from the test process only.
   task automatic check_egress();
     egress_frame fr;
@@ -193,9 +200,9 @@ module commontrader_replay_tb
                                    o.userref, last_userref));
         last_userref = o.userref;
         checks++;
-        if (o.latency < LAT_MIN || o.latency > LAT_MAX)
+        if (o.latency < LAT_MIN || o.latency > lat_max_held)
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
-                                   o.latency, LAT_MIN, LAT_MAX));
+                                   o.latency, LAT_MIN, lat_max_held));
       end
       if (errs.size() != 0) begin
         errors++;
@@ -299,6 +306,16 @@ module commontrader_replay_tb
     $display(" CommonTrader market-data replay");
     $display("   frames = %0d, source = %s", n_frames, f_frames);
     $display("==============================================================");
+
+    begin
+      int max_len;
+      max_len = 0;
+      for (int i = 0; i < n_frames; i++)
+        if (int'(fr_lens[i]) > max_len) max_len = int'(fr_lens[i]);
+      lat_max_held = LAT_MAX + int'(real'(max_len + 24) * 8.0 / CORE_PERIOD_NS) + 1;
+      $display("   latency window = [%0d, %0d] ticks (longest frame %0d bytes)",
+               LAT_MIN, lat_max_held, max_len);
+    end
 
     if (n_frames == 0) begin
       $display("  [FAIL] no frames loaded -- run sim/csv_to_itch.py first");
