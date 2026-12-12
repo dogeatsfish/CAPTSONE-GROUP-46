@@ -1,17 +1,21 @@
 #==============================================================================
-# Bench manifest -- sourced by the runners, not executed directly.
+# Bench manifest -- read by sim/run_tb.py and create_sim_sets.tcl, not executed.
 #
 # ONE definition of what benches exist, what their top module is called, and
-# which filelist builds them. run_xsim.sh and run_all_tb.sh read this, so source
-# order and top names are defined in one place.
+# which filelist builds them. sim/run_tb.py and vivado/scripts/create_sim_sets.tcl
+# READ this file with regular expressions (bash does not source it any more), so
+# keep the formats: one [name]="top" line per bench inside BENCH_TOP=( ... ), and
+# plain names separated by white space in the other arrays.
 #
 # Adding a bench: drop a filelist in sim/filelists/<name>.f, add one line here,
 # and the runners pick it up. Nothing else to touch.
 #
 #   BENCH_TOP[<name>]  = top-level module name
 #   BENCH_ORDER        = execution order for the regression (units, then chip)
-#   BENCH_SLOW         = benches that take minutes, not seconds; run_all_tb.sh
+#   BENCH_SLOW         = benches that take minutes, not seconds; run_tb.py
 #                        --quick skips them (and says so in its summary)
+#   BENCH_CRV          = constrained-random benches (read +SEED); run_tb.py
+#                        --seeds sweeps these by default
 #==============================================================================
 
 declare -A BENCH_TOP=(
@@ -56,3 +60,6 @@ BENCH_ORDER=(
 BENCH_SLOW=(
   board_mirror
 )
+
+# Constrained-random benches: the seed sweep (run_tb.py --seeds) runs these.
+BENCH_CRV=( order_book_crv integration_crv )

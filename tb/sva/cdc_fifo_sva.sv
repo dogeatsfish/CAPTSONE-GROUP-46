@@ -10,7 +10,7 @@
 //   a_wgray_1bit   write Gray pointer changes by at most one bit per wr_clk
 //   a_rgray_1bit   read Gray pointer changes by at most one bit per rd_clk
 //
-// Failures print "[SVA-FAIL]"; run_all_tb.sh fails the bench on any of them.
+// Failures print "[SVA-FAIL]"; run_tb.py fails the bench on any of them.
 // xsim 2025.2 ignores `cover property`, so each condition is also counted in
 // a plain counter and printed as "[SVA-COVER] <scope> <name> <hits>" at the end
 // of the run (see sim/README.md, SVA section).
@@ -48,13 +48,22 @@ module cdc_fifo_sva #(
 
   // Covers: the FIFO filled up, ran empty after data, and both pointers moved.
   int unsigned c_full = 0, c_empty = 0, c_wgray_step = 0, c_rgray_step = 0;
+  // Registered copies instead of $past: xsim needs an explicit clock for $past
+  // outside a property, and Verilator rejects that form.
+  logic [ADDR_W:0] wgray_q, rgray_q;
+  logic            rd_empty_q;
+  always @(posedge wr_clk) wgray_q <= wgray;
+  always @(posedge rd_clk) begin
+    rgray_q    <= rgray;
+    rd_empty_q <= rd_empty;
+  end
   always @(posedge wr_clk) if (wr_rst_n) begin
-    if (wr_full)                                     c_full++;
-    if (wgray != $past(wgray, 1, 1, @(posedge wr_clk))) c_wgray_step++;
+    if (wr_full)            c_full++;
+    if (wgray != wgray_q)   c_wgray_step++;
   end
   always @(posedge rd_clk) if (rd_rst_n) begin
-    if (rd_empty && $past(!rd_empty, 1, 1, @(posedge rd_clk))) c_empty++;
-    if (rgray != $past(rgray, 1, 1, @(posedge rd_clk)))        c_rgray_step++;
+    if (rd_empty && !rd_empty_q) c_empty++;
+    if (rgray != rgray_q)        c_rgray_step++;
   end
   final begin
     $display("[SVA-COVER] %m c_full %0d", c_full);

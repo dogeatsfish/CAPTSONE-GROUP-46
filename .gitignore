@@ -26,6 +26,7 @@ vivado/capstone_g46/*
 
 # Simulation
 sim/obj*
+sim/build/
 sim/logs/
 sim/xsim_*
 sim/replay_*.hex

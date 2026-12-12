@@ -30,11 +30,12 @@ orders back. Students write the strategy (`rtl/alpha_engine/`).
 
 ## Quick start
 
-**Simulate the hardware** (needs Vivado 2025.2's xsim on `PATH`; there is no
-RTL CI, so run this before pushing RTL changes):
+**Simulate the hardware** (there is no RTL CI, so run this before pushing RTL
+changes; any terminal, Vivado 2025.2 installed; `--sim verilator` is the fast
+second simulator, see [`sim/README.md`](sim/README.md)):
 
 ```bash
-./sim/run_all_tb.sh
+python sim/run_tb.py
 ```
 
 **Build the bitstream:** [`vivado/README.md`](vivado/README.md).

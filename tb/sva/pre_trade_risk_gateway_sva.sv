@@ -60,12 +60,16 @@ module pre_trade_risk_gateway_sva
                 token_bucket, RATE_TOKENS);
 
   int unsigned c_order = 0, c_approved = 0, c_waiting = 0, c_refund = 0, c_bucket_empty = 0;
+  // Registered copy instead of $past: xsim needs an explicit clock for $past
+  // outside a property, and Verilator rejects that form.
+  logic [TB_W-1:0] token_bucket_q;
+  always @(posedge core_clk) token_bucket_q <= token_bucket;
   always @(posedge core_clk) if (rst_n) begin
     if (s_axis_order_tvalid) c_order++;
     if (m_axis_tx_tvalid)    c_approved++;
     if (m_axis_tx_tvalid && !m_axis_tx_tready) c_waiting++;   // cycles spent waiting for tready
     if (refund_pulse)        c_refund++;
-    if (token_bucket == '0 && $past(token_bucket, 1, 1, @(posedge core_clk)) != '0) c_bucket_empty++;
+    if (token_bucket == '0 && token_bucket_q != '0) c_bucket_empty++;
   end
   final begin
     $display("[SVA-COVER] %m c_order %0d", c_order);

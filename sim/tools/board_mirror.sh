@@ -20,12 +20,12 @@
 # Typical regeneration after an intended change (RTL behaviour, or the wire
 # protocol in sw/engine/network/src/protocol.cpp):
 #   ./sim/tools/board_mirror.sh stimulus      # only if the input side changed
-#   ./sim/run_all_tb.sh board_mirror          # M7 fails against the old golden
+#   python sim/run_tb.py board_mirror          # M7 fails against the old golden
 #   ./sim/tools/board_mirror.sh golden
-#   ./sim/run_all_tb.sh board_mirror          # passes
+#   python sim/run_tb.py board_mirror          # passes
 #
 # Both tools compile sw/engine/network/src/protocol.cpp in read-only; nothing
-# is written under sw/. Binaries go to $BUILD_DIR (default sim/obj_tools,
+# is written under sw/. Binaries go to $BUILD_DIR (default sim/build/tools,
 # gitignored). With g++ on PATH (Linux, macOS, WSL) it is used directly. From
 # Git Bash on Windows, which has no g++, the compile and the runs go through
 # WSL (`wsl.exe`, distro $WSL_DISTRO or the default one), which needs g++
@@ -36,9 +36,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
-BUILD_DIR="${BUILD_DIR:-sim/obj_tools}"
+BUILD_DIR="${BUILD_DIR:-sim/build/tools}"
 BIN="${BIN:-sw/data_pipeline/data/synthetic_mbo_stream.bin}"
-CAPTURE="${CAPTURE:-sim/xsim_board_mirror/board_mirror_capture.txt}"
+CAPTURE="${CAPTURE:-sim/build/xsim/board_mirror/board_mirror_capture.txt}"
 OUT_DIR="sim/board_mirror"
 GOLDEN="$OUT_DIR/golden.txt"
 

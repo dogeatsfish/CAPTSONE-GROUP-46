@@ -1,50 +1,95 @@
 # Simulation and Verification
 
-Every testbench runs on Vivado's **xsim** (Vivado 2025.2). Put its tools on
-`PATH` first, e.g. Git Bash on Windows:
-`export PATH="/c/AMDDesignTools/2025.2/Vivado/bin:$PATH"`.
+One script runs every testbench, on either of two simulators, from any
+terminal (PowerShell, cmd, Git Bash, WSL, Linux; use `python3` where `python`
+is not found):
 
 ```bash
-./sim/run_all_tb.sh                     # all 15 benches, about 11 minutes (6 of them board_mirror)
-./sim/run_all_tb.sh --quick             # skip the slow bench (board_mirror): about 5 minutes
-./sim/run_all_tb.sh --quick -j 2        # two benches at a time: about 4 minutes
-./sim/run_all_tb.sh parser order_book   # just these
-./sim/run_all_tb.sh +SEED=42            # pass a plusarg to every bench
-./sim/regression_crv.sh                 # both random benches, seeds 1..20, with coverage
-./sim/run_xsim.sh parser --gui          # build one bench, open the waveform viewer
+python sim/run_tb.py                      # all 15 benches on xsim, about 11 minutes
+python sim/run_tb.py --sim verilator      # all 15 on Verilator, about 1 minute (3 the first time)
+python sim/run_tb.py parser order_book    # just these
+python sim/run_tb.py --quick              # skip the slow bench (board_mirror)
+python sim/run_tb.py -j 2                 # two benches at a time
+python sim/run_tb.py +SEED=42             # pass a plusarg to every bench
+python sim/run_tb.py parser -v            # also print the simulator's output
+python sim/run_tb.py parser --gui         # xsim: build one bench, open the waveform viewer
+python sim/run_tb.py --seeds 1 20         # both random benches, seeds 1..20
+python sim/run_tb.py --synth integration  # xsim with the real Xilinx primitives
+python sim/run_tb.py --clean              # delete everything generated (sim/build)
+python sim/run_tb.py --list               # bench names
 ```
+
+Every option works with `--sim verilator` except `--gui` and `--synth`.
 
 A bench **passes** when its last line says `N checks, 0 failures` and its log
 has no `[SVA-FAIL]`. No summary line counts as a failure, so a bench that
-silently stops checking can't look green. Logs: `sim/logs/xsim/<bench>.log`.
-The summary table shows the seconds each bench took.
+silently stops checking can't look green. Logs:
+`sim/build/logs/<simulator>/<bench>.log`. The summary table shows the seconds
+each bench took.
 
-- `--quick` is for everyday edits. Its last line says it was not a full
-  regression; run the full set before a commit that touches `rtl/` or `tb/`.
-- `-j N` runs N benches at once (at most 4). Each bench is several simulator
-  processes. On an 8 GB laptop stay at `-j 2`: it saves about a minute (230 s
-  against 293 s) and the simulators take about 0.45 GB. More than 2 has not
-  been tried.
-- Slow benches are listed in `BENCH_SLOW` in `sim/benches.sh`.
+## Two simulators
 
-All times here are from a 4-core / 8-thread laptop (i5-1035G7, 8 GB) with
-nothing else running. About 15 s of every bench is xsim compiling the design.
+| | xsim (Vivado 2025.2) | Verilator (5.054 or newer) |
+|---|---|---|
+| Use it for | the reference run before a commit that touches `rtl/` or `tb/`; waveforms; `--synth`; merged coverage reports | everyday edits: same benches, same checks, much faster |
+| Full run | about 11 min (6 of them `board_mirror`) | about 50 s; 3 to 6 min the first time, when everything compiles |
+| Rebuilds | everything, every run (about 15 s per bench) | only what changed; with no source change nothing |
+| Runs benches in parallel | only with `-j N`; on an 8 GB laptop stay at `-j 2` | by default (up to 4); `-j N` overrides |
+| Found how | on `PATH`, in `XILINX_VIVADO`, or in the usual install folders | on Windows the script re-runs itself inside WSL |
+
+Both must pass. The 13 directed benches give the same check counts on both.
+The two random benches draw different random numbers on each simulator, so
+their counts differ; each passes on its own checks and coverage.
+
+What is different on Verilator:
+
+- It has no unknown (X) value. `clk_rst_gen` has two reset flops without an
+  initial value, so that bench runs with `+verilator+rand+reset+1` (set in
+  `VERILATOR_EXTRA_ARGS` in the script).
+- `randomize()` is solved by an external program. The script uses `dv-solve`
+  when it finds it (a few seconds per random bench) and otherwise Verilator's
+  default, z3 (minutes).
+- A seed sweep prints coverage per seed but no merged report; xsim's `xcrg`
+  does that.
+
+### Verilator setup (once)
+
+On Windows it lives in WSL (Ubuntu 24.04; `apt`'s Verilator is too old). The
+build takes about 15 minutes; keep the WSL window open until it is done.
+
+```bash
+sudo apt install git make autoconf g++ flex bison help2man perl python3 python3-venv ccache libfl2 libfl-dev zlib1g-dev z3
+git clone https://github.com/verilator/verilator ~/verilator-src
+cd ~/verilator-src && git checkout v5.054
+autoconf && ./configure --prefix=$HOME/verilator-5.054 && make -j2 && make install
+python3 -m venv ~/z3venv && ~/z3venv/bin/pip install dv-solve
+```
+
+The script looks for Verilator in `VERILATOR`, on `PATH`, then in
+`~/verilator-*/bin`, and for the solver in `VERILATOR_SOLVER`, on `PATH`, then
+in `~/z3venv/bin`. With several WSL distros it picks the first one that has
+Verilator; `WSL_DISTRO` forces one. WSL gets half the PC's memory by default;
+`C:\Users\<you>\.wslconfig` raises it.
 
 ## How it fits together
 
 ```
-sim/benches.sh              bench name -> top module, and the run order
+sim/benches.sh              bench name -> top module, run order, slow and random benches
 sim/filelists/<bench>.f     source files for that bench, in compile order
         \                          /
-         sim/run_xsim.sh <bench>        xvlog -> xelab -> xsim in sim/xsim_<bench>/
-                 |
-         sim/run_all_tb.sh              runs the benches (one by one, or -j N at once),
-                                        reads each summary line, counts [SVA-FAIL],
-                                        exits 1 on any failure
+         sim/run_tb.py                  builds and runs each bench in its own folder,
+                 |                      reads the summary line, counts [SVA-FAIL],
+                 |                      exits 1 on any failure
+         sim/build/                     everything generated (gitignored)
+             xsim/<bench>/  verilator/<bench>/  logs/  replay/  tools/  crv/
 ```
 
-Everything the scripts write is gitignored (`sim/xsim_*`, `sim/logs`,
-`sim/obj_tools`). `sim/clean.sh` deletes it; you never need it to pick up edits.
+`sim/board_mirror/` is checked in: the software's market data as frames, and
+the expected orders (see Stimulus generators). `sim/benches.sh` is a list, not
+a script to run; the Vivado Tcl helpers read it too.
+
+Times below are xsim, from a 4-core / 8-thread laptop (i5-1035G7, 8 GB) with
+nothing else running.
 
 ## The benches
 
@@ -87,16 +132,16 @@ real timers.
 
 **Real Xilinx primitives.** Every bench normally runs behavioural stand-ins
 for IDDR, IDELAYE2, ODDR and the MMCM (the `ifdef SYNTHESIS` branches).
-`SYNTH=1` builds against Vivado's own simulation models instead, with the
+`--synth` (or `SYNTH=1` in the environment) builds against Vivado's own simulation models instead, with the
 real timers and a core clock made from the RX clock. Run it before a board
 test or after touching a clock or pin block:
 
 ```bash
-SYNTH=1 ./sim/run_all_tb.sh integration board_mirror
+python sim/run_tb.py --synth integration board_mirror
 ```
 
 The two took about 20 minutes on 2026-12-09 (Vivado was running beside them),
-with the same check counts and the same 28-order golden as without `SYNTH`.
+with the same check counts and the same 28-order golden as without it. xsim only.
 
 ## Plusargs
 
@@ -105,27 +150,28 @@ with the same check counts and the same 28-order golden as without `SYNTH`.
 | `order_book_crv` | `+SEED` (`0xC0FFEE01`), `+NTXN` (2000) | seed, transactions |
 | `integration_crv` | `+SEED` (`0xBEEF0001`), `+NPKT_A` (80), `+NPKT_B` (20), `+NPKT_C` (30), `+ERR_PCT` (20) | seed, packets per phase (A mixed, B min gap, C order burst), % error frames |
 | | `+REPLACE_PCT` (10), `+STALE_REFS` (1), `+SHARED_PCT` (20) | % Replace messages; 1 = also target orders whose level left the book (the book counts a `reduce_miss_count`); % of Adds that join an existing price |
-| `replay` | `+FRAMES`, `+LENS`, `+TOB` | stimulus files (default `sim/replay_*.hex`) |
+| `replay` | `+FRAMES`, `+LENS`, `+TOB` | stimulus files (default `sim/build/replay/replay_*.hex`) |
 | `board_mirror` | `+FRAMES`, `+LENS`, `+GAPS`, `+GOLDEN`, `+CAPTURE` | stimulus, expected orders, capture file |
 
 Random benches print their seed first, so a failing log tells you how to rerun:
 
 ```bash
-./sim/run_all_tb.sh order_book_crv +SEED=3237998081       # reproduce one seed
-for s in 1 42 777; do ./sim/run_all_tb.sh -q order_book_crv +SEED=$s || break; done
-./sim/regression_crv.sh --seeds 1 100                     # doesn't stop at the first failure
+python sim/run_tb.py order_book_crv +SEED=3237998081     # reproduce one seed
+python sim/run_tb.py --seeds 1 100                       # doesn't stop at the first failure
+python sim/run_tb.py --sim verilator --seeds 1 100       # the same in seconds
 ```
 
-`regression_crv.sh` builds each bench once, reruns it per seed, and merges the
-coverage databases (`sim/xsim_regression_<bench>/xcrg_report/`); it lists any
-coverage bin no seed reached.
+`--seeds` builds each bench once and reruns it per seed. On xsim it also
+merges the coverage databases (`sim/build/crv/xsim/<bench>/xcrg_report/`) and
+lists any coverage bin no seed reached. A seed means a different random
+stream on each simulator, so reproduce a failure on the simulator that found it.
 
 ## Stimulus generators
 
 **`replay`: `sim/csv_to_itch.py`** turns the SW's market-data CSV
 (`sw/data_pipeline/data/synthetic_mbo_stream.csv`) into Ethernet frames and runs
 a reference order book alongside, so the bench knows the expected top of book.
-`run_all_tb.sh` regenerates `sim/replay_*.hex` (gitignored) before each run.
+`run_tb.py` regenerates `sim/build/replay/replay_*.hex` before each run.
 
 ```
 CSV row  A -> ITCH Add,  X -> ITCH Cancel     price x 10^4, order_id % 5 -> Stock Locate
@@ -166,12 +212,15 @@ the board would.
 2. `sim/filelists/<bench>.f`: sources in compile order, then the
    `tb/sva/<module>_sva.sv` of each RTL module it includes, then the testbench last.
 3. One line in `BENCH_TOP` and one in `BENCH_ORDER` in `sim/benches.sh`.
+4. Run it on both simulators.
 
 ## Random stimulus and coverage
 
 `order_book_crv` and `integration_crv` use SystemVerilog classes (`rand`,
 `constraint`, `randomize()`) and covergroups, and fail if a required bin is
-empty. Shared code is in `tb/common/`: `ct_tb_pkg.sv` (reference book, CRC,
+empty. Both end with a top-up: bins that depend on a rare situation
+(`order_book_crv`: every message type at every book depth) are built on
+purpose if the random run missed them, so they don't depend on the seed. Shared code is in `tb/common/`: `ct_tb_pkg.sv` (reference book, CRC,
 `check_egress_frame()`, which decodes one OUCH frame at the pins) and
 `rgmii_tx_monitor.sv` (captures frames at the TX pins). The reference book is
 written independently of the RTL (sorted list, find/insert/delete), so a bug in
@@ -212,14 +261,20 @@ so each checker counts its conditions and prints `[SVA-COVER] <instance> <name>
   rebuild with `push_back`.
 - `get_inst_coverage(covered, total)` crashes the kernel; use the no-argument form.
 - `repeat (int'(mem[i]))` segfaults xelab; assign to an `int` first.
-- `default disable iff` is unsupported; `$past` outside a property needs an
-  explicit clock: `$past(x, 1, 1, @(posedge clk))`.
+- `default disable iff` is unsupported.
+- `$past` works inside a property with a literal count (`$past(x)`,
+  `$past(x, 2)`). Elsewhere use a registered copy of the signal: outside a
+  property xsim needs an explicit clock argument, which Verilator rejects,
+  and with a parameter as the count xsim fails to elaborate.
+- A function call written directly as a task argument inside a loop
+  (`while (..) send(a, free_price(a));`) never left the loop. Assign the
+  result to a variable first.
 - `-testplusarg NAME=value` on the xsim command line breaks on the `=`;
-  `run_xsim.sh` passes plusargs through a `-f` file instead.
+  `run_tb.py` passes plusargs through a `-f` file instead.
 
 ## Vivado GUI (waveforms in the IDE)
 
-The scripts above are faster for pass/fail. For the Vivado GUI, with the project
+`run_tb.py` is faster for pass/fail. For the Vivado GUI, with the project
 open, in the Tcl console (keep the braces: the path has a space):
 
 ```tcl

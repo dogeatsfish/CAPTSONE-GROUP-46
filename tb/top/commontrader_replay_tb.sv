@@ -51,9 +51,9 @@ module commontrader_replay_tb
   localparam int MAX_BYTES  = 8388608;
   localparam int MAX_FRAMES = 16384;
 
-  string f_frames = "sim/replay_frames.hex";
-  string f_lens   = "sim/replay_lens.hex";
-  string f_tob    = "sim/replay_tob.hex";
+  string f_frames = "sim/build/replay/replay_frames.hex";
+  string f_lens   = "sim/build/replay/replay_lens.hex";
+  string f_tob    = "sim/build/replay/replay_tob.hex";
 
   logic [7:0]   fr_bytes [0:MAX_BYTES-1];
   logic [15:0]  fr_lens  [0:MAX_FRAMES-1];

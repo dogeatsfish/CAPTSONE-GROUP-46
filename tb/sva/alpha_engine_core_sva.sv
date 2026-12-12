@@ -23,9 +23,14 @@ module alpha_engine_core_sva #(
 
   default clocking cb @(posedge core_clk); endclocking
 
+  // sel_valid delayed by FS7_BUDGET cycles. A shift register is used instead of
+  // $past(sel_valid, FS7_BUDGET): xsim 2025.2 reports a tick count of 0
+  // for this call and refuses to elaborate.
+  logic [FS7_BUDGET-1:0] sel_hist;
+  always @(posedge core_clk) sel_hist <= {sel_hist, sel_valid};
+
   a_fs7_latency: assert property (disable iff (!core_rst_n)
-      m_axis_order_tvalid |->
-        $past(sel_valid, FS7_BUDGET, 1'b1, @(posedge core_clk)))
+      m_axis_order_tvalid |-> sel_hist[FS7_BUDGET-1])
     else $error("[SVA-FAIL] alpha_engine_core.a_fs7_latency: order without sel_valid %0d cycles earlier",
                 FS7_BUDGET);
 

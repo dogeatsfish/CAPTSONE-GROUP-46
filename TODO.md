@@ -14,8 +14,8 @@ title.
 
 | # | Item | Area | Owner |
 |---|---|---|---|
-| 1 | [RGMII timing margin](#1-rgmii-timing-margin) | HW timing | HW |
-| 2 | [Code coverage, lint and tool warnings](#2-code-coverage-lint-and-tool-warnings) | HW test | Victor |
+| 1 | [RGMII timing margin](#1-rgmii-timing-margin) | HW timing | Victor |
+| 2 | [Code coverage and tool warnings](#2-code-coverage-and-tool-warnings) | HW test | Victor |
 | 3 | [Mutation testing](#3-mutation-testing) | HW test | Victor |
 | 4 | [Latency measurement on the board](#4-latency-measurement-on-the-board) | HW test | Victor |
 | 5 | [Bigger order book and engine](#5-bigger-order-book-and-engine) | HW feature | Victor |
@@ -76,12 +76,10 @@ These look like bugs but are **by design**:
   `rx_bad_frame_count`, the TX path) and in what order.
 - **Check:** under traffic the LED stays dark and the host receives the
   board's orders without CRC errors.
-- **Owner:** HW.
+- **Owner:** Victor.
 
-### 2. Code coverage, lint and tool warnings
-- **Problem:** two checks the tools can already do are not being used. (Lint
-  is done: `vivado/scripts/run_lint.tcl`, every message explained in
-  `vivado/README.md`, section 4.)
+### 2. Code coverage and tool warnings
+- **Problem:** two checks the tools can already do are not being used.
   - Code coverage: the benches report which scenarios ran, not which RTL
     lines and branches were never executed.
   - Warnings: nobody has gone through what Vivado reports. The 2026-12-08
@@ -113,7 +111,7 @@ These look like bugs but are **by design**:
     are chosen, what tools exist, when they run, what counts as enough) and
     how far a project this size should take it.
   - Then a script and a mutant list in `sim/`, run on demand and before a
-    release, never from `run_all_tb.sh`.
+    release, never from `run_tb.py`.
 - **Check:** every mutant in the list is caught by its bench's own checks; a
   mutant whose line no longer exists is reported, not skipped.
 - **Owner:** Victor.
@@ -211,7 +209,7 @@ These look like bugs but are **by design**:
     layout for checks and summaries.
   Keep every `max_fanout` attribute and register stage: they are there for
   timing, even where the comment explaining them goes.
-- **Check:** `./sim/run_all_tb.sh` passes with identical check counts before
+- **Check:** `python sim/run_tb.py` passes with identical check counts before
   and after each commit, and a build still meets timing.
 - **Owner:** HW.
 

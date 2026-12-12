@@ -53,9 +53,13 @@ module order_book_array_sva
   end
 
   int unsigned c_update = 0, c_busy = 0, c_tob_updated = 0;
+  // Registered copy instead of $past: xsim needs an explicit clock for $past
+  // outside a property, and Verilator rejects that form.
+  logic [NUM_ASSETS-1:0] book_busy_q;
+  always @(posedge core_clk) book_busy_q <= book_busy;
   always @(posedge core_clk) if (core_rst_n && !core_rst_sync) begin
     if (s_axis_tvalid)  c_update++;
-    if (|(book_busy & ~$past(book_busy, 1, 1, @(posedge core_clk)))) c_busy++;
+    if (|(book_busy & ~book_busy_q)) c_busy++;
     if (|tob_updated)   c_tob_updated++;
   end
   final begin

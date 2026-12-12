@@ -3,7 +3,7 @@
 csv_to_itch.py -- turn the software team's MBO stream into wire-format Ethernet
 frames the hardware can parse, plus a reference top-of-book to check against.
 
-    python3 sim/csv_to_itch.py --events 500 --out sim/replay
+    python3 sim/csv_to_itch.py --events 500 --out sim/build/replay/replay
 
 Reads  : sw/data_pipeline/data/synthetic_mbo_stream.csv
 Writes : <out>_frames.hex   one byte per line, all frames concatenated
@@ -261,7 +261,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--csv", default="sw/data_pipeline/data/synthetic_mbo_stream.csv")
-    ap.add_argument("--out", default="sim/replay")
+    ap.add_argument("--out", default="sim/build/replay/replay")
     ap.add_argument("--events", type=int, default=500,
                     help="MBO events to convert (0 = all)")
     ap.add_argument("--per-frame", type=int, default=8,

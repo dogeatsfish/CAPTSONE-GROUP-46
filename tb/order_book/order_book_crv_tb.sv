@@ -33,7 +33,7 @@
 //   Seeding: +SEED seeds the main process, and both objects are created and
 //   seeded from it, so a run is reproducible from the seed it prints.
 //
-//   Reproduce a failure with:  ./sim/run_order_book_crv_tb.sh +SEED=12345
+//   Reproduce a failure with:  python sim/run_tb.py order_book_crv +SEED=12345
 //
 //------------------------------------------------------------------------------
 // STIMULUS CONSTRAINTS
@@ -272,6 +272,14 @@ module order_book_crv_tb
 
   cg_book cov = new();
 
+  // Which x_mt_depth bins were hit, kept in a plain array so the top-up below
+  // can see the gaps. Same bins as cp_mt and cp_depth; legal assets only.
+  bit mt_depth_hit [4][4];              // [message type][depth bin]
+
+  function automatic int depth_bin(input int d);
+    return (d == 0) ? 0 : (d <= 7) ? 1 : (d < NUM_LEVELS) ? 2 : 3;
+  endfunction
+
   //--------------------------------------------------------------------------
   // Checkers
   //--------------------------------------------------------------------------
@@ -470,7 +478,82 @@ module order_book_crv_tb
                      tob_updated, a));
 
     n_out[out]++;
+    mt_depth_hit[int'(mt)][depth_bin(depth)] = 1'b1;
     cov.sample(mt, side, a, depth, idx, out, gap, tob_changed);
+  endtask
+
+  //--------------------------------------------------------------------------
+  // Top-up. After the random loop, reach every x_mt_depth bin that is still
+  // empty (a random run may never send DELETE/RSVD into a full book, for
+  // example). For each missing {message type, depth bin}: take the book
+  // nearest to the bin, drain or fill it to the bin's depth, then send one
+  // message of that type. Every message goes through do_txn, so the reference
+  // model, the checks and the coverage sampling all see it.
+  //--------------------------------------------------------------------------
+  task automatic send_directed(input int a, input bit side, input msg_type_e mt,
+                               input logic [PRICE_W-1:0] price);
+    book_update_t none;
+    none = '0;
+    txn_id++;
+    do_txn(SYMBOL_W'(a), side, price, QTY_W'(1), mt, 0, 1'b0, 1'b0, none);
+  endtask
+
+  // First price tick that is not a live level of book {a, s}.
+  function automatic logic [PRICE_W-1:0] free_price(input int a, input bit s);
+    logic [PRICE_W-1:0] px;
+    for (int t = 0; t < PRICE_TICKS; t++) begin
+      px = PRICE_W'(PRICE_BASE + PRICE_STEP * t);
+      if (!rb[a][s].has(px)) return px;
+    end
+    return PRICE_W'(PRICE_BASE);
+  endfunction
+
+  task automatic topup();
+    int n_missing = 0, n_filled = 0;
+    for (int mi = 0; mi < 4; mi++)
+      for (int db = 0; db < 4; db++)
+        if (!mt_depth_hit[mi][db]) begin
+          int lo, hi, ba, bs, bd, d;
+          logic [PRICE_W-1:0] px;
+          n_missing++;
+          lo = (db == 0) ? 0 : (db == 1) ? 1 : (db == 2) ? 8 : NUM_LEVELS;
+          hi = (db == 0) ? 0 : (db == 1) ? 7 : (db == 2) ? NUM_LEVELS - 1 : NUM_LEVELS;
+          // Deepest book not above the bin; if every book is too deep, the
+          // shallowest one (it is drained below).
+          ba = 0; bs = 0; bd = -1;
+          for (int aa = 0; aa < NUM_ASSETS; aa++)
+            for (int ss = 0; ss < 2; ss++) begin
+              d = rb[aa][ss].depth();
+              if (d <= hi && d > bd) begin ba = aa; bs = ss; bd = d; end
+            end
+          if (bd < 0) begin
+            bd = rb[0][0].depth();
+            for (int aa = 0; aa < NUM_ASSETS; aa++)
+              for (int ss = 0; ss < 2; ss++)
+                if (rb[aa][ss].depth() < bd) begin ba = aa; bs = ss; bd = rb[aa][ss].depth(); end
+          end
+          // Drain: REDUCE the best level by its full quantity (removes it).
+          while (rb[ba][bs].depth() > hi) begin
+            lvl_t top;
+            top = rb[ba][bs].level(0);
+            txn_id++;
+            do_txn(SYMBOL_W'(ba), bit'(bs), top.px, top.qty, MSG_REDUCE, 0, 1'b0, 1'b0, '0);
+          end
+          // Fill: ADD new price levels until the book is at the bin's depth.
+          while (rb[ba][bs].depth() < lo && !mt_depth_hit[mi][db]) begin
+            px = free_price(ba, bit'(bs));
+            send_directed(ba, bit'(bs), MSG_ADD, px);
+          end
+          // The message itself. REDUCE of a live level when there is one.
+          if (!mt_depth_hit[mi][db]) begin
+            px = free_price(ba, bit'(bs));
+            if (mi == int'(MSG_REDUCE) && rb[ba][bs].depth() > 0) px = rb[ba][bs].level(0).px;
+            send_directed(ba, bit'(bs), msg_type_e'(mi), px);
+          end
+          if (mt_depth_hit[mi][db]) n_filled++;
+        end
+    $display("\n  top-up: %0d x_mt_depth bins still empty after the random run, %0d filled",
+             n_missing, n_filled);
   endtask
 
   //--------------------------------------------------------------------------
@@ -606,6 +689,8 @@ module order_book_crv_tb
       do_txn(cur.symbol_id, cur.side, cur.price, cur.quantity,
              msg_type_e'(cur.msg_type), cur_gap, presented, have_pend, pend);
     end
+
+    topup();
 
     repeat (4) @(negedge core_clk);
     checks++;

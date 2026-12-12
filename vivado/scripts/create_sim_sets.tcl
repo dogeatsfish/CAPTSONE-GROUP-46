@@ -15,7 +15,7 @@
 #
 #   Reads sim/benches.sh and sim/filelists/*.f directly instead of hardcoding
 #   the bench -> top -> tb-file mapping a second time, so it can't drift from
-#   what the shell runner (run_xsim.sh) already uses.
+#   what the Python runner (sim/run_tb.py) already uses.
 #
 #   Only manages filesets named sim_<bench>: each one is deleted and recreated
 #   from its file list, so re-run this whenever a testbench file is added.
@@ -42,7 +42,7 @@ proc read_lines {path} {
 }
 
 # Pull [bench]="top_module" pairs straight out of the BENCH_TOP array in
-# benches.sh -- the same associative array the bash runners source.
+# benches.sh -- the same associative array sim/run_tb.py also reads.
 set benches_sh [open [file join $repo_root sim benches.sh] r]
 set benches_text [read $benches_sh]
 close $benches_sh

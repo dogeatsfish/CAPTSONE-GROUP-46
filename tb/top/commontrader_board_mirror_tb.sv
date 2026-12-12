@@ -14,7 +14,8 @@
 // See sim/board_mirror/meta.txt for what is in the checked-in set.
 //
 // Output: every OUCH frame at the RGMII TX pins is decoded here and also
-// written to sim/xsim_board_mirror/board_mirror_capture.txt (one frame per line, prefixed
+// written to the simulator work dir (sim/build/<xsim|verilator>/board_mirror/board_mirror_capture.txt;
+// one frame per line, prefixed
 // with the index of the last ITCH frame sent before the OUCH frame started).
 // sim/tools/ouch_decode.cpp decodes that capture with the software's own
 // protocol::from_ouch(); its output, frozen, is sim/board_mirror/golden.txt.
@@ -86,7 +87,8 @@ module commontrader_board_mirror_tb
   string f_lens    = "sim/board_mirror/lens.hex";
   string f_gaps    = "sim/board_mirror/gaps.hex";
   string f_golden  = "sim/board_mirror/golden.txt";
-  // Relative to xsim's working directory, sim/xsim_board_mirror/.
+  // Relative to the simulator's working directory (sim/build/xsim/board_mirror/ or
+  // sim/build/verilator/board_mirror/; run_tb.py starts the simulator there).
   string f_capture = "board_mirror_capture.txt";
 
   logic [7:0]  fr_bytes [0:MAX_BYTES-1];

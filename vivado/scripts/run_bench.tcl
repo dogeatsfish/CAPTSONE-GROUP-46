@@ -31,13 +31,13 @@
 # constraint randomization only and will NOT change these benches' seed -- pass
 # SEED=<n> as a plusarg, not -sv_seed.
 #
-# On the replay bench: commontrader_replay_tb reads sim/replay_*.hex by a
+# On the replay bench: commontrader_replay_tb reads sim/build/replay/replay_*.hex by a
 # repo-relative path, but the project flow runs xsim from the deep run dir
 # (<proj>.sim/<simset>/behav/xsim), so that default can't resolve. run_bench
 # auto-supplies +FRAMES/+LENS/+TOB pointing back up to the repo's sim/ dir (a
 # spaceless relative path -- absolute paths would break on the space in the
 # ".../UW Programming/..." project location). Generate the fixtures first with
-#   python sim/csv_to_itch.py --events 400 --out sim/replay
+#   python sim/csv_to_itch.py --events 400 --out sim/build/replay/replay
 #==============================================================================
 
 proc run_bench {simset {plusargs {}} {runtime -all}} {
@@ -53,13 +53,13 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
     foreach pa $plusargs { if {[regexp {^\+?(FRAMES|LENS|TOB)=} $pa]} { set has 1 } }
     if {!$has} {
       set repo [file normalize "[get_property DIRECTORY [current_project]]/.."]
-      if {![file exists "$repo/sim/replay_frames.hex"]} {
-        puts "WARNING: $repo/sim/replay_frames.hex not found -- generate it first with:"
-        puts "         python sim/csv_to_itch.py --events 400 --out sim/replay"
+      if {![file exists "$repo/sim/build/replay/replay_frames.hex"]} {
+        puts "WARNING: $repo/sim/build/replay/replay_frames.hex not found -- generate it first with:"
+        puts "         python sim/csv_to_itch.py --events 400 --out sim/build/replay/replay"
       }
-      lappend plusargs FRAMES=../../../../../sim/replay_frames.hex \
-                       LENS=../../../../../sim/replay_lens.hex \
-                       TOB=../../../../../sim/replay_tob.hex
+      lappend plusargs FRAMES=../../../../../sim/build/replay/replay_frames.hex \
+                       LENS=../../../../../sim/build/replay/replay_lens.hex \
+                       TOB=../../../../../sim/build/replay/replay_tob.hex
     }
   }
 
@@ -85,7 +85,7 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
 }
 
 #------------------------------------------------------------------------------
-# run_all_bench ?plusargs? -- the project-flow equivalent of run_all_tb.sh:
+# run_all_bench ?plusargs? -- the project-flow equivalent of sim/run_tb.py:
 # run every sim_<bench> set to $finish, then print a pass/fail table keyed off
 # each bench's "<N> checks, <M> failures" line (parsed from its simulate.log).
 #
@@ -95,7 +95,7 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
 #
 # NOTE: this drives the full Project Manager flow (compile+elaborate+simulate)
 # for all 12 benches sequentially in the GUI -- correct, but slow and it churns
-# the simulation window. For a fast headless regression, ./sim/run_all_tb.sh
+# the simulation window. For a fast headless regression, python sim/run_tb.py
 # --sim xsim is the better tool; it exercises the same xsim on the same sources.
 #------------------------------------------------------------------------------
 proc run_all_bench {{plusargs {}}} {
