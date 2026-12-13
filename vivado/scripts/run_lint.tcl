@@ -5,7 +5,7 @@
 # any terminal:
 #   python vivado/scripts/run_lint.py
 # Or directly, from the repo root:
-#   vivado -mode batch -nojournal -log vivado/lint.log -source vivado/scripts/run_lint.tcl
+#   vivado -mode batch -nojournal -tempDir vivado/build/tmp -log vivado/build/lint.log -source vivado/scripts/run_lint.tcl
 #
 # With the project open, the same check from the Tcl console:
 #   synth_design -top commontrader_top -part xc7a200tfbg484-2 -lint

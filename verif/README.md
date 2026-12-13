@@ -22,8 +22,10 @@ python verif/run_tb.py parser -v            # also print the simulator's output
 python verif/run_tb.py parser --gui         # xsim: build one bench, open the waveform viewer
 python verif/run_tb.py --synth integration  # xsim with the real Xilinx primitives
 python verif/run_tb.py --sim verilator --coverage   # line, branch and SVA cover coverage of rtl/
-python verif/run_tb.py --clean              # delete everything generated (verif/build)
+python verif/run_tb.py --clean              # empty verif/build (--clean-all also deletes the WSL simulator caches)
 ```
+
+Everything generated goes to `verif/build/` (gitignored). `--clean` empties it and keeps `wsl_distro.txt` and the WSL caches. `--clean-all` also deletes the caches, so the next Verilator run rebuilds everything (minutes).
 
 Every option works with `--sim verilator` except `--gui` and `--synth`. `--coverage` works only with Verilator.
 
@@ -97,7 +99,7 @@ by default. `C:\Users\<you>\.wslconfig` raises it.
 
 ## How it fits together
 
-```
+```text
 verif/
   run_tb.py            builds and runs each bench in its own folder, reads the summary
                        line, counts [SVA-FAIL], exits 1 on any failure
@@ -141,7 +143,7 @@ shrinks the 5 ms / 10 ms / 1 ms reset timers to microseconds (forced off in synt
 `integration_crv` and `board_mirror`. It checks the 2-byte trailer of each order against the frame
 that caused it, not against the longest frame of the run:
 
-```
+```text
 latency <= max( LAT_MAX,                                                 # free-flowing order
                 ticks from its stamp to the end of its frame + 27,       # waited for the frame verdict
                 ticks from its stamp to the previous order's accept + 210 )  # waited for the TX generator
@@ -245,7 +247,7 @@ A pragma excludes the whole line it wraps. Wide struct ports such as the 144-bit
 book alongside, so the bench knows the expected top of book. `run_tb.py` regenerates
 `verif/build/replay/replay_*.hex` before each run.
 
-```
+```text
 CSV row  A -> ITCH Add,  X -> ITCH Cancel     price x 10^4, order_id % 5 -> Stock Locate
    -> 8 messages per frame -> MoldUDP64 -> UDP -> IPv4 -> Ethernet + FCS -> replay_frames.hex
    -> reference book after each frame                                   -> replay_tob.hex
@@ -257,7 +259,7 @@ frame, locate 1, as the SW sends it).
 **`board_mirror`: `verif/tools/`** compiles the SW's `sw/engine/network/src/protocol.cpp`
 (read-only) into two small tools:
 
-```
+```text
 synthetic_mbo_stream.bin --itch_dump--> verif/board_mirror/*.hex (checked in)
    --> bench: RGMII in -> commontrader_top -> RGMII out --> capture
    --ouch_decode (SW's from_ouch)--> compared with verif/board_mirror/golden.txt (checked in)
@@ -307,7 +309,7 @@ many were hit.
 
 A mutant is the RTL with one line broken on purpose. A good bench fails on it. `verif/mutants.txt` lists the mutants and `verif/mutate.py` applies each one to a copy under `verif/build/mutants/` (never to `rtl/`) and runs the benches listed for it.
 
-```
+```sh
 python verif/mutate.py                 # every mutant
 python verif/mutate.py t_kill_unlatched ps_step   # chosen mutants
 python verif/mutate.py --check         # only check the list, no simulation

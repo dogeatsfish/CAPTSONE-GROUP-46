@@ -16,7 +16,9 @@
     python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle
                                                   also expression and port toggle coverage
                                                   (a measurement, slower build and run)
-    python verif/run_tb.py --clean                  delete verif/build
+    python verif/run_tb.py --clean                  empty verif/build (keeps the caches)
+    python verif/run_tb.py --clean-all              also delete the WSL caches (next run
+                                                  rebuilds every simulator, minutes)
     python verif/run_tb.py --list                   bench names
 
 The same command works in Git Bash, PowerShell, cmd, Linux and WSL, from any
@@ -254,7 +256,16 @@ def keep_workdir(path):
         make_sim_link(path, target)
 
 
-def clean_build():
+KEEP_IN_BUILD = ("wsl_distro.txt",)    # remembered WSL distro, cheap and useful
+
+
+def wsl_cache_dirs():
+    """All Verilator caches in ~/.cache of this (WSL or Linux) side, mutation cache included."""
+    return sorted(glob.glob(os.path.expanduser("~/.cache/commontrader-verilator*")))
+
+
+def clean_build(dry=False):
+    """Empty verif/build except KEEP_IN_BUILD. Never follows a work dir's verif link."""
     build = os.path.join(REPO, "verif", "build")
     if not os.path.lexists(build):
         print("verif/build does not exist, nothing to clean")
@@ -263,16 +274,35 @@ def clean_build():
     for pattern in ("xsim/*", "verilator/*", "crv/*/*"):
         for wd in glob.glob(os.path.join(build, *pattern.split("/"))):
             if os.path.isdir(wd):
-                remove_workdir(wd)
-    shutil.rmtree(build, onerror=_force_remove)
-    print("removed verif/build")
-    if not IS_WIN:
-        for cache in (os.path.expanduser("~/.cache/commontrader-verilator"),
-                      os.path.expanduser(COV_OBJ_ROOT),
-                      os.path.expanduser(COVX_OBJ_ROOT)):
-            if os.path.isdir(cache):
-                shutil.rmtree(cache, onerror=_force_remove)
-                print("removed " + cache)
+                if dry:
+                    print("would remove work dir " + wd)
+                else:
+                    remove_workdir(wd)
+    for name in sorted(os.listdir(build)):
+        if name in KEEP_IN_BUILD:
+            continue
+        path = os.path.join(build, name)
+        if dry:
+            print("would remove " + path)
+        elif os.path.islink(path) or not os.path.isdir(path):
+            os.unlink(path)
+        else:
+            shutil.rmtree(path, onerror=_force_remove)
+    print("%s verif/build (kept: %s)" % ("would empty" if dry else "emptied",
+                                         ", ".join(KEEP_IN_BUILD)))
+
+
+def clean_caches(dry=False):
+    """Delete the Verilator caches of this side. The next Verilator run rebuilds everything."""
+    dirs = wsl_cache_dirs()
+    if not dirs:
+        print("no ~/.cache/commontrader-verilator* folders here")
+    for cache in dirs:
+        if dry:
+            print("would remove " + cache)
+        else:
+            shutil.rmtree(cache, onerror=_force_remove)
+            print("removed " + cache)
 
 
 #------------------------------------------------------------------------------
@@ -1446,10 +1476,13 @@ def parse_args(argv):
                     help="with --coverage (implied): comma list of line, expr, toggle "
                          "(default line). expr and toggle are an extra measurement of "
                          "rtl/ with its own object cache, line/branch numbers unchanged")
-    ap.add_argument("--clean", action="store_true", help="delete verif/build")
-    ap.add_argument("--all", action="store_true",
-                    help="with --clean: accepted, changes nothing (the replay data "
-                         "is inside verif/build too)")
+    ap.add_argument("--clean", action="store_true",
+                    help="empty verif/build (keeps wsl_distro.txt and the ~/.cache simulator caches)")
+    ap.add_argument("--clean-all", action="store_true",
+                    help="--clean, and delete ~/.cache/commontrader-verilator* in WSL too "
+                         "(the next run rebuilds every simulator, takes minutes)")
+    ap.add_argument("--clean-caches", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--dry-run", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--list", action="store_true", help="print the bench names")
     ap.add_argument("--probe", choices=["verilator"], help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
@@ -1495,8 +1528,18 @@ def main(argv=None):
     if args.list:
         print("\n".join(order))
         return 0
-    if args.clean:
-        clean_build()
+    if args.clean_caches:                # run inside WSL by --clean-all
+        clean_caches(args.dry_run)
+        return 0
+    if args.clean or args.clean_all:
+        clean_build(args.dry_run)
+        if args.clean_all:
+            if IS_WIN:
+                if shutil.which("wsl.exe"):
+                    return run_in_wsl(["--clean-caches"] + (["--dry-run"] if args.dry_run else []))
+                print("wsl.exe not found, no WSL caches to clean")
+            else:
+                clean_caches(args.dry_run)
         return 0
 
     for b in args.benches:

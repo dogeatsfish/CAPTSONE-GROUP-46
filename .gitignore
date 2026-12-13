@@ -1,41 +1,25 @@
-# Vivado
-*.jou
-*.log
-*.pb
-dfx_runtime.txt
-*.str
-*.dcp
-//*.bit
-*.ltx
-.Xil/
+# Vivado project folders (vivado/CAPSTONE.*)
 vivado/*.xpr
 vivado/*.runs/
 vivado/*.cache/
-vivado/*.gen/
 vivado/*.hw/
 vivado/*.ip_user_files/
 vivado/*.sim/
-vivado/report_*
+vivado/*.gen/
+# Output of the Vivado scripts (logs, impl_reports/, tmp/)
+vivado/build/
+# Vivado files in any folder
+*.jou
+*.log
+*.str
+*.pb
+*.dcp
+*.ltx
+.Xil/
+dfx_runtime.txt
 
-# Alpha Engine compile job workspaces (submitted source + Vivado
-# logs/reports/result.json for each /compile run) -- see compile_manager.py
-sw/service/compiler_jobs/
-
-vivado/capstone_g46/*
-# Owen capstone folder
-
-# Simulation
-verif/obj*
+# Simulation (run_tb.py, mutate.py)
 verif/build/
-verif/logs/
-verif/xsim_*
-verif/replay_*.hex
-verif/replay_*.txt
-xsim.dir/
-verif/*.vcd
-verif/*.fst
-verif/*.wdb
-verif/waveform*
 
 # Python
 __pycache__/
@@ -45,59 +29,36 @@ venv/
 *.egg-info/
 .pytest_cache/
 
-# Compiled engine_sim extension module -- platform/interpreter-specific, must
-# be built locally (see sw/engine/Makefile `make pymodule`), not committed.
-# Everything the engine build produces lands in one directory.
-sw/engine/build/
-# *.py[cod] above already covers *.pyd; this adds the macOS/Linux *.so form.
-
-# Compiled engine binaries -- build locally via the Makefile (`make`,
-# `make online`, `make socket-test`, etc.), never committed. PR #15 already
-# purged these once (see TODO.md); listed explicitly so a stray `git add -A`
-# after a local build can't silently reintroduce them.
-
-# Node / React
+# Node / UI
 node_modules/
 sw/ui/build/
 sw/ui/dist/
-.env
-.env.local
 
-# Database
+# Software build output and databases
+# Engine build (extension module, binaries), built locally with the Makefile
+sw/engine/build/
 *.db
 *.sqlite
 *.sqlite3
 
-# OS / editor
+# Editors and OS
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
 *.swp
+# Office lock files, left behind while a document is open
+~$*
 
-# Owen Specific Stuff
-vivado/capstone_g46/* 
-vivado/copy_bitstream.tcl
-.agents/*
-synth.tcl
-
-# Executables
-*.exe
-# AI tooling (local config/session state, not shared repo content)
+# Local notes, tools and secrets
+NOTES.md
 .claude/
 .cursor/
-.agents/*
+.agents/
 .github/copilot-instructions.md
-
-# Personal working notes -- not for the shared repo, see TODO.md for that
-NOTES.md
-
-# Owen Specific Stuff
-vivado/copy_bitstream.tcl
 synth.tcl
-
-# Executables
+vivado/copy_bitstream.tcl
+vivado/capstone_g46/
+sw/service/compiler_jobs/
 *.exe
-
-# Office lock files (left behind while a document is open)
-~$*
+.env*

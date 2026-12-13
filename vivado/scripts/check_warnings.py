@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Compare the warnings of a Vivado build against the list of known ones.
 
+    python vivado/scripts/check_warnings.py --make     write the reports (starts Vivado)
     python vivado/scripts/check_warnings.py [REPORT_DIR]
 
 The same command works in Git Bash, PowerShell, cmd, Linux and WSL, from any
-folder (use python3 where python is not found). It never starts Vivado. It reads
+folder (use python3 where python is not found). Without --make it never starts
+Vivado. --make runs vivado in batch mode on the newest routed checkpoint of
+CAPSTONE.runs/impl_1 (vivado/scripts/make_reports.tcl, about 1 to 2 minutes, no
+synthesis or implementation), writes vivado/build/impl_reports/ and then checks it.
+It reads
 
-  REPORT_DIR   cdc_details.rpt (or cdc.rpt), methodology.rpt, drc.rpt
-               (default: the newest vivado/report_h*)
+  REPORT_DIR   cdc_details.rpt (or cdc.rpt), methodology.rpt, drc.rpt,
+               timing_summary.rpt, build_info.txt
+               (default: vivado/build/impl_reports)
   the logs     vivado/CAPSTONE.runs/synth_1/commontrader_top.vds and
                impl_1/commontrader_top.vdi (runme.log if those are missing)
                --runs DIR  reads another runs folder
@@ -23,18 +29,27 @@ timing_summary.rpt (WNS, TNS endpoints, WHS, THS endpoints, WPWS or TPWS endpoin
 negative or failing). WNS and WHS print on every run.
 
 The logs in CAPSTONE.runs belong to one build only. They are skipped, with a one
-line note, when they are newer than the report folder (a later build overwrote
-them) or more than a day older. --runs DIR forces them to be read.
+line note, when they are newer than the build the reports describe (a later build
+overwrote them) or more than a day older. That build time is checkpoint_time in
+build_info.txt, or the time of the report files when there is none. --runs DIR
+forces the logs to be read.
 """
 
 import glob
 import os
 import re
+import subprocess
 import sys
 import time
 
+from run_lint import find_vivado, run_vivado   # same Vivado search and launch as run_lint.py
+
 VIVADO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+REPO = os.path.dirname(VIVADO)
 RUNS = os.path.join(VIVADO, "CAPSTONE.runs")
+IMPL_REPORTS = os.path.join(VIVADO, "build", "impl_reports")
+MAKE_TCL = "vivado/scripts/make_reports.tcl"   # relative to REPO: the repo path has a space
+MAKE_LOG = "vivado/build/make_reports.log"
 
 # ID -> (expected maximum, why it is accepted). Numbers are from build H4.
 # Report IDs are plain (CDC-15). Log IDs carry the tool name (Synth 8-7129).
@@ -53,7 +68,7 @@ KNOWN = {
     # report_drc
     "DPIP-1": (8, "DSP input registers not used: multipliers in portfolio_state and u_risk"),
     "DPOP-1": (4, "DSP P register not used"),
-    "DPOP-2": (3, "DSP M register not used"),
+    "DPOP-2": (5, "DSP M register not used. H5: 5 (u_risk products and the portfolio lo*hi product), was 3 + 4 DPOP-1 at H4"),
     # synthesis log
     "Synth 8-7129":  (100, "unused ports. Vivado stops at 100 messages, so the real count is higher"),
     "Synth 8-6014":  (39, "registers with no load removed (debug counters, unused struct fields)"),
@@ -83,12 +98,11 @@ def read(path):
         return f.read()
 
 
-def newest_report_dir():
-    dirs = glob.glob(os.path.join(VIVADO, "report_h*"))
-    dirs = [d for d in dirs if os.path.isdir(d)]
-    if not dirs:
-        sys.exit("No vivado/report_h* folder found. Pass the report folder as an argument.")
-    return max(dirs, key=lambda d: [int(n) for n in re.findall(r"\d+", os.path.basename(d))])
+def default_report_dir():
+    if os.path.isdir(IMPL_REPORTS):
+        return IMPL_REPORTS
+    sys.exit("No vivado/build/impl_reports folder found. "
+             "Run with --make, or pass the report folder as an argument.")
 
 
 def add(found, key, count, source):
@@ -212,8 +226,53 @@ def stamp(path):
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
 
 
+def routed_checkpoint():
+    """Newest *_routed.dcp of impl_1, or None."""
+    found = glob.glob(os.path.join(RUNS, "impl_1", "*_routed.dcp"))
+    return max(found, key=os.path.getmtime) if found else None
+
+
+def make_reports():
+    """Run make_reports.tcl in Vivado batch mode from the repo root. Exits on any failure."""
+    vivado = find_vivado()
+    if not vivado:
+        sys.exit("Vivado not found. Put its bin folder on PATH or set XILINX_VIVADO.")
+    ckp = routed_checkpoint()
+    if not ckp:
+        sys.exit("No *_routed.dcp in " + os.path.join(RUNS, "impl_1") + ". Run implementation first.")
+    print(f"Vivado: {vivado}")
+    print(f"Checkpoint: {os.path.relpath(ckp, REPO)}  ({stamp(ckp)})")
+    print(f"Writing the reports, about 1 to 2 minutes. Log: {MAKE_LOG}")
+    code = run_vivado(vivado, MAKE_LOG, MAKE_TCL)
+    if code != 0:
+        log = os.path.join(REPO, MAKE_LOG)
+        print(f"Vivado failed (exit {code}). Last lines of {MAKE_LOG}:")
+        if os.path.isfile(log):
+            print("".join(read(log).splitlines(True)[-20:]))
+        sys.exit(1)
+
+
+def build_time(report):
+    """checkpoint_time of build_info.txt as seconds, or None."""
+    p = os.path.join(report, "build_info.txt")
+    if os.path.isfile(p):
+        m = re.search(r"^checkpoint_time:\s*(.+?)\s*$", read(p), re.M)
+        if m:
+            try:
+                return time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+            except ValueError:
+                pass
+    return None
+
+
 def main():
     args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(__doc__)
+        return
+    if "--make" in args:
+        args.remove("--make")
+        make_reports()
     runs = RUNS
     forced = "--runs" in args
     if forced:
@@ -222,7 +281,7 @@ def main():
             sys.exit("--runs needs a folder")
         runs = os.path.abspath(args[i + 1])
         del args[i:i + 2]
-    report = os.path.abspath(args[0]) if args else newest_report_dir()
+    report = os.path.abspath(args[0]) if args else default_report_dir()
     if not os.path.isdir(report):
         sys.exit(f"Report folder not found: {report}")
 
@@ -254,10 +313,15 @@ def main():
     report_files = [os.path.join(report, f) for f in os.listdir(report) if os.path.isfile(os.path.join(report, f))]
     logs = log_paths(runs)
     skipped = None
-    if logs and not forced and report_files:
+    ref = build_time(report)   # the build the reports describe
+    if logs and not forced and (ref or report_files):
         newest_log = newest_mtime([p for _, p in logs])
-        too_new = newest_log > newest_mtime(report_files) + SLACK
-        too_old = newest_log < min(os.path.getmtime(p) for p in report_files) - MAX_AGE
+        if ref:
+            too_new = newest_log > ref + SLACK
+            too_old = newest_log < ref - MAX_AGE
+        else:
+            too_new = newest_log > newest_mtime(report_files) + SLACK
+            too_old = newest_log < min(os.path.getmtime(p) for p in report_files) - MAX_AGE
         if too_new or too_old:
             skipped = stamp(max((p for _, p in logs), key=os.path.getmtime))
             logs = []
@@ -269,7 +333,7 @@ def main():
     for p in used:
         print(f"  read {os.path.relpath(p, VIVADO)}  ({stamp(p)})")
     if skipped:
-        print(f"  logs skipped, from {skipped} (not the build of this report folder, use --runs DIR to force)")
+        print(f"  logs skipped, from {skipped} (not the build of these reports, use --runs DIR to force)")
     elif logs:
         print(f"  log INFO lines: {infos[0]}")
     if timing:

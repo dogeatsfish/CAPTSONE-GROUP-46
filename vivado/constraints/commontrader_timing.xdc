@@ -147,6 +147,17 @@ create_waiver -type CDC -id {CDC-1} -user CommonTrader \
   -from [get_pins -of_objects [get_cells -hierarchical -filter {NAME =~ *u_rx_fifo/u_fifo/mem_reg* && PRIMITIVE_LEVEL != MACRO}] -filter {REF_PIN_NAME == CLK}] \
   -to   [get_pins -of_objects [get_cells -hierarchical -filter {NAME =~ rx_bad_frame_count_reg* && IS_PRIMITIVE}] -filter {DIRECTION == IN}] \
   -description {RX CDC FIFO LUTRAM read into the bad-frame counter enable; safe by gray-pointer handshake (cdc_fifo.sv)}
+# The same two FIFO reads also report as CDC-15 (clock enable controlled CDC
+# structure), one row per captured bit: 193 into the parser, 32 into tx_mac at
+# build H5. Same safety argument as the CDC-1 waivers above.
+create_waiver -type CDC -id {CDC-15} -user CommonTrader \
+  -from [get_pins -of_objects [get_cells -hierarchical -filter {NAME =~ *u_rx_fifo/u_fifo/mem_reg* && PRIMITIVE_LEVEL != MACRO}] -filter {REF_PIN_NAME == CLK}] \
+  -to   [get_pins -of_objects [get_cells -hierarchical -filter {NAME =~ u_parser/* && IS_PRIMITIVE}] -filter {DIRECTION == IN}] \
+  -description {RX CDC FIFO LUTRAM read into the parser, captured under the synchronised not-empty; safe by gray-pointer handshake (cdc_fifo.sv)}
+create_waiver -type CDC -id {CDC-15} -user CommonTrader \
+  -from [get_pins -of_objects [get_cells -hierarchical -filter {NAME =~ *u_tx_fifo/u_fifo/mem_reg* && PRIMITIVE_LEVEL != MACRO}] -filter {REF_PIN_NAME == CLK}] \
+  -to   [get_pins -of_objects [get_cells -hierarchical -filter {NAME =~ u_tx_mac/* && IS_PRIMITIVE}] -filter {DIRECTION == IN}] \
+  -description {TX CDC FIFO LUTRAM read into tx_mac, captured under the synchronised not-empty; safe by gray-pointer handshake (cdc_fifo.sv)}
 
 # CDC-7 waiver for the reset output flops in clk_rst_gen (14 rows in the H2
 # run: core_rst_q + its max_fanout replicas, and phy_rst_q). The board_clk

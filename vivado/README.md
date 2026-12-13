@@ -3,7 +3,7 @@
 Synthesis → implementation → bitstream for `commontrader_top` on the AX7A200B.
 Simulation (including the Vivado GUI flow) is in [`../verif/README.md`](../verif/README.md).
 
-```
+```text
 constraints/commontrader_pins.xdc      pin locations, I/O standards
 constraints/commontrader_timing.xdc    clocks, clock-domain crossings, RGMII pin timing, CDC waivers
 scripts/create_sim_sets.tcl            GUI simulation helpers, sourced in the open project
@@ -13,11 +13,14 @@ scripts/run_bench.tcl                  (create_sim_sets.tcl deletes and recreate
 scripts/compile_alpha_engine.tcl       out-of-context alpha engine build (Compile API)
 scripts/run_lint.py                    RTL linter on the synthesis sources (section 4):
 scripts/run_lint.tcl                   the .py finds Vivado and runs the .tcl
+scripts/make_reports.tcl               post-implementation reports into build/impl_reports/ (section 2)
+scripts/check_warnings.py              checks those reports against the known warnings (--make runs the .tcl)
 bitstream/commontrader_top.bit         last released bitstream
 ```
 
-The project file (`CAPSTONE.xpr`), run directories and `report_*` folders are
-gitignored.
+The project file (`CAPSTONE.xpr`), run directories and `build/` are gitignored.
+Everything the scripts generate (logs, reports, Vivado temp files) goes to
+`vivado/build/`. To clean up, delete that folder.
 
 ## 1. Before you run synthesis
 
@@ -35,20 +38,41 @@ set_property top commontrader_top [current_fileset]
 
 ## 2. After implementation: what to check
 
-Open the implemented design and run:
+Write the reports of the latest build into `vivado/build/impl_reports/`. The folder
+always holds the latest build only, each run clears the old reports. There are
+two ways.
+
+In the GUI, with the implemented design open, in the Tcl console:
 
 ```tcl
-report_timing_summary      ;# WNS >= 0 and WHS >= 0 on every clock, 0 failing endpoints
-report_clocks              ;# rgmii_rx_clk 8 ns, board_clk 5 ns, core_clk_unbuf 4.444 ns
-report_cdc                 ;# no Critical (FIFO reads and reset flops are waived)
-report_bus_skew            ;# 4 Gray-pointer buses within 4.0 ns
-report_utilization         ;# well under 80 % (NF-3); last build 7.9 %
-report_timing -from [get_ports {rgmii_rxd[*] rgmii_rx_ctl}] -delay_type min_max   ;# RX pins
-report_timing -to   [get_ports {rgmii_txd[*] rgmii_tx_ctl}] -delay_type min_max   ;# TX pins
+source {<repo>/vivado/scripts/make_reports.tcl}
 ```
 
-Also search the logs: `latch` (must be 0), `Common 17-55` (a constraint matched
-nothing), `Vivado_Tcl 4-926` (a waiver failed).
+Or from a terminal, in the repo root:
+
+```bash
+python vivado/scripts/check_warnings.py --make
+```
+
+This runs Vivado in batch mode on the newest routed checkpoint
+(`CAPSTONE.runs/impl_1/*_routed.dcp`). It takes about 1 to 2 minutes and does no
+synthesis or implementation. Then check the result, in any terminal:
+
+```bash
+python vivado/scripts/check_warnings.py
+```
+
+The reports are timing_summary, cdc, cdc_details, methodology, drc, clocks,
+bus_skew, utilization, utilization_hier, worst_setup, worst_hold, rx_input and
+tx_output (all `.rpt`), and `build_info.txt` with the checkpoint and the time.
+Look for these things. WNS and WHS at least 0 on every clock with 0 failing
+endpoints. No Critical in the CDC report (FIFO reads and reset flops are
+waived). The 4 Gray-pointer buses within 4.0 ns in bus_skew. Utilization well
+under 80 % (NF-3), last build 7.9 %. The clocks are rgmii_rx_clk 8 ns,
+board_clk 5 ns and core_clk_unbuf 4.444 ns.
+
+Also search the logs for `latch` (must be 0), `Common 17-55` (a constraint
+matched nothing) and `Vivado_Tcl 4-926` (a waiver failed).
 
 | You see | It means |
 |---|---|
@@ -104,7 +128,7 @@ The same command works in Git Bash, PowerShell, cmd, Linux and WSL (`python3`
 where `python` is not found), from the repo root. It finds Vivado (on `PATH`,
 in `XILINX_VIVADO`, or in the usual install folders), takes about 2 minutes
 and prints the linter's summary table. The full report is at the end of
-`vivado/lint.log`. Run of 2026-12-13, after the readability pass: 10
+`vivado/build/lint.log`. Run of 2026-12-13, after the readability pass: 10
 messages, none a bug. Every one is listed here; a message not in the table
 is new.
 
