@@ -98,6 +98,34 @@ def say(text=""):
         sys.stdout.flush()
 
 
+_color = False                   # ANSI colour on, set by setup_color()
+
+
+def setup_color():
+    """Colour only on a terminal, never when piped or when NO_COLOR is set."""
+    global _color
+    _color = bool(sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+                  and os.environ.get("TERM") != "dumb")
+    if _color and IS_WIN:
+        os.system("")                # switches the Windows console to ANSI mode
+
+
+def paint(text, code):
+    """Wrap text in an ANSI colour (32 green, 31 red, 90 grey) when colour is on."""
+    return "\033[%sm%s\033[0m" % (code, text) if _color else text
+
+
+def fmt_time(secs):
+    """38s under a minute, m:ss above."""
+    secs = int(secs)
+    return "%ds" % secs if secs < 60 else "%d:%02d" % (secs // 60, secs % 60)
+
+
+def fmt_num(n):
+    """Thousands separators for numbers, other values (such as -) unchanged."""
+    return "{:,}".format(n) if isinstance(n, int) else str(n)
+
+
 #------------------------------------------------------------------------------
 # Manifest (verif/benches.sh, also read by vivado/scripts/create_sim_sets.tcl)
 #------------------------------------------------------------------------------
@@ -325,12 +353,12 @@ def parse_log(text):
                 hit += 1
         except ValueError:
             pass
-    note = "  (SVA covers %d/%d hit)" % (hit, len(cov)) if cov else ""
+    note = "SVA %d/%d" % (hit, len(cov)) if cov else ""
     fails += sva_f
     if fails == 0:
         return "PASS", checks, 0, note
     if sva_f:
-        note = "  (%d SVA failures)" % sva_f
+        note = "%d SVA failures" % sva_f
     return "FAIL", checks, fails, note
 
 
@@ -532,7 +560,7 @@ def run_bench(name, ctx):
                     universal_newlines=True, encoding="utf-8", errors="replace")
                 pre = p.stdout.rstrip("\n")
                 logf.write(p.stdout)
-                if p.returncode:
+                if p.returncode:                 # pre is shown only for this failure
                     return Result("ERROR", secs=int(time.time() - t0), pre=pre)
             if ctx.sim == "xsim":
                 rc = bench_xsim(name, ctx, logf, tag)
@@ -541,17 +569,17 @@ def run_bench(name, ctx):
     except Exception as e:                       # never let one bench kill the run
         with open(logp, "a", encoding="utf-8") as logf:
             logf.write("\nrun_tb.py: %s: %s\n" % (type(e).__name__, e))
-        return Result("ERROR", secs=int(time.time() - t0), pre=pre)
+        return Result("ERROR", secs=int(time.time() - t0))
     secs = int(time.time() - t0)
     if rc is None:                               # build failed
-        return Result("ERROR", secs=secs, pre=pre)
+        return Result("ERROR", secs=secs)
     status, c, f, note = parse_log(read_text(logp))
     if rc != 0:
         if status == "NOSUM":
-            return Result("ERROR", secs=secs, pre=pre)
+            return Result("ERROR", secs=secs)
         if status == "PASS":                     # clean summary but bad exit code
-            status, f, note = "FAIL", 1, "  (exit code %d)" % rc
-    return Result(status, c, f, note, secs, pre)
+            status, f, note = "FAIL", 1, "exit code %d" % rc
+    return Result(status, c, f, note, secs)
 
 
 def bench_xsim(name, ctx, logf, tag):
@@ -586,29 +614,60 @@ def bench_verilator(name, ctx, logf, tag):
 # Table
 #------------------------------------------------------------------------------
 
-ROW = "%-28s %10s %8s %6s   %s"
-RULE = "-" * 71
+ROW = "  %-*s %9s %7s %7s   %s"          # bench, checks, fails, time, result
+NAME_MIN = 16
 
 
-def report(name, res, quiet, sim):
-    """Print one table row (and excerpt). Returns (checks, fails, ok)."""
-    if res.pre:
-        say(res.pre)
-    text = {"ERROR": "BUILD/RUN ERROR", "NOSUM": "NO SUMMARY LINE",
-            "LOST": "NO RESULT (job did not finish)",
-            "PASS": "PASS" + res.note}.get(res.status, "FAIL" + res.note)
-    say(ROW % (name, res.checks, res.fails, res.secs, text))
-    logtext = read_text(log_path(sim, name))
+def table_rule(width):
+    return paint("  " + "-" * (width + 40), 90)
+
+
+def result_text(name, res):
+    """Plain result words and note, and the colour code of the result word."""
+    if res.status == "PASS":
+        word, code = "pass", 32
+    elif res.status == "FAIL":
+        word, code = "FAIL", 31
+    else:
+        word, code = {"ERROR": "build/run error", "NOSUM": "no summary line",
+                      "LOST": "no result"}[res.status], 31
+        if res.pre:
+            word = "generator error"
+    return word, code
+
+
+def report(name, res, quiet, sim, width):
+    """Print one table row. Returns (checks, fails, ok)."""
+    word, code = result_text(name, res)
+    cell = paint(word, code) + ("   " + paint(res.note, 90) if res.note else "")
+    say(ROW % (width, name, fmt_num(res.checks), fmt_num(res.fails),
+               fmt_time(res.secs), cell))
     if res.status in ("ERROR", "NOSUM", "LOST"):
-        if res.status == "ERROR" and not quiet:
-            for ln in logtext.splitlines()[-15:]:
-                say("    " + ln)
         return 0, 1, False
-    if res.status == "FAIL" and not quiet:
-        hits = [ln for ln in logtext.splitlines() if EXCERPT_RE.search(ln)]
-        for ln in hits[:20]:
-            say("    " + ln)
     return res.checks, res.fails, res.status == "PASS"
+
+
+def report_failure(name, res, quiet, sim):
+    """Print the failure block of one bench: result, log path, then an excerpt."""
+    word, _ = result_text(name, res)
+    say("  %s: %s%s" % (name, paint(word, 31), ", " + res.note if res.note else ""))
+    say("      log: verif/build/logs/%s/%s.log" % (sim, name))
+    if res.pre:
+        for ln in res.pre.splitlines():
+            say("      " + ln)
+    if quiet:
+        return
+    logtext = read_text(log_path(sim, name))
+    if res.pre:
+        lines = []                       # the generator report is the excerpt
+    elif res.status == "ERROR":
+        lines = logtext.splitlines()[-15:]
+    elif res.status == "FAIL":
+        lines = [ln for ln in logtext.splitlines() if EXCERPT_RE.search(ln)][:20]
+    else:
+        lines = []
+    for ln in lines:
+        say("      " + ln)
 
 
 #------------------------------------------------------------------------------
@@ -650,21 +709,24 @@ def regression(args, top, order, slow, crv):
     args.jobs = max(1, min(args.jobs, len(run_list)))   # no idle workers
     ctx = make_ctx(args, top, crv)
 
-    say("simulator: " + args.sim + (" (real Xilinx primitives)" if args.synth else ""))
-    if args.plusargs:
-        say("plusargs : " + " ".join(args.plusargs))
+    n = len(run_list)
+    head = args.sim + (" (real Xilinx primitives)" if args.synth else "")
+    head += ", %d bench%s" % (n, "" if n == 1 else "es")
     if args.jobs > 1:
-        say("parallel : up to %d benches at a time%s; the table is printed when all "
-            "are done" % (args.jobs, " (automatic, -j N overrides)" if args.jobs_auto else ""))
+        head += ", %d at a time, results at the end" % args.jobs
+    say(head)
+    if args.plusargs:
+        say("plusargs: " + " ".join(args.plusargs))
     if skipped:
-        say("QUICK RUN: skipping slow bench(es): " + " ".join(skipped))
+        say("quick run, skipping slow benches: " + " ".join(skipped))
     if args.sim == "verilator" and any(b in crv for b in run_list):
         warn = verilator_solver()[2]
         if warn:
             say(warn)
     say()
-    say(ROW % ("BENCH", "CHECKS", "FAILS", "SECS", "STATUS"))
-    say(RULE)
+    width = max([NAME_MIN] + [len(b) for b in run_list])
+    say(paint(ROW % (width, "bench", "checks", "fails", "time", "result"), 90))
+    say(table_rule(width))
 
     t_start = time.time()
     total_checks = total_fails = 0
@@ -672,11 +734,11 @@ def regression(args, top, order, slow, crv):
 
     def account(name, res):
         nonlocal total_checks, total_fails
-        c, f, ok = report(name, res, args.quiet, ctx.sim)
+        c, f, ok = report(name, res, args.quiet, ctx.sim, width)
         total_checks += c
         total_fails += f
         if not ok:
-            failed.append(name)
+            failed.append((name, res))
 
     if args.jobs == 1:
         for name in run_list:
@@ -697,21 +759,28 @@ def regression(args, top, order, slow, crv):
                 account(name, res)
 
     wall = int(time.time() - t_start)
-    say(RULE)
-    say(ROW.rsplit("   ", 1)[0] % ("TOTAL", total_checks, total_fails, wall))
-    say("wall time: %d s (-j %d)" % (wall, args.jobs))
     quick = ""
     if skipped:
-        quick = "  -- QUICK RUN, NOT A FULL REGRESSION: skipped " + " ".join(skipped)
+        quick = "QUICK RUN, not a full regression: skipped " + " ".join(skipped)
     logdir = "verif/build/logs/%s/" % args.sim
-    say()
+    say(table_rule(width))
     if not failed:
-        say("REGRESSION PASSED  (%d checks across %d benches, %s)%s"
-            % (total_checks, len(run_list), args.sim, quick))
-        say("Logs in " + logdir)
+        say()
+        say(paint("PASSED", 32) + ": %d of %d benches, %s checks, %s wall"
+            % (n, n, fmt_num(total_checks), fmt_time(wall)))
+        if quick:
+            say(quick)
+        say("Logs: " + logdir)
         return 0
-    say("REGRESSION FAILED  -> %s%s" % (" ".join(failed), quick))
-    say("Logs in " + logdir)
+    say("  %d passed, %d failed    %s checks    %s wall"
+        % (n - len(failed), len(failed), fmt_num(total_checks), fmt_time(wall)))
+    say()
+    say(paint("FAILED", 31) + ": " + " ".join(nm for nm, _ in failed))
+    for nm, res in failed:
+        report_failure(nm, res, args.quiet, ctx.sim)
+    if quick:
+        say(quick)
+    say("Logs: " + logdir)
     return 1
 
 
@@ -806,23 +875,23 @@ def run_seeds(args, top, crv):
                 summary += ", %d SVA failures" % sva_f
                 f += sva_f
             if f:
-                say("  seed %-4d %-17s FAIL  (%s)" % (s, b, summary))
+                say("  seed %-4d %-17s %s  (%s)" % (s, b, paint("FAIL", 31), summary))
                 fails_list.append((s, "seed %d  %s  (%s)" % (s, b, summary)))
             else:
-                say("  seed %-4d %-17s ok    (%s)" % (s, b, summary))
+                say("  seed %-4d %-17s %s    (%s)" % (s, b, paint("ok", 32), summary))
         if args.sim == "xsim":
             merge_coverage(ctx, wd, wd_show, lo, hi)
         else:
             say("  merged coverage: not available on Verilator (use --sim xsim)")
     say()
-    say("================= CRV REGRESSION SUMMARY =================")
+    say(paint("-" * 24 + " CRV REGRESSION SUMMARY " + "-" * 24, 90))
     say("seeds %d..%d  benches: %s  (%d runs, %s)" % (lo, hi, " ".join(benches), runs, args.sim))
     where = "logs in verif/build/crv/%s/<bench>/run_seed<N>.log" % args.sim
     if not fails_list:
-        say("ALL PASSED")
+        say(paint("PASSED", 32) + ": all %d runs" % runs)
         say(where)
         return 0
-    say("FAILURES (%d):" % len(fails_list))
+    say(paint("FAILED", 31) + ": %d failure%s" % (len(fails_list), "" if len(fails_list) == 1 else "s"))
     for _, text in fails_list:
         say("  " + text)
     say()
@@ -981,6 +1050,7 @@ def main(argv=None):
     except AttributeError:
         pass
     os.chdir(REPO)
+    setup_color()
     ap, args = parse_args(argv)
 
     if args.probe:
