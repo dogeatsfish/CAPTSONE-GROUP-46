@@ -85,7 +85,7 @@ Each module's header comment in `rtl/` explains its internals.
 Known limit: `portfolio_state` divides with 32-bit operands (`DIV_BITS`). Once
 a position's total value reaches 2^32 (about 4,300 orders at the gateway's
 `MAX_ORDER_VAL`, all one way) the average entry price and realized profit are
-wrong. Nothing caps a position yet ([TODO.md](../TODO.md), "Max position check").
+wrong. Nothing caps a position yet ([TODO.md](../TODO.md), "RTL bug fixes").
 
 ### Latency
 
@@ -214,10 +214,11 @@ Each ITCH message in the packet changes the book as follows.
   maximum is $429,496. **Shares** is a uint32.
 - **Order references** index a 1024-entry table by their low 10 bits, with no
   collision check. This is fine for the current feed (2 live orders or fewer).
-- **Message lengths are trusted.** The parser does not check a message's
-  length against its type. A shorter message still sends its update, with the
-  missing fields 0, and a length of 0 misreads the rest of that packet. The
-  feed is our own software, so this is accepted.
+- **The feed is trusted.** The parser does not check a message's length
+  against its type. A shorter message still sends its update, with the
+  missing fields 0, and a length of 0 misreads the rest of that packet. An
+  Add of 0 shares leaves an empty level inside the book, and later inserts
+  land out of order. The feed is our own software, so this is accepted.
 
 ### Output: one OUCH Enter Order per approved trade
 

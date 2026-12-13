@@ -1293,12 +1293,12 @@ def run_seeds(args, top, crv):
                 if args.sim == "xsim":
                     toks = plusarg_tokens(["SEED=%d" % s] + args.plusargs)
                     toks += ["-cov_db_name", "seed%d" % s, "-runall"]
-                    ctx.xsim.run(t, wd, toks, logf, log_name="run_seed%d.xsim.log" % s)
+                    rc = ctx.xsim.run(t, wd, toks, logf, log_name="run_seed%d.xsim.log" % s)
                 else:
                     plus = verilator_solver()[1] + ["+SEED=%d" % s] + args.plusargs
                     env = dict(os.environ)
                     env.update(verilator_solver()[0])
-                    run_step(verilator_run_cmd(exe, b, plus), wd, logf, env=env)
+                    rc = run_step(verilator_run_cmd(exe, b, plus), wd, logf, env=env)
             text = read_text(logp)
             sums = SUMMARY_RE.findall(text)
             cov = COV_TOTAL_RE.findall(text)
@@ -1315,6 +1315,9 @@ def run_seeds(args, top, crv):
             if sva_f:
                 summary += ", %d SVA failures" % sva_f
                 f += sva_f
+            if rc != 0:
+                summary += ", exit code %d" % rc
+                f += 1
             if f:
                 say("  seed %-4d %-17s %s  (%s)" % (s, b, paint("FAIL", 31), summary))
                 fails_list.append((s, "seed %d  %s  (%s)" % (s, b, summary)))

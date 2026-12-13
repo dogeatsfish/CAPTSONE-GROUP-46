@@ -17,7 +17,7 @@ title.
 | 1  | [Bigger order book and engine](#1-bigger-order-book-and-engine)               | HW feature | Victor  |
 | 2  | [Configurable markets and strategy](#2-configurable-markets-and-strategy)     | HW feature | Collins |
 | 3  | [PCIe register file and OUCH ingress](#3-pcie-register-file-and-ouch-ingress) | HW feature | Owen    |
-| 4  | [Max position check](#4-max-position-check)                                   | HW feature | HW      |
+| 4  | [RTL bug fixes](#4-rtl-bug-fixes)                                             | HW bugs    | HW      |
 | 5  | [250 MHz and leaner CDC FIFOs](#5-250-mhz-and-leaner-cdc-fifos)               | HW timing  | Victor  |
 | 6  | [Latency measurement on the board](#6-latency-measurement-on-the-board)       | HW test    | HW      |
 | 7  | [Symbol identity](#7-symbol-identity)                                         | HW ↔ SW    | SW + HW |
@@ -67,20 +67,31 @@ title.
 - **Check:** Owen's call.
 - **Owner:** Owen.
 
-### 4. Max position check
+### 4. RTL bug fixes
 
-- **Problem:** the risk gateway caps each order (`MAX_QTY` 10,000 shares,
-  `MAX_ORDER_VAL` 1,000,000) but not a position. `portfolio_state` divides
-  with 32-bit operands (`DIV_BITS`), so once a position's total value reaches
-  2^32 (about 4,300 maximum-value orders one way) its average entry price and
-  realized profit are wrong. Bench repro: buy 100,003 @ 200,001 gives an
-  average of 28,207.
-- **Fix:** a per-asset position limit in `pre_trade_risk_gateway`, set so a
-  position's value stays below 2^32. A 64-bit divider is the other way, but it
-  takes about 64 cycles (trades can arrive about 70 apart) and the portfolio
-  paths have little timing slack.
-- **Check:** a bench order that would take a position past the limit is
-  rejected, and a mutant that removes the check is caught.
+- **Problem:** five known bugs, each small.
+  - Max position: the gateway caps each order (`MAX_QTY`, `MAX_ORDER_VAL`)
+    but not a position, and `portfolio_state` divides with 32-bit operands
+    (`DIV_BITS`). A position worth 2^32 or more (about 4,300 maximum-value
+    orders one way) gets a wrong average entry price and profit. Repro: buy
+    100,003 @ 200,001 gives an average of 28,207.
+  - Rate limiter: an order rejected for rate still takes a token. If a queue
+    refund (`refund_q`) lands on the same cycle, the bucket ends one token
+    short for good.
+  - EMA: `ema_avg` is updated with the delta that includes the inventory
+    term, so the average settles at mid plus that term and the inventory
+    penalty cancels itself out.
+  - Pairs strategy: the latency timestamp is asset A's even when asset B
+    triggered the order. Unused in the build, which runs the EMA strategy.
+  - `reduce_miss_count` in `commontrader_top.sv` is `[15:0]`, not
+    `[MISS_COUNT_W-1:0]`.
+- **Fix:** a per-asset position limit in the gateway; take a token only from
+  an order not rejected for rate; update the EMA with the delta without the
+  inventory term; `tob_timestamp[picked_asset]`; the declared width. The rate
+  fix is on the bucket's feedback loop (timing), and the EMA fix changes
+  which orders are sent (`board_mirror` golden).
+- **Check:** a bench check and a caught mutant for each change in behaviour;
+  WNS ≥ 0 after the rate fix.
 - **Owner:** HW.
 
 ## Hardware timing and testing
