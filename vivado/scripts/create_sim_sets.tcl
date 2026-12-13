@@ -1,5 +1,5 @@
 #==============================================================================
-# Create one Vivado simulation fileset per bench, matching verif/benches.sh.
+# Create one Vivado simulation fileset per bench, matching verif/tools/benches.txt.
 #
 #   Vivado's Project Manager runs ONE "top module" per simulation set --
 #   that's why sim_1 (with all 12 testbenches dumped into it) only ever
@@ -13,7 +13,7 @@
 #
 #     source {<repo>/vivado/scripts/create_sim_sets.tcl}
 #
-#   Reads verif/benches.sh and verif/filelists/*.f directly instead of hardcoding
+#   Reads verif/tools/benches.txt and verif/filelists/*.f directly instead of hardcoding
 #   the bench -> top -> tb-file mapping a second time, so it can't drift from
 #   what the Python runner (verif/run_tb.py) already uses.
 #
@@ -42,8 +42,8 @@ proc read_lines {path} {
 }
 
 # Pull [bench]="top_module" pairs straight out of the BENCH_TOP array in
-# benches.sh -- the same associative array verif/run_tb.py also reads.
-set benches_sh [open [file join $repo_root verif benches.sh] r]
+# benches.txt -- the same associative array verif/run_tb.py also reads.
+set benches_sh [open [file join $repo_root verif tools benches.txt] r]
 set benches_text [read $benches_sh]
 close $benches_sh
 

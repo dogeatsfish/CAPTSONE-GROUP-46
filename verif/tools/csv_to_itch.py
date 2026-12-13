@@ -3,7 +3,7 @@
 csv_to_itch.py -- turn the software team's MBO stream into wire-format Ethernet
 frames the hardware can parse, plus a reference top-of-book to check against.
 
-    python3 verif/csv_to_itch.py --events 500 --out verif/build/replay/replay
+    python3 verif/tools/csv_to_itch.py --events 500 --out verif/build/replay/replay
 
 Reads  : sw/data_pipeline/data/synthetic_mbo_stream.csv
 Writes : <out>_frames.hex   one byte per line, all frames concatenated

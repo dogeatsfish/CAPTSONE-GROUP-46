@@ -11,6 +11,11 @@
     python verif/run_tb.py parser --gui             xsim waveform window (xsim only)
     python verif/run_tb.py --synth integration      xsim with the real Xilinx primitives
     python verif/run_tb.py --seeds 1 20             seed sweep of the random benches
+    python verif/run_tb.py --sim verilator --coverage   line, branch and SVA cover
+                                                  coverage of rtl/ (Verilator only)
+    python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle
+                                                  also expression and port toggle coverage
+                                                  (a measurement, slower build and run)
     python verif/run_tb.py --clean                  delete verif/build
     python verif/run_tb.py --list                   bench names
 
@@ -25,9 +30,13 @@ Everything generated goes under verif/build/ (gitignored):
     replay/replay_*.hex      stimulus for the replay bench
     tools/                   board_mirror.sh binaries
     crv/<sim>/<bench>/       seed-sweep work dirs
+    coverage/                --coverage output: dat/<bench>.dat, merged.dat,
+                             merged.info, annotated/, summary.txt, unhit.txt
+                             (expr and toggle kinds add summary_expr.txt,
+                             summary_toggle.txt, unhit_expr.txt, unhit_toggle.txt)
 
 The benches, their top modules and the slow/random ones are listed in
-verif/benches.sh; their source lists are in verif/filelists/<bench>.f.
+verif/tools/benches.txt; their source lists are in verif/filelists/<bench>.f.
 
 A bench passes when it prints "<name> : N checks, M failures" with M = 0 and the
 log has no "[SVA-FAIL]" and no "Assertion failed" line. No summary line is a
@@ -36,6 +45,11 @@ failure. Exit code 0 only if everything passed, 1 on a failure, 2 on bad usage.
 Verilator only exists inside WSL on the Windows laptop: on Windows,
 --sim verilator re-runs this script in WSL (env WSL_DISTRO picks the distro,
 otherwise the first one with Verilator 5.054 or newer is used).
+
+Verilator object files go to ~/.cache/commontrader-verilator/<bench> on a Windows
+drive. --coverage builds use ~/.cache/commontrader-verilator-cov/<bench> instead,
+and --coverage-kinds with expr or toggle uses ~/.cache/commontrader-verilator-covx/<bench>.
+The env var CT_VERILATOR_OBJ (an absolute path) overrides that root for any run.
 """
 
 import argparse
@@ -53,6 +67,7 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 IS_WIN = os.name == "nt"
 
 BUILD = "verif/build"
+COV_DIR = os.path.join(REPO, "verif", "build", "coverage")
 MAX_JOBS = 4
 MIN_VERILATOR = (5, 54)          # Verilator 5.054
 
@@ -127,18 +142,18 @@ def fmt_num(n):
 
 
 #------------------------------------------------------------------------------
-# Manifest (verif/benches.sh, also read by vivado/scripts/create_sim_sets.tcl)
+# Manifest (verif/tools/benches.txt, also read by vivado/scripts/create_sim_sets.tcl)
 #------------------------------------------------------------------------------
 
 def read_manifest():
-    path = os.path.join(REPO, "verif", "benches.sh")
+    path = os.path.join(REPO, "verif", "tools", "benches.txt")
     with open(path, encoding="utf-8", errors="replace") as f:
         text = re.sub(r"#[^\n]*", "", f.read())          # drop comments
 
     def block(name):
         m = re.search(name + r"=\(([^)]*)\)", text)
         if not m:
-            sys.exit("verif/benches.sh: no %s=( ... ) block found" % name)
+            sys.exit("verif/tools/benches.txt: no %s=( ... ) block found" % name)
         return m.group(1)
 
     top = dict(re.findall(r'\[(\w+)\]\s*=\s*"([^"]+)"', block("BENCH_TOP")))
@@ -252,10 +267,12 @@ def clean_build():
     shutil.rmtree(build, onerror=_force_remove)
     print("removed verif/build")
     if not IS_WIN:
-        cache = os.path.expanduser("~/.cache/commontrader-verilator")
-        if os.path.isdir(cache):
-            shutil.rmtree(cache, onerror=_force_remove)
-            print("removed " + cache)
+        for cache in (os.path.expanduser("~/.cache/commontrader-verilator"),
+                      os.path.expanduser(COV_OBJ_ROOT),
+                      os.path.expanduser(COVX_OBJ_ROOT)):
+            if os.path.isdir(cache):
+                shutil.rmtree(cache, onerror=_force_remove)
+                print("removed " + cache)
 
 
 #------------------------------------------------------------------------------
@@ -427,7 +444,22 @@ def verilator_solver():
     return res[0], res[1], res[2]
 
 
-def verilator_objdir(bench):
+COV_OBJ_ROOT = "~/.cache/commontrader-verilator-cov"
+COVX_OBJ_ROOT = "~/.cache/commontrader-verilator-covx"     # expr and toggle builds
+COV_KINDS = ("line", "expr", "toggle")
+TOGGLE_MAX_WIDTH = 640                       # bits, the widest rtl/ port (portfolio_state_t)
+COVX_SKIP = ["board_mirror"]                 # slow, adds no rtl/ coverage the others lack
+
+
+def verilator_objdir(bench, coverage=False, kinds=("line",)):
+    # env CT_VERILATOR_OBJ picks the root of the object dirs (one dir per bench
+    # inside). Coverage builds have their own root so the normal cache stays warm.
+    # Builds with expr or toggle coverage have a third root, so they never evict
+    # the default coverage build.
+    cov_root = COVX_OBJ_ROOT if set(kinds) - {"line"} else COV_OBJ_ROOT
+    root = os.environ.get("CT_VERILATOR_OBJ") or (cov_root if coverage else "")
+    if root:
+        return os.path.join(os.path.expanduser(root), bench)
     # On a Windows drive (/mnt/c/...) make is slow and unreliable, so the
     # object files go to the Linux home instead.
     if re.match(r"^/mnt/[a-z]/", REPO):
@@ -435,14 +467,24 @@ def verilator_objdir(bench):
     return "verif/build/verilator/%s/obj" % bench
 
 
-def verilator_build(vexe, bench, top, cc_jobs, logf, verbose=False, tag=""):
-    objdir = verilator_objdir(bench)
+def verilator_build(vexe, bench, top, cc_jobs, logf, verbose=False, tag="",
+                    coverage=False, kinds=("line",)):
+    objdir = verilator_objdir(bench, coverage, kinds)
     os.makedirs(os.path.join(REPO, objdir) if not os.path.isabs(objdir) else objdir,
                 exist_ok=True)
     files = [ln for ln in read_filelist(bench) if ln and not ln.startswith("#")]
     cmd = [vexe, "--binary", "--timing", "--assert", "-sv", "-Wno-fatal",
            "--timescale", "1ns/1ps", "-j", str(cc_jobs), "--top-module", top,
-           "-Mdir", objdir, "-o", "sim_" + bench] + files
+           "-Mdir", objdir, "-o", "sim_" + bench]
+    if coverage:                     # line and branch blocks plus SVA cover points
+        cmd += ["--coverage-line", "--coverage-user"]
+        if "expr" in kinds:          # expression terms
+            cmd += ["--coverage-expr"]
+        if "toggle" in kinds:        # every signal bit, both edges
+            # The widest rtl/ port is 640 bits (portfolio_state_t). Wider signals (the 10240-bit book
+            # store, bench buffers) are left out, they cost build and run time.
+            cmd += ["--coverage-toggle", "--coverage-max-width", str(TOGGLE_MAX_WIDTH)]
+    cmd += files
     logf.write("--- verilator ---\n")
     env = dict(os.environ)
     env.update(verilator_solver()[0])
@@ -554,7 +596,7 @@ def run_bench(name, ctx):
             if name == "replay":
                 os.makedirs(os.path.join(REPO, "verif", "build", "replay"), exist_ok=True)
                 p = subprocess.run(
-                    [sys.executable, "verif/csv_to_itch.py", "--events", "400",
+                    [sys.executable, "verif/tools/csv_to_itch.py", "--events", "400",
                      "--out", "verif/build/replay/replay"], cwd=REPO,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     universal_newlines=True, encoding="utf-8", errors="replace")
@@ -598,16 +640,29 @@ def bench_verilator(name, ctx, logf, tag):
     top = ctx.top[name]
     wd = os.path.join(REPO, "verif", "build", "verilator", name)
     keep_workdir(wd)
-    rc, exe = verilator_build(ctx.vexe, name, top, ctx.cc_jobs, logf, ctx.verbose, tag)
+    rc, exe = verilator_build(ctx.vexe, name, top, ctx.cc_jobs, logf, ctx.verbose, tag,
+                              ctx.coverage, ctx.cov_kinds)
     if rc:
         return None
+    dat = os.path.join(wd, "coverage.dat")       # the --binary main writes it into the cwd
+    saved = os.path.join(COV_DIR, "dat", name + ".dat")
+    if ctx.coverage:
+        for stale in (dat, saved):
+            if os.path.lexists(stale):
+                os.remove(stale)
     plus = list(ctx.plusargs)
     if name in ctx.crv:
         plus = verilator_solver()[1] + plus
     logf.write("--- run ---\n")
     env = dict(os.environ)
     env.update(verilator_solver()[0] if name in ctx.crv else {})
-    return run_step(verilator_run_cmd(exe, name, plus), wd, logf, ctx.verbose, tag, env)
+    rc = run_step(verilator_run_cmd(exe, name, plus), wd, logf, ctx.verbose, tag, env)
+    if ctx.coverage and os.path.isfile(dat):
+        os.makedirs(os.path.dirname(saved), exist_ok=True)
+        shutil.move(dat, saved)
+    elif ctx.coverage:
+        logf.write("run_tb.py: no coverage.dat written\n")
+    return rc
 
 
 #------------------------------------------------------------------------------
@@ -683,6 +738,8 @@ def make_ctx(args, top, crv):
     ctx.sim, ctx.top, ctx.crv = args.sim, top, crv
     ctx.plusargs, ctx.verbose, ctx.jobs = args.plusargs, args.verbose, args.jobs
     ctx.xsim = ctx.vexe = None
+    ctx.coverage = bool(getattr(args, "coverage", False))
+    ctx.cov_kinds = tuple(getattr(args, "cov_kinds", ("line",)))
     ctx.cc_jobs = max(1, (os.cpu_count() or 2) // args.jobs)
     if args.sim == "xsim":
         ctx.xsim = Xsim(args.synth)
@@ -706,6 +763,11 @@ def regression(args, top, order, slow, crv):
             else:
                 run_list.append(b)
 
+    covx_skipped = []
+    if not args.benches and set(args.cov_kinds) - {"line"}:
+        covx_skipped = [b for b in COVX_SKIP if b in run_list]
+        run_list = [b for b in run_list if b not in covx_skipped]
+
     args.jobs = max(1, min(args.jobs, len(run_list)))   # no idle workers
     ctx = make_ctx(args, top, crv)
 
@@ -719,6 +781,9 @@ def regression(args, top, order, slow, crv):
         say("plusargs: " + " ".join(args.plusargs))
     if skipped:
         say("quick run, skipping slow benches: " + " ".join(skipped))
+    if covx_skipped:
+        say("expr/toggle coverage: skipping " + " ".join(covx_skipped)
+            + " (name it on the command line to run it)")
     if args.sim == "verilator" and any(b in crv for b in run_list):
         warn = verilator_solver()[2]
         if warn:
@@ -728,6 +793,8 @@ def regression(args, top, order, slow, crv):
     say(paint(ROW % (width, "bench", "checks", "fails", "time", "result"), 90))
     say(table_rule(width))
 
+    if ctx.coverage:                     # only this run's benches get merged
+        shutil.rmtree(os.path.join(COV_DIR, "dat"), ignore_errors=True)
     t_start = time.time()
     total_checks = total_fails = 0
     failed = []
@@ -771,6 +838,8 @@ def regression(args, top, order, slow, crv):
         if quick:
             say(quick)
         say("Logs: " + logdir)
+        if ctx.coverage:
+            coverage_report(ctx, run_list)
         return 0
     say("  %d passed, %d failed    %s checks    %s wall"
         % (n - len(failed), len(failed), fmt_num(total_checks), fmt_time(wall)))
@@ -781,7 +850,349 @@ def regression(args, top, order, slow, crv):
     if quick:
         say(quick)
     say("Logs: " + logdir)
+    if ctx.coverage:
+        coverage_report(ctx, run_list)
     return 1
+
+
+#------------------------------------------------------------------------------
+# Coverage (Verilator --coverage)
+#------------------------------------------------------------------------------
+
+def parse_lcov(text):
+    """{file: (lines, branches)} from a Verilator lcov file, rtl/ files only.
+
+    lines is {line: hits}, branches is {(line, block, branch): hits}. Paths are
+    made relative to the repo root."""
+    out, cur = {}, None
+    for ln in text.splitlines():
+        if ln.startswith("SF:"):
+            path = ln[3:].strip()
+            if os.path.isabs(path):
+                path = os.path.relpath(path, REPO)
+            path = path.replace("\\", "/")
+            cur = out.setdefault(path, ({}, {})) if path.startswith("rtl/") else None
+        elif cur is None:
+            continue
+        elif ln.startswith("DA:"):
+            line, hits = ln[3:].split(",")[:2]
+            cur[0][int(line)] = cur[0].get(int(line), 0) + int(hits)
+        elif ln.startswith("BRDA:"):
+            line, blk, br, hits = ln[5:].split(",")[:4]
+            key = (int(line), blk, br)
+            cur[1][key] = cur[1].get(key, 0) + (0 if hits == "-" else int(hits))
+    return out
+
+
+def coverage_tables(cov):
+    """(summary text, unhit lines) from parse_lcov output."""
+    def pct(h, t):
+        return "%5.1f%%" % (100.0 * h / t) if t else "    - "
+    fmt = "  %-*s %6s %6s %7s   %6s %6s %7s"
+    width = max([20] + [len(f) for f in cov])
+    rows = [fmt % (width, "file", "lines", "total", "pct", "branch", "total", "pct")]
+    rows.append("  " + "-" * (width + 46))
+    lh = lt = bh = bt = 0
+    unhit = []
+    for f in sorted(cov):
+        lines, brs = cov[f]
+        h1 = sum(1 for v in lines.values() if v > 0)
+        h2 = sum(1 for v in brs.values() if v > 0)
+        rows.append(fmt % (width, f, h1, len(lines), pct(h1, len(lines)),
+                           h2, len(brs), pct(h2, len(brs))))
+        lh, lt, bh, bt = lh + h1, lt + len(lines), bh + h2, bt + len(brs)
+        src = read_text(os.path.join(REPO, f)).splitlines()
+        text = lambda n: src[n - 1].strip() if 0 < n <= len(src) else ""
+        for n in sorted(k for k, v in lines.items() if v == 0):
+            unhit.append((f, n, 0, "%s:%d  %s" % (f, n, text(n))))
+        for key in sorted(k for k, v in brs.items() if v == 0):
+            unhit.append((f, key[0], 1, "%s:%d  %s  [branch %s,%s unhit]"
+                          % (f, key[0], text(key[0]), key[1], key[2])))
+    rows.append("  " + "-" * (width + 46))
+    rows.append(fmt % (width, "total", lh, lt, pct(lh, lt), bh, bt, pct(bh, bt)))
+    unhit.sort(key=lambda u: (u[0], u[1], u[2], u[3]))
+    return "\n".join(rows), [u[3] for u in unhit]
+
+
+#------------------------------------------------------------------------------
+# Expression and toggle coverage (--coverage-kinds), a measurement beside the
+# line/branch table. Both read the merged .dat file directly: lcov has no place
+# for them, and its DA/BRDA records mix every point type of the file.
+#------------------------------------------------------------------------------
+
+def read_dat_points(text):
+    """[(fields, hits)] from a Verilator coverage .dat text.
+
+    fields is a dict of the record keys: f file, l line, n column, t type,
+    o comment (what is counted), h hierarchy, page."""
+    pts = []
+    for ln in text.splitlines():
+        if not ln.startswith("C '"):
+            continue
+        body, _, hits = ln[3:].rpartition("' ")
+        fields = {}
+        for part in body.split("\x01")[1:]:
+            key, _, val = part.partition("\x02")
+            fields[key] = val
+        try:
+            pts.append((fields, int(hits)))
+        except ValueError:
+            pass
+    return pts
+
+
+def strip_comments(text):
+    """Source text with comments blanked out (newlines kept, so line numbers hold)."""
+    return re.sub(r"//[^\n]*|/\*.*?\*/",
+                  lambda m: re.sub(r"[^\n]", " ", m.group(0)), text, flags=re.S)
+
+
+def parse_ports(text):
+    """[(module, first line, last line, {port: direction})] from SystemVerilog text.
+
+    Reads the ANSI header of every module: module name import ...; #(...) ( ports );"""
+    clean = strip_comments(text)
+
+    def close(i):                        # index of the bracket matching clean[i]
+        depth = 0
+        for j in range(i, len(clean)):
+            if clean[j] in "([{":
+                depth += 1
+            elif clean[j] in ")]}":
+                depth -= 1
+                if depth == 0:
+                    return j
+        return len(clean) - 1
+
+    out = []
+    for m in re.finditer(r"^[ \t]*module\s+(?:automatic\s+)?(\w+)", clean, re.M):
+        i = m.end()
+        imp = re.compile(r"\s*import\s[^;]*;")        # package imports before the ports
+        while True:
+            k = imp.match(clean, i)
+            if not k:
+                break
+            i = k.end()
+        while clean[i:i + 1].isspace():
+            i += 1
+        if clean[i:i + 1] == "#":
+            i = close(clean.index("(", i)) + 1
+            while clean[i:i + 1].isspace():
+                i += 1
+        if clean[i:i + 1] != "(":
+            continue
+        end = close(i)
+        items, depth, cur = [], 0, ""
+        for ch in clean[i + 1:end]:
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            if ch == "," and depth == 0:
+                items.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        items.append(cur)
+        ports, direction = {}, "?"
+        for it in items:
+            it = re.sub(r"=.*", "", it, flags=re.S)
+            d = re.match(r"\s*(input|output|inout)\b", it)
+            if d:
+                direction = d.group(1)
+            while re.search(r"\[[^\[\]]*\]", it):
+                it = re.sub(r"\[[^\[\]]*\]", "", it)
+            words = re.findall(r"\w+", it)
+            if words:
+                ports[words[-1]] = direction
+        first = clean.count("\n", 0, m.start(1)) + 1
+        last = clean.count("\n", 0, end) + 1
+        out.append((m.group(1), first, last, ports))
+    return out
+
+
+def norm_term(text):
+    """Term text without the width Verilator puts after a constant expression.
+
+    The same RTL term of a module built with different parameters reads
+    "(N - 32'sh1)[7:0]" in one instance and "[17:0]" in the other."""
+    return re.sub(r"\)\[\d+:0\]", ")", text)
+
+
+def expr_tables(pts):
+    """(summary text, unhit lines) for the expression points of rtl/ files.
+
+    A point is one term outcome such as "(full==0) => 1"; instances are merged,
+    so a point is hit when any instance hit it."""
+    agg = {}
+    for f, hits in pts:
+        if f.get("t") != "expr" or not f.get("f", "").startswith("rtl/"):
+            continue
+        key = (f["f"], int(f["l"]), int(f.get("n", 0)), norm_term(f.get("o", "")))
+        agg[key] = agg.get(key, 0) + hits
+    per = {}
+    for key, hits in agg.items():
+        h, t = per.get(key[0], (0, 0))
+        per[key[0]] = (h + (hits > 0), t + 1)
+    width = max([20] + [len(k) for k in per])
+    fmt = "  %-*s %6s %6s %7s"
+    rows = [fmt % (width, "file", "hit", "total", "pct"), "  " + "-" * (width + 22)]
+    th = tt = 0
+    for f in sorted(per):
+        h, t = per[f]
+        rows.append(fmt % (width, f, h, t, "%5.1f%%" % (100.0 * h / t)))
+        th, tt = th + h, tt + t
+    rows.append("  " + "-" * (width + 22))
+    rows.append(fmt % (width, "total", th, tt, "%5.1f%%" % (100.0 * th / tt if tt else 0)))
+    unhit = []
+    srcs = {}
+    for key in sorted(k for k, v in agg.items() if v == 0):
+        src = srcs.setdefault(key[0], read_text(os.path.join(REPO, key[0])).splitlines())
+        text = src[key[1] - 1].strip() if 0 < key[1] <= len(src) else ""
+        unhit.append("%s:%d  %s  [term %s]" % (key[0], key[1], text, key[3]))
+    return "\n".join(rows), unhit
+
+
+def toggle_tables(pts):
+    """(summary text, unhit lines, all-signal totals) for the toggle points of rtl/.
+
+    Which toggle points are module ports: a toggle record names the file and line
+    where the signal is declared and the signal (and bit), but not whether it is a
+    port. So the port names come from the ANSI module headers in the rtl/ sources
+    (parse_ports). A point is a port point when its line lies inside a module
+    header and the first name of its signal is a port of that module. Instances
+    and benches are merged: an edge is hit when any instance toggled it. A bit
+    counts as toggled when both edges were seen."""
+    heads = {}
+    sigs = {}                            # (file, signal) -> {edge: hits}
+    for f, hits in pts:
+        if f.get("t") != "toggle" or not f.get("f", "").startswith("rtl/"):
+            continue
+        m = re.match(r"^(.*):(\d->\d)$", f.get("o", ""))
+        if not m:
+            continue
+        e = sigs.setdefault((f["f"], int(f["l"]), m.group(1)), {})
+        e[m.group(2)] = e.get(m.group(2), 0) + hits
+    mods = {}                            # module -> {(sig, bit label): (dir, edges)}
+    for (path, line, sig), edges in sigs.items():
+        if path not in heads:
+            heads[path] = parse_ports(read_text(os.path.join(REPO, path)))
+        name = re.match(r"\w+", sig)
+        for mod, first, last, ports in heads[path]:
+            if first <= line <= last and name and name.group(0) in ports:
+                mods.setdefault((path, mod), {})[sig] = (ports[name.group(0)], edges)
+    bits_all = sum(1 for e in sigs.values())
+    hit_all = sum(1 for e in sigs.values() if e.get("0->1", 0) and e.get("1->0", 0))
+    edge_all = 2 * len(sigs)
+    edge_hit_all = sum(1 for e in sigs.values() for k in ("0->1", "1->0") if e.get(k, 0))
+    width = max([20] + [len(m[1]) for m in mods])
+    fmt = "  %-*s %7s %6s %7s   %7s %6s %7s"
+    rows = [fmt % (width, "module", "bits", "total", "pct", "edges", "total", "pct"),
+            "  " + "-" * (width + 46)]
+    unhit = []
+    tb = tt = eh = et = 0
+    for (path, mod) in sorted(mods, key=lambda k: k[1]):
+        sg = mods[(path, mod)]
+        b = sum(1 for d, e in sg.values() if e.get("0->1", 0) and e.get("1->0", 0))
+        h = sum(1 for d, e in sg.values() for k in ("0->1", "1->0") if e.get(k, 0))
+        rows.append(fmt % (width, mod, b, len(sg), "%5.1f%%" % (100.0 * b / len(sg)),
+                           h, 2 * len(sg), "%5.1f%%" % (100.0 * h / (2 * len(sg)))))
+        tb, tt, eh, et = tb + b, tt + len(sg), eh + h, et + 2 * len(sg)
+        for sig in sorted(sg):
+            d, e = sg[sig]
+            miss = [k for k in ("0->1", "1->0") if not e.get(k, 0)]
+            if miss:
+                unhit.append("%s  %s  %s  %s  never %s" % (mod, sig.split("[")[0], sig,
+                             d, " or ".join(miss)))
+    rows.append("  " + "-" * (width + 46))
+    rows.append(fmt % (width, "ports total", tb, tt, "%5.1f%%" % (100.0 * tb / tt if tt else 0),
+                       eh, et, "%5.1f%%" % (100.0 * eh / et if et else 0)))
+    rows.append(fmt % (width, "all signals", hit_all, bits_all,
+                       "%5.1f%%" % (100.0 * hit_all / bits_all if bits_all else 0),
+                       edge_hit_all, edge_all,
+                       "%5.1f%%" % (100.0 * edge_hit_all / edge_all if edge_all else 0)))
+    return "\n".join(rows), unhit
+
+
+def coverage_report(ctx, benches):
+    """Merge the benches' coverage.dat files, write the reports under verif/build/coverage."""
+    say()
+    dats = [os.path.join(COV_DIR, "dat", b + ".dat") for b in benches]
+    missing = [b for b, d in zip(benches, dats) if not os.path.isfile(d)]
+    dats = [d for d in dats if os.path.isfile(d)]
+    if missing:
+        say("coverage: no coverage.dat from: " + " ".join(missing))
+    if not dats:
+        say("coverage: nothing to merge")
+        return
+    tool = os.path.join(os.path.dirname(os.path.realpath(ctx.vexe)), "verilator_coverage")
+    if not os.path.isfile(tool):
+        tool = shutil.which("verilator_coverage") or tool
+    merged = os.path.join(COV_DIR, "merged.dat")
+    info = os.path.join(COV_DIR, "merged.info")
+    annot = os.path.join(COV_DIR, "annotated")
+    shutil.rmtree(annot, ignore_errors=True)
+    kinds = ctx.cov_kinds
+    extra = bool(set(kinds) - {"line"})
+    lcov_src = merged                    # what the lcov file and annotation are made from
+    if extra:
+        lcov_src = os.path.join(COV_DIR, "merged_line.dat")
+    steps = [[tool, "--write", merged] + dats]
+    with open(os.path.join(COV_DIR, "merge.log"), "w", encoding="utf-8") as logf:
+        if run_step(steps[0], REPO, logf):
+            say("coverage: verilator_coverage failed, see %s/merge.log" % os.path.relpath(COV_DIR, REPO))
+            return
+        if extra:
+            # The lcov file would mix in the expr and toggle points (extra DA and
+            # BRDA records), so the line/branch/user points go to their own file.
+            text = read_text(merged)
+            keep = [ln for ln in text.splitlines()
+                    if not ln.startswith("C '")
+                    or not re.search(r"\x01t\x02(expr|toggle)\x01", ln)]
+            with open(lcov_src, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(keep) + "\n")
+        for cmd in ([tool, "--write-info", info, lcov_src],
+                    [tool, "--annotate", annot, "--annotate-min", "1",
+                     "--annotate-points", lcov_src]):
+            if run_step(cmd, REPO, logf):
+                say("coverage: verilator_coverage failed, see %s/merge.log" % os.path.relpath(COV_DIR, REPO))
+                return
+    summary, unhit = coverage_tables(parse_lcov(read_text(info)))
+    with open(os.path.join(COV_DIR, "summary.txt"), "w", encoding="utf-8") as f:
+        f.write(summary + "\n")
+    with open(os.path.join(COV_DIR, "unhit.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(unhit) + ("\n" if unhit else ""))
+    say("Coverage of rtl/ (%d benches merged), line and branch%s:"
+        % (len(dats), "" if extra else ", no toggle"))
+    say(summary)
+    say()
+    say("Merged data, lcov, annotated sources, summary.txt and unhit.txt "
+        "(%d points) in %s/" % (len(unhit), os.path.relpath(COV_DIR, REPO)))
+    if extra:
+        extra_report(read_text(merged), kinds)
+
+
+def extra_report(dat_text, kinds):
+    """Expression and toggle tables from the merged .dat, a measurement and not a gate."""
+    pts = read_dat_points(dat_text)
+    for name, wanted in (("expr", "expr" in kinds), ("toggle", "toggle" in kinds)):
+        if not wanted:
+            continue
+        if name == "expr":
+            table, unhit = expr_tables(pts)
+            title = "Expression coverage of rtl/ (terms hit out of total)"
+        else:
+            table, unhit = toggle_tables(pts)
+            title = ("Toggle coverage of rtl/ module ports (a bit counts when both edges "
+                     "were seen), all signals for comparison")
+        with open(os.path.join(COV_DIR, "summary_%s.txt" % name), "w", encoding="utf-8") as f:
+            f.write(table + "\n")
+        with open(os.path.join(COV_DIR, "unhit_%s.txt" % name), "w", encoding="utf-8") as f:
+            f.write("\n".join(unhit) + ("\n" if unhit else ""))
+        say()
+        say(title + ":")
+        say(table)
+        say("%d unhit points in %s/unhit_%s.txt" % (len(unhit), os.path.relpath(COV_DIR, REPO), name))
 
 
 #------------------------------------------------------------------------------
@@ -1025,6 +1436,16 @@ def parse_args(argv):
                     help="xsim with the real Xilinx primitives (env SYNTH=1 too)")
     ap.add_argument("--seeds", nargs=2, type=int, metavar=("LO", "HI"),
                     help="seed sweep of the random benches")
+    ap.add_argument("--coverage", action="store_true",
+                    help="Verilator line, branch and SVA cover coverage of rtl/, merged "
+                         "into verif/build/coverage")
+    ap.add_argument("--cov-dir", default=None, metavar="DIR",
+                    help="write coverage results to DIR (repo-relative) instead of "
+                         "verif/build/coverage, so parallel runs do not collide")
+    ap.add_argument("--coverage-kinds", default=None, metavar="LIST",
+                    help="with --coverage (implied): comma list of line, expr, toggle "
+                         "(default line). expr and toggle are an extra measurement of "
+                         "rtl/ with its own object cache, line/branch numbers unchanged")
     ap.add_argument("--clean", action="store_true", help="delete verif/build")
     ap.add_argument("--all", action="store_true",
                     help="with --clean: accepted, changes nothing (the replay data "
@@ -1040,6 +1461,13 @@ def parse_args(argv):
                      if args.sim == "verilator" else 1)
     if os.environ.get("SYNTH") == "1":
         args.synth = True
+    kinds = [k for k in (args.coverage_kinds or "line").split(",") if k]
+    bad = [k for k in kinds if k not in COV_KINDS]
+    if bad or not kinds:
+        ap.error("--coverage-kinds takes a comma list of %s" % ", ".join(COV_KINDS))
+    args.cov_kinds = tuple(k for k in COV_KINDS if k in kinds or k == "line")
+    if args.coverage_kinds:
+        args.coverage = True
     return ap, args
 
 
@@ -1052,6 +1480,9 @@ def main(argv=None):
     os.chdir(REPO)
     setup_color()
     ap, args = parse_args(argv)
+    if args.cov_dir:
+        global COV_DIR
+        COV_DIR = os.path.join(REPO, args.cov_dir)
 
     if args.probe:
         v = find_verilator()
@@ -1078,6 +1509,11 @@ def main(argv=None):
         if args.synth:
             ap.error("--synth works only with --sim xsim (the real Xilinx primitives "
                      "exist only in xsim)")
+    if args.coverage:
+        if args.sim != "verilator":
+            ap.error("--coverage works only with --sim verilator")
+        if args.seeds:
+            ap.error("--coverage and --seeds do not combine (run the benches once)")
     if args.gui:
         if len(args.benches) != 1:
             ap.error("--gui needs exactly one bench name")

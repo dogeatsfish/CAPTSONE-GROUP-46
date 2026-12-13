@@ -21,14 +21,26 @@ python verif/run_tb.py +SEED=42             # pass a plusarg to every bench
 python verif/run_tb.py parser -v            # also print the simulator's output
 python verif/run_tb.py parser --gui         # xsim: build one bench, open the waveform viewer
 python verif/run_tb.py --synth integration  # xsim with the real Xilinx primitives
+python verif/run_tb.py --sim verilator --coverage   # line, branch and SVA cover coverage of rtl/
 python verif/run_tb.py --clean              # delete everything generated (verif/build)
 ```
 
-Every option works with `--sim verilator` except `--gui` and `--synth`.
+Every option works with `--sim verilator` except `--gui` and `--synth`. `--coverage` works only with Verilator.
 
 A bench **passes** when its last line says `N checks, 0 failures` and its log has no `[SVA-FAIL]`. A
 bench with no summary line fails, so a bench that silently stops checking can't look green. Logs are
 in `verif/build/logs/<simulator>/<bench>.log`. The summary table shows the seconds each bench took.
+
+### Before a push
+
+Regular work uses only `python verif/run_tb.py --sim verilator` (about 1 minute). Once before a
+push, run these three and fix anything that fails.
+
+| Step | Command | Time |
+|---|---|---|
+| 1 | `python verif/run_tb.py` (the xsim full suite) | about 11 min |
+| 2 | `python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle` | about 1 min warm, 3 to 4 min cold |
+| 3 | `python verif/mutate.py` | about 11 min, about 3 min from the cache |
 
 ### Words used here
 
@@ -89,17 +101,17 @@ by default. `C:\Users\<you>\.wslconfig` raises it.
 verif/
   run_tb.py            builds and runs each bench in its own folder, reads the summary
                        line, counts [SVA-FAIL], exits 1 on any failure
-  benches.sh           bench name -> top module, run order, slow and random benches
   filelists/<bench>.f  source files for that bench, in compile order
   tb/                  testbenches: <block>/, sva/ (assertions), common/ (shared code)
-  tools/               C++ and shell tools for board_mirror
+  tools/               benches.txt (bench name -> top module, run order, slow and random
+                       benches), csv_to_itch.py (makes the replay bench's input), and the
+                       C++ and shell tools for board_mirror
   board_mirror/        checked-in input frames and the golden orders
-  csv_to_itch.py       makes the replay bench's input
   build/               everything generated (gitignored)
     xsim/<bench>/  verilator/<bench>/  logs/  replay/  tools/  crv/
 ```
 
-`benches.sh` is a list, not a script to run. The Vivado Tcl helpers read it too.
+`tools/benches.txt` is a list, not a script to run. The Vivado Tcl helpers read it too.
 
 ## The benches
 
@@ -107,16 +119,16 @@ Times are xsim, from a 4-core / 8-thread laptop (i5-1035G7, 8 GB) with nothing e
 
 | Bench | What it checks | Time |
 |---|---|---|
-| `clk_rst_gen` | reset debounce, PHY reset, MMCM sequencing, link-flap and lock-loss recovery (real ms timers) | 48 s |
+| `clk_rst_gen` | reset debounce, PHY reset, MMCM sequencing, link-flap and lock-loss recovery (T6a, T6b: the clock watchdog) (real ms timers) | 48 s |
 | `cdc_fifo` | Gray-pointer FIFO, full/empty corners, almost-full | 15 s |
-| `rx_mac`, `tx_mac` | RGMII in/out, preamble/header/FCS, CRC errors, EtherType filter, runts | 17 s, 13 s |
-| `parser` | ITCH decode, order table, UDP checksum, packet filter, FS-2 latency | 16 s |
-| `order_book` | directed book transactions, top-of-book strobes | 17 s |
+| `rx_mac`, `tx_mac` | RGMII in/out, preamble/header/FCS, CRC errors, EtherType filter, runts. `tx_mac` T4b, T7, T8: frame edge cases | 17 s, 13 s |
+| `parser` | ITCH decode, order table, UDP checksum, packet filter, FS-2 latency. P-p, P-q: more frame cases | 16 s |
+| `order_book` | directed book transactions, top-of-book strobes. T18 to T21: more depth and corner cases | 17 s |
 | `order_book_crv` | **random** book traffic vs an independent reference book, after every transaction | 18 s |
-| `alpha_engine`, `portfolio_state` | strategy decisions. Cash and position updates | 17 s, 13 s |
-| `risk_gateway` | all six checks, 8-entry order queue (`frame_open`/`frame_good`/`frame_bad`), blacklist, token refunds | 29 s |
-| `tx_gen` | OUCH bytes, IPv4/UDP wrapping, start gate | 14 s |
-| `integration` | **whole chip**, hand-built packets, field-by-field OUCH check. T9c / T9d: a two-message frame with a bad / good FCS (the order waits for the verdict, then is dropped / leaves). T9 also checks the bad-frame counter and LED. T11: latency probe, prints the `[LAT]` table | 22 s |
+| `alpha_engine`, `portfolio_state` | strategy decisions (D3 and phase E: more cases). Cash and position updates (T6 to T12) | 17 s, 13 s |
+| `risk_gateway` | all six checks (T9f, T12 added), 8-entry order queue (`frame_open`/`frame_good`/`frame_bad`), blacklist, token refunds | 29 s |
+| `tx_gen` | OUCH bytes, IPv4/UDP wrapping, start gate (T4: more cases) | 14 s |
+| `integration` | **whole chip**, hand-built packets, field-by-field OUCH check. T9c / T9d: a two-message frame with a bad / good FCS (the order waits for the verdict, then is dropped / leaves). T9 also checks the bad-frame counter and LED. T11: latency probe, prints the `[LAT]` table. T8b, T12 to T14: event counters stop at 65535 and the timestamp wraps (`force` and `release`) | 22 s |
 | `replay` | whole chip, 400 events of the SW's market data, book vs a Python model. Each order's latency against its own frame | 23 s |
 | `integration_crv` | whole chip, **random** traffic, error frames, every egress frame decoded. B1 to B4: no order from a bad frame reaches the TX generator. B2b: `rx_bad_frame_count` equals the bad-FCS frames sent. F7: each order's latency against its own frame | 30 s |
 | `board_mirror` | whole chip **as built** (no parameter overrides), fed exactly what the SW sends, decoded with the SW's own code. 28 orders in the golden file. It also waits out the alpha cooldown within the software's real gap. Each order's latency against its own frame | 6 min |
@@ -185,9 +197,50 @@ databases (`verif/build/crv/xsim/<bench>/xcrg_report/`) and lists any coverage b
 A seed means a different random stream on each simulator, so reproduce a failure on the simulator
 that found it.
 
+## Coverage
+
+```bash
+python verif/run_tb.py --sim verilator --coverage            # all benches
+python verif/run_tb.py --sim verilator --coverage parser     # just these
+```
+
+Verilator only. It cannot combine with `--seeds`. Each bench is built with line and branch
+coverage plus the SVA `cover` points. The runs are merged and a per-file table for `rtl/` is
+printed. Everything goes to `verif/build/coverage/`. Today line is 100 % (1474 lines), branch
+100 % (1643), expression 100 % (659 terms) and port toggle 100 % (2887 bits).
+
+| File | Content |
+|---|---|
+| `merged.dat`, `merged.info` | the merged data, and the same as an lcov file |
+| `summary.txt` | the per-file table (lines and branches hit out of total) |
+| `unhit.txt` | every unhit line or branch in `rtl/`, one per line as `file:line  source text` |
+| `annotated/` | the source files, with `%` in front of lines that were never hit |
+
+Coverage builds use their own object folder (`~/.cache/commontrader-verilator-cov/`), so the normal
+build cache stays warm. The env var `CT_VERILATOR_OBJ` sets another root for the object folders.
+
+Two more kinds are a one-off measurement, not a gate:
+
+```bash
+python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle
+```
+
+`expr` counts the terms of every condition. The same term of a module built with different parameters is merged, so a term counts as hit when any instance hit it. `toggle` counts both edges of every bit, and the report keeps only the ports of `rtl/` modules (the all-signal total is shown for comparison). The tables go to `summary_expr.txt` and `summary_toggle.txt`, the misses to `unhit_expr.txt` and `unhit_toggle.txt`. The line and branch table does not change. These builds use `~/.cache/commontrader-verilator-covx/`. The run skips `board_mirror` (slow, and it adds nothing the others lack) unless you name it. Toggle is built with `--coverage-max-width 640`, the width of the widest port (`portfolio_state_t`), which leaves out the 10240-bit order book store and bench buffers. A warm run takes about 1 minute, a cold run 3 to 4 minutes. `--coverage-kinds` implies `--coverage`.
+
+To leave a line out on purpose, wrap it and say why in a comment:
+
+```systemverilog
+// unreachable: the FSM encoding has no state 7
+// verilator coverage_off
+default: state <= IDLE;
+// verilator coverage_on
+```
+
+A pragma excludes the whole line it wraps. Wide struct ports such as the 144-bit `m_axis_order_tdata` show unreliable toggle data in Verilator, so they are checked by value. Reaching 65535 events or a timestamp wrap uses `force` and `release` on the register for one cycle (see T13 of `commontrader_top_tb`).
+
 ## Stimulus generators
 
-**`replay`: `verif/csv_to_itch.py`** turns the SW's market-data CSV
+**`replay`: `verif/tools/csv_to_itch.py`** turns the SW's market-data CSV
 (`sw/data_pipeline/data/synthetic_mbo_stream.csv`) into Ethernet frames and runs a reference order
 book alongside, so the bench knows the expected top of book. `run_tb.py` regenerates
 `verif/build/replay/replay_*.hex` before each run.
@@ -228,7 +281,7 @@ bucket is empty or an alpha cooldown is running, so it accepts the same orders t
    `$display("  <name>_tb : %0d checks, %0d failures", checks, errors);`
 2. `verif/filelists/<bench>.f`: sources in compile order, then the
    `verif/tb/sva/<module>_sva.sv` of each RTL module it includes, then the testbench last.
-3. One line in `BENCH_TOP` and one in `BENCH_ORDER` in `verif/benches.sh`.
+3. One line in `BENCH_TOP` and one in `BENCH_ORDER` in `verif/tools/benches.txt`.
 4. Run it on Verilator. The xsim full suite runs once, before a push.
 
 ## Assertions (SVA)
@@ -249,6 +302,36 @@ many were hit.
 | `pre_trade_risk_gateway` | output holds until `tready`, queue pointers in order and 8 entries or fewer, no output once the kill switch is latched, bucket at most `RATE_TOKENS` |
 | `outbound_tx_generator` | `tready` low during a frame, one 77-byte frame per trade, one `tlast` |
 | `clk_rst_gen` | RX reset releases after core reset, each releases on its own clock edge |
+
+## Mutation testing
+
+A mutant is the RTL with one line broken on purpose. A good bench fails on it. `verif/mutants.txt` lists the mutants and `verif/mutate.py` applies each one to a copy under `verif/build/mutants/` (never to `rtl/`) and runs the benches listed for it.
+
+```
+python verif/mutate.py                 # every mutant
+python verif/mutate.py t_kill_unlatched ps_step   # chosen mutants
+python verif/mutate.py --check         # only check the list, no simulation
+python verif/mutate.py -j 2            # mutants at once (default 4)
+python verif/mutate.py --rebuild       # ignore the cached simulators
+python verif/mutate.py --keep          # keep the mutated source and run folders
+```
+
+It runs on Verilator and re-runs itself in WSL like `run_tb.py`. Each result is one of these.
+
+- `CAUGHT` is a bench failing, with the first failing check printed. This is the goal.
+- `SURVIVED (line ran)` means every bench passed and the changed line was executed. The benches have a checking gap.
+- `SURVIVED (line never ran)` means no bench reached the line. The stimulus has a gap. `(line has no coverage point)` means the line is a declaration, so coverage cannot say.
+  The two line notes need `verif/build/coverage/merged.info` from a `--coverage` run.
+- `EQUIVALENT` is a survivor with an `equivalent:` reason in the list. The edit cannot change any behaviour.
+- `BROKEN` means the mutant did not build. `STALE` means its `find` text is gone or not unique. `TIMEOUT` means a run hit `--timeout` and counts as caught.
+
+The score is caught / (mutants - broken - equivalent). The exit code is 1 when anything survived, broke or went stale.
+
+Each mutant and bench is built once and cached in `verif/build/mutants/`. The cache key covers every input (the mutated RTL, the bench, the filelist and the tool flags), so a change to a bench or to `rtl/` rebuilds only what it touches.
+
+Run it by hand before a release and after a bench changes. Verilator is two state, so run any survivor once on xsim before a release. A new check comes with a mutant in `verif/mutants.txt` that the check catches.
+
+There are 150 mutants. 147 are caught and 3 are equivalent (`ps_cond`, `p_no1fffe`, `c_up_int`), so the score is 100 %. A full run takes about 11 minutes. A rerun with everything cached takes about 3 minutes (2 min 48 s measured). The slow part is the `clk_rst_gen` bench, which needs 50 to 90 s per mutant. In `mutants.txt` a multi-line `find` text uses `\n`.
 
 ## xsim pitfalls (2025.2)
 
@@ -274,6 +357,12 @@ many were hit.
   result to a variable first.
 - `-testplusarg NAME=value` on the xsim command line breaks on the `=`.
   `run_tb.py` passes plusargs through a `-f` file instead.
+- `wait (int'(dut.enum_signal) == N)` on a hierarchical enum never wakes.
+  Mirror it into an `int` with `always @(dut.enum_signal) i = int'(dut.enum_signal);`
+  and wait on that.
+- `release` of a forced net driven by a submodule output takes effect only
+  when the driver next changes, so a one-cycle force pulse is seen on two
+  edges. Force the idle value (`force n = 1'b0;`) before `release n;`.
 
 ## Vivado GUI (waveforms in the IDE)
 

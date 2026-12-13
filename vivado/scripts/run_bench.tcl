@@ -37,7 +37,7 @@
 # auto-supplies +FRAMES/+LENS/+TOB pointing back up to the repo's verif/ dir (a
 # spaceless relative path -- absolute paths would break on the space in the
 # ".../UW Programming/..." project location). Generate the fixtures first with
-#   python verif/csv_to_itch.py --events 400 --out verif/build/replay/replay
+#   python verif/tools/csv_to_itch.py --events 400 --out verif/build/replay/replay
 #==============================================================================
 
 proc run_bench {simset {plusargs {}} {runtime -all}} {
@@ -55,7 +55,7 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
       set repo [file normalize "[get_property DIRECTORY [current_project]]/.."]
       if {![file exists "$repo/verif/build/replay/replay_frames.hex"]} {
         puts "WARNING: $repo/verif/build/replay/replay_frames.hex not found -- generate it first with:"
-        puts "         python verif/csv_to_itch.py --events 400 --out verif/build/replay/replay"
+        puts "         python verif/tools/csv_to_itch.py --events 400 --out verif/build/replay/replay"
       }
       lappend plusargs FRAMES=../../../../../verif/build/replay/replay_frames.hex \
                        LENS=../../../../../verif/build/replay/replay_lens.hex \
@@ -99,7 +99,7 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
 # --sim xsim is the better tool; it exercises the same xsim on the same sources.
 #------------------------------------------------------------------------------
 proc run_all_bench {{plusargs {}}} {
-  # Unit-first / integration-last, matching verif/benches.sh BENCH_ORDER.
+  # Unit-first / integration-last, matching verif/tools/benches.txt BENCH_ORDER.
   set order {cdc_fifo rx_mac tx_mac parser order_book order_book_crv \
              alpha_engine risk_gateway tx_gen integration replay integration_crv}
   # Append any other sim_* sets that exist but aren't listed, so none are missed.

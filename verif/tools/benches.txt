@@ -1,10 +1,10 @@
 #==============================================================================
-# Bench manifest -- read by verif/run_tb.py and create_sim_sets.tcl, not executed.
+# Bench manifest -- a plain list, read by verif/run_tb.py, verif/mutate.py and
+# create_sim_sets.tcl. It is never run as a script.
 #
 # ONE definition of what benches exist, what their top module is called, and
 # which filelist builds them. verif/run_tb.py and vivado/scripts/create_sim_sets.tcl
-# READ this file with regular expressions (bash does not source it any more), so
-# keep the formats: one [name]="top" line per bench inside BENCH_TOP=( ... ), and
+# read this file with regular expressions, so keep the formats: one [name]="top" line per bench inside BENCH_TOP=( ... ), and
 # plain names separated by white space in the other arrays.
 #
 # Adding a bench: drop a filelist in verif/filelists/<name>.f, add one line here,
