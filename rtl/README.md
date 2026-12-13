@@ -108,7 +108,7 @@ generator builds one frame at a time (77 bytes).
 A latency number means nothing without its two end points. The same design
 gives three answers.
 
-```
+```text
  cable --> [ PHY ] --pins--> [ RX MAC | FIFO | parser  book  alpha  risk  TX gen | FIFO | TX MAC ] --pins--> [ PHY ] --> cable
                                               |<------------ core: 107 ns ------------>|
                              |<-------------------- pin to pin: 212 ns -------------------->|
@@ -117,9 +117,9 @@ gives three answers.
 
 | Scope | How we know it |
 |---|---|
-| Core | simulation. On the board, the 2-byte trailer in every order (TODO 10) |
-| Pin to pin | simulation (T11). On the board, two debug pins and a scope (TODO 3) |
-| Wire to wire | estimate. Similar PHYs take 330 to 390 ns together, ours publishes no figure (TODO 3) |
+| Core | simulation. On the board, the 2-byte trailer in every order (TODO 9) |
+| Pin to pin | simulation (T11). On the board, two debug pins and a scope (TODO 2) |
+| Wire to wire | estimate. Similar PHYs take 330 to 390 ns together, ours publishes no figure (TODO 2) |
 
 Published systems, for scale. The record holders use 10 GbE straight into
 the FPGA's transceivers, with no PHY chip and 0.8 ns per byte instead of our 8 ns.
@@ -135,7 +135,7 @@ the FPGA's transceivers, with no PHY chip and 0.8 ns per byte instead of our 8 n
 To compare two alpha engines, keep everything else fixed and multiply the
 engine's cycles by the clock period the whole design closes at. A cycle saved
 that forces a slower clock slows every other stage too. The biggest savings
-left are the two CDC FIFOs (about 45 ns) and 250 MHz (about 11 ns), TODO 6.
+left are the two CDC FIFOs (about 45 ns) and 250 MHz (about 11 ns), TODO 5.
 
 ## Board facts
 
@@ -252,7 +252,7 @@ streams will not agree.
 ## Timing
 
 Last build (H4, 2026-12-08, RTL of commit `7d00b52`, reports in
-`vivado/report_h4/`, gitignored): **all constraints met** at 225 MHz.
+`vivado/build/impl_reports/`, gitignored): **all constraints met** at 225 MHz.
 
 | Clock | Worst setup slack | Worst hold slack |
 |---|---|---|
@@ -268,7 +268,7 @@ CDC has no Critical item. 79 CDC-1 and 14 CDC-7 endpoints are waived, each
 with its reason in the constraint file. Methodology warning PDRC-190 x6 (TX
 FIFO pointer synchroniser flops not in one slice) is noted, not fixed. The
 warnings of a build are checked with `vivado/scripts/check_warnings.py`
-(TODO 2 "Vivado tool warnings").
+(`vivado/README.md`, section 2).
 
 ### Why 225 MHz and not 250 MHz
 

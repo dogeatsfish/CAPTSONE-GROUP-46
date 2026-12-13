@@ -15,23 +15,22 @@ title.
 | #  | Item                                                                                    | Area       | Owner   |
 | -- | --------------------------------------------------------------------------------------- | ---------- | ------- |
 | 1  | [RGMII timing margin](#1-rgmii-timing-margin)                                            | HW timing  | Victor  |
-| 2  | [Vivado tool warnings](#2-vivado-tool-warnings)                                          | HW test    | Victor  |
-| 3  | [Latency measurement on the board](#3-latency-measurement-on-the-board)                  | HW test    | Victor  |
-| 4  | [Bigger order book and engine](#4-bigger-order-book-and-engine)                          | HW feature | Victor  |
-| 5  | [Configurable markets and strategy](#5-configurable-markets-and-strategy)                | HW feature | Collins |
-| 6  | [250 MHz and leaner CDC FIFOs](#6-250-mhz-and-leaner-cdc-fifos)                          | HW timing  | Victor  |
-| 7  | [PCIe register file and OUCH ingress](#7-pcie-register-file-and-ouch-ingress)            | HW feature | Owen    |
-| 8  | [Symbol identity](#8-symbol-identity)                                                    | HW ↔ SW   | SW + HW |
-| 9  | [Price range](#9-price-range)                                                            | HW ↔ SW   | both    |
-| 10 | [Latency trailer is ignored](#10-latency-trailer-is-ignored)                             | HW ↔ SW   | SW      |
-| 11 | [Order acknowledgements](#11-order-acknowledgements)                                     | HW ↔ SW   | team    |
-| 12 | [Online mode on native Windows](#12-online-mode-on-native-windows)                       | SW         | SW      |
-| 13 | [Compile API is synthesis-only](#13-compile-api-is-synthesis-only)                       | SW         | SW      |
-| 14 | [Database tables not populated](#14-database-tables-not-populated)                       | SW         | SW      |
-| 15 | [UI: depth ladder and order blotter](#15-ui-depth-ladder-and-order-blotter)              | SW         | Nikola  |
-| 16 | [`DatabaseL1Reader` is a stub](#16-databasel1reader-is-a-stub)                         | SW         | SW      |
-| 17 | [Most Python code has no tests](#17-most-python-code-has-no-tests)                       | process    | SW      |
-| 18 | [Requirements table and release checklist](#18-requirements-table-and-release-checklist) | process    | HW      |
+| 2  | [Latency measurement on the board](#2-latency-measurement-on-the-board)                  | HW test    | Victor  |
+| 3  | [Bigger order book and engine](#3-bigger-order-book-and-engine)                          | HW feature | Victor  |
+| 4  | [Configurable markets and strategy](#4-configurable-markets-and-strategy)                | HW feature | Collins |
+| 5  | [250 MHz and leaner CDC FIFOs](#5-250-mhz-and-leaner-cdc-fifos)                          | HW timing  | Victor  |
+| 6  | [PCIe register file and OUCH ingress](#6-pcie-register-file-and-ouch-ingress)            | HW feature | Owen    |
+| 7  | [Symbol identity](#7-symbol-identity)                                                    | HW ↔ SW   | SW + HW |
+| 8  | [Price range](#8-price-range)                                                            | HW ↔ SW   | both    |
+| 9  | [Latency trailer is ignored](#9-latency-trailer-is-ignored)                             | HW ↔ SW   | SW      |
+| 10 | [Order acknowledgements](#10-order-acknowledgements)                                     | HW ↔ SW   | team    |
+| 11 | [Online mode on native Windows](#11-online-mode-on-native-windows)                       | SW         | SW      |
+| 12 | [Compile API is synthesis-only](#12-compile-api-is-synthesis-only)                       | SW         | SW      |
+| 13 | [Database tables not populated](#13-database-tables-not-populated)                       | SW         | SW      |
+| 14 | [UI: depth ladder and order blotter](#14-ui-depth-ladder-and-order-blotter)              | SW         | Nikola  |
+| 15 | [`DatabaseL1Reader` is a stub](#15-databasel1reader-is-a-stub)                         | SW         | SW      |
+| 16 | [Most Python code has no tests](#16-most-python-code-has-no-tests)                       | process    | SW      |
+| 17 | [Requirements table and release checklist](#17-requirements-table-and-release-checklist) | process    | HW      |
 
 These look like bugs but are **by design**:
 
@@ -77,26 +76,7 @@ These look like bugs but are **by design**:
   board's orders without CRC errors.
 - **Owner:** Victor.
 
-### 2. Vivado tool warnings
-
-- **Problem:** nobody has gone through what Vivado reports. The 2026-12-08
-  build has 223 CDC-15 and 4 CDC-6 warnings in `report_cdc`, 59 methodology
-  checks (DPIR-1 x46, PDRC-190 x6, SYNTH-10 x4, TIMING-47 x2, TIMING-9 x1), 15
-  DRC checks (DSP pipelining), and the warnings in the synthesis and
-  implementation logs. Much of it is sorted already. What remains:
-  - CDC-15 (225): two `create_waiver` lines for the RX FIFO memory feeding
-    the parser, to be added to the constraint file at the next implementation
-    run.
-  - DSP pipelining warnings (DPIR-1 and the 15 DRC checks): a later item.
-  - Run `vivado/scripts/check_warnings.py` after every build and look at
-    anything new.
-- **Fix:** fix each warning, or write down why it is harmless: a waiver with a
-  reason in the constraint file for report warnings, a table in
-  `vivado/README.md` for log warnings.
-- **Check:** every warning of a build is in the list of known ones.
-- **Owner:** Victor.
-
-### 3. Latency measurement on the board
+### 2. Latency measurement on the board
 
 - **Problem:** the 212 ns pin-to-pin figure (`rtl/README.md`, "How fast is
   it") is simulation only, and the PHY on each side is not in it. Our PHY
@@ -114,7 +94,7 @@ These look like bugs but are **by design**:
 
 ## Hardware features
 
-### 4. Bigger order book and engine
+### 3. Bigger order book and engine
 
 - **Problem:** 5 assets × 16 levels, 1024 tracked orders (`NUM_ASSETS`,
   `NUM_LEVELS` and `NUM_LIVE_ORDERS` in `ct_pkg.sv`).
@@ -127,16 +107,16 @@ These look like bugs but are **by design**:
 - **Check:** CRV benches pass at the new size, timing met.
 - **Owner:** Victor.
 
-### 5. Configurable markets and strategy
+### 4. Configurable markets and strategy
 
 - **Problem:** tickers are hardcoded in two places
   (`asset_of` in `portfolio_state.sv`, `ticker_of` in `alpha_engine_core.sv`), and the pair
   strategy trades assets 0/1 (`PAIR_A`, `PAIR_B`).
-- **Fix:** one symbol table in `ct_pkg`, later a register (needs item 7).
+- **Fix:** one symbol table in `ct_pkg`, later a register (needs item 6).
 - **Check:** changing markets needs no RTL edit outside `ct_pkg`.
 - **Owner:** Collins.
 
-### 6. 250 MHz and leaner CDC FIFOs
+### 5. 250 MHz and leaner CDC FIFOs
 
 - **Problem:** two limits on speed. Do this item last: it changes clocking
   and reset sequencing, and every latency number measured before it.
@@ -158,11 +138,14 @@ These look like bugs but are **by design**:
     The link watchdog must still work: the RX clock stops when the cable is
     pulled. Changes reset sequencing in `clk_rst_gen.sv`.
   - Maybe use 200Mhz board clock instead?
+  - DSP pipelining: Vivado suggests extra DSP registers in `u_risk` and the
+    portfolio multiplier (DPIR-1 x46, DPIP-1 x4, DPOP-2 x5 at build H5). Timing
+    is met at 225 MHz, so these only matter here.
 - **Check:** WNS ≥ 0 at 250 MHz; same benches pass; `integration` T11
   (`[LAT]` lines) before and after.
 - **Owner:** Victor.
 
-### 7. PCIe register file and OUCH ingress
+### 6. PCIe register file and OUCH ingress
 
 - **Problem:** risk limits and the kill switch can't be changed from the host
   (FS-10), and the board can't receive OUCH acknowledgements (FS-22/23).
@@ -174,17 +157,17 @@ These look like bugs but are **by design**:
 
 ## HW ↔ SW
 
-### 8. Symbol identity
+### 7. Symbol identity
 
 - **Problem:** the SW sends every message with Stock Locate 1, so only the MSFT
   book is used and the pair strategy (assets 0/1) never sees asset 0. The
   market-data CSV has no symbol column.
 - **Fix:** add a symbol column in `sw/data_pipeline/src/cmd_L1_to_L3.py` mapped
-  to locates 0–4, or item 5. The DB schema (FS-15) may need it too.
+  to locates 0–4, or item 4. The DB schema (FS-15) may need it too.
 - **Check:** `replay` and `board_mirror` run with real symbols.
 - **Owner:** SW pipeline + HW.
 
-### 9. Price range
+### 8. Price range
 
 - **Problem:** prices travel as uint32 × 10⁴, so the maximum is $429,496. The
   data peaks at $301,000; a higher price wraps silently.
@@ -192,7 +175,7 @@ These look like bugs but are **by design**:
 - **Check:** the SW rejects or clamps out-of-range prices.
 - **Owner:** both.
 
-### 10. Latency trailer is ignored
+### 9. Latency trailer is ignored
 
 - **Problem:** every board order carries 2 bytes of latency after the OUCH
   message (FS-12); the SW decodes the 47-byte message and drops them.
@@ -200,17 +183,17 @@ These look like bugs but are **by design**:
 - **Check:** the UI shows per-order board latency.
 - **Owner:** SW.
 
-### 11. Order acknowledgements
+### 10. Order acknowledgements
 
 - **Problem:** the SW sends a reply for every order; the board drops it at its
   port filter. Nothing reconciles `UserRefNum`.
-- **Fix:** decide whether acks are in scope; the RTL side is item 7.
+- **Fix:** decide whether acks are in scope; the RTL side is item 6.
 - **Check:** a team decision written here.
 - **Owner:** team.
 
 ## Software
 
-### 12. Online mode on native Windows
+### 11. Online mode on native Windows
 
 - **Problem:** the `pymodule` Windows build excludes `online_simulation.cpp`
   (`CT_NO_ONLINE_SIM`), so Windows users need WSL2. `socket_compat.h` now wraps
@@ -219,7 +202,7 @@ These look like bugs but are **by design**:
 - **Check:** `make pymodule` with online support builds and runs on Windows.
 - **Owner:** SW.
 
-### 13. Compile API is synthesis-only
+### 12. Compile API is synthesis-only
 
 - **Problem:** `sw/service/src/compile_manager.py` /
   `vivado/scripts/compile_alpha_engine.tcl` do out-of-context synthesis and a
@@ -228,7 +211,7 @@ These look like bugs but are **by design**:
 - **Check:** a student strategy reaches the board from the UI.
 - **Owner:** SW.
 
-### 14. Database tables not populated
+### 13. Database tables not populated
 
 - **Problem:** `book_snapshots`, `orders` and `order_events` in
   `sw/service/src/db.py` stay empty: `engine_sim.SimulationResult` doesn't expose
@@ -239,23 +222,23 @@ These look like bugs but are **by design**:
 - **Check:** a run fills all six tables.
 - **Owner:** SW.
 
-### 15. UI: depth ladder and order blotter
+### 14. UI: depth ladder and order blotter
 
 - **Problem:** the L2/L3 ladder (FS-18) and an order-lifecycle blotter aren't built.
 - **Fix:** sync with Nikola before starting.
 - **Check:** both show live data in an online run.
 - **Owner:** Nikola.
 
-### 16. `DatabaseL1Reader` is a stub
+### 15. `DatabaseL1Reader` is a stub
 
 - **Problem:** `read_ticks` in `cmd_L1_to_L3.py` is `pass`; only `CSVL1Reader` is used.
-- **Fix:** implement it or delete it (tied to item 8 if the pipeline is reworked).
+- **Fix:** implement it or delete it (tied to item 7 if the pipeline is reworked).
 - **Check:** no stub left.
 - **Owner:** SW.
 
 ## Process
 
-### 17. Most Python code has no tests
+### 16. Most Python code has no tests
 
 - **Problem:** only the bindings are tested (`sw/service/tests/test_bindings.py`,
   in software CI). `routes.py`, `db.py`, `compile_manager.py`,
@@ -264,7 +247,7 @@ These look like bugs but are **by design**:
 - **Check:** software CI runs them.
 - **Owner:** SW.
 
-### 18. Requirements table and release checklist
+### 17. Requirements table and release checklist
 
 - **Problem:** the design report's requirements (FS-1 to FS-23) appear only
   in scattered comments; 9 of them are cited nowhere in the repo. Nothing
@@ -273,6 +256,6 @@ These look like bugs but are **by design**:
 - **Fix:** a table in `verif/README.md`: requirement, the bench check that
   proves it, or "board only" / "not built". Under it a short release
   checklist: regression green, 20 random seeds, coverage reviewed, timing
-  met, no new warnings (item 2), mutants caught (`verif/mutate.py`).
+  met, no new warnings (`vivado/scripts/check_warnings.py`), mutants caught (`verif/mutate.py`).
 - **Check:** every FS requirement has a row.
 - **Owner:** HW.
