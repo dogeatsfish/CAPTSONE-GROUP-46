@@ -290,6 +290,7 @@ how it is built.
   `is_miss`) instead of computing it again.
 - Every change is run on Verilator. The xsim full suite runs once, before a
   push (`verif/README.md`).
+- A new check comes with a mutant in `verif/mutants.txt` that it catches.
 
 ## 11. Where we differ from lowRISC
 

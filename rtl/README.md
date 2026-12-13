@@ -117,9 +117,9 @@ gives three answers.
 
 | Scope | How we know it |
 |---|---|
-| Core | simulation. On the board, the 2-byte trailer in every order (TODO 11) |
-| Pin to pin | simulation (T11). On the board, two debug pins and a scope (TODO 4) |
-| Wire to wire | estimate. Similar PHYs take 330 to 390 ns together, ours publishes no figure (TODO 4) |
+| Core | simulation. On the board, the 2-byte trailer in every order (TODO 10) |
+| Pin to pin | simulation (T11). On the board, two debug pins and a scope (TODO 3) |
+| Wire to wire | estimate. Similar PHYs take 330 to 390 ns together, ours publishes no figure (TODO 3) |
 
 Published systems, for scale. The record holders use 10 GbE straight into
 the FPGA's transceivers, with no PHY chip and 0.8 ns per byte instead of our 8 ns.
@@ -135,7 +135,7 @@ the FPGA's transceivers, with no PHY chip and 0.8 ns per byte instead of our 8 n
 To compare two alpha engines, keep everything else fixed and multiply the
 engine's cycles by the clock period the whole design closes at. A cycle saved
 that forces a slower clock slows every other stage too. The biggest savings
-left are the two CDC FIFOs (about 45 ns) and 250 MHz (about 11 ns), TODO 7.
+left are the two CDC FIFOs (about 45 ns) and 250 MHz (about 11 ns), TODO 6.
 
 ## Board facts
 
@@ -267,8 +267,8 @@ and 8 DSPs (1 %).
 CDC has no Critical item. 79 CDC-1 and 14 CDC-7 endpoints are waived, each
 with its reason in the constraint file. Methodology warning PDRC-190 x6 (TX
 FIFO pointer synchroniser flops not in one slice) is noted, not fixed. The
-warnings of a build have not been reviewed (TODO 2 "Code coverage and tool
-warnings").
+warnings of a build are checked with `vivado/scripts/check_warnings.py`
+(TODO 2 "Vivado tool warnings").
 
 ### Why 225 MHz and not 250 MHz
 
