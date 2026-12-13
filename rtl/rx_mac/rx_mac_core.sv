@@ -22,7 +22,7 @@
 //
 // Clock is rgmii_rx_clk, 125 MHz from the PHY. There is no back-pressure.
 // A byte reaches m_axis_tdata 6 cycles after the pins, 1 in the DDR stage and 5 in the window.
-// See TODO.md, "RGMII timing margin".
+// See setup/README.md, "Ethernet pin timing".
 //==============================================================================
 
 module rx_mac_core

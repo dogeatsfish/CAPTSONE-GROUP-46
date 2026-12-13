@@ -20,7 +20,7 @@
 //
 // Clock is gmii_tx_clk. One byte goes out per cycle. A FIFO underrun in the payload sends
 // TX_ER, so the peer drops the frame.
-// See TODO.md, "RGMII timing margin" and "Latency measurement on the board".
+// See TODO.md, "Latency measurement on the board", and setup/README.md, "Ethernet pin timing".
 //==============================================================================
 
 module tx_mac_core #(

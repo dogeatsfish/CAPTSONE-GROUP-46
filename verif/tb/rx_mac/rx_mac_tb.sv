@@ -19,7 +19,7 @@
 //   T16-T17  EtherType with one byte wrong is dropped, preamble pattern with RXDV low is ignored
 //
 // Clock is the 125 MHz RGMII RX clock. The bench ends by itself after about 20 us.
-// See TODO.md, "RGMII timing margin".
+// See setup/README.md, "Ethernet pin timing".
 //==============================================================================
 
 `timescale 1ns / 1ps

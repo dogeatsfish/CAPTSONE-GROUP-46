@@ -47,7 +47,7 @@ design.
 - **Two rate limits.** The alpha engine sends at most one order per asset every
   `RATE_LIMIT` + 4 cycles (default `RATE_LIMIT` 25,000, about 111 us).
   The gateway has a token bucket of `RATE_TOKENS` that gets one token back
-  every `RATE_PERIOD` cycles (default 1 ms).
+  every `RATE_PERIOD` cycles (default 1 ms), so 1,000 orders/s sustained.
 
 The book takes an update with a `tvalid`/`tready` handshake. `tready` is high
 only when the book is idle. Update types are in `ct_pkg::msg_type_e`.
@@ -57,6 +57,10 @@ only when the book is idle. Update types are in `ct_pkg::msg_type_e`.
 | `MSG_ADD` N | add N shares at a price. Insert the level if it is new |
 | `MSG_REDUCE` N | subtract N at an existing price. The level is removed at 0 or less. A price not in the book does nothing and counts in `reduce_miss_count` |
 | `MSG_DELETE` | reserved. Never sent, ignored by the book |
+
+The book keeps 16 levels per side. A level pushed past the 16th is forgotten,
+so a later cancel at that price misses, or subtracts from a new level if one
+has re-created the price.
 
 ### Blocks
 
@@ -123,8 +127,8 @@ gives three answers.
 | Scope | How we know it |
 |---|---|
 | Core | simulation. On the board, the 2-byte trailer in every order (TODO 11) |
-| Pin to pin | simulation (T11). On the board, two debug pins and a scope (TODO 2) |
-| Wire to wire | estimate. Similar PHYs take 330 to 390 ns together, ours publishes no figure (TODO 2) |
+| Pin to pin | simulation (T11). On the board, an ILA debug build (TODO 7) |
+| Wire to wire | estimate. Similar PHYs take 330 to 390 ns together, ours publishes no figure. On the board, the PHY in external loopback (TODO 7) |
 
 Published systems, for scale. The record holders use 10 GbE straight into
 the FPGA's transceivers, with no PHY chip and 0.8 ns per byte instead of our 8 ns.
@@ -140,7 +144,7 @@ the FPGA's transceivers, with no PHY chip and 0.8 ns per byte instead of our 8 n
 To compare two alpha engines, keep everything else fixed and multiply the
 engine's cycles by the clock period the whole design closes at. A cycle saved
 that forces a slower clock slows every other stage too. The biggest savings
-left are the two CDC FIFOs (about 45 ns) and 250 MHz (about 11 ns), TODO 5.
+left are the two CDC FIFOs (about 45 ns) and 250 MHz (about 11 ns), TODO 6.
 
 ## Board facts
 

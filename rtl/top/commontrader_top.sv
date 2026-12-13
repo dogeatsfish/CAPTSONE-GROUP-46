@@ -23,7 +23,7 @@
 // leaves. The gateway also waits for the TX Generator (tready).
 //
 // Clock is core_clk unless a section says otherwise.
-// See TODO.md, "RGMII timing margin".
+// See setup/README.md, "Ethernet pin timing".
 //==============================================================================
 
 module commontrader_top
