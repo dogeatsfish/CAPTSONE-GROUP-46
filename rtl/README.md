@@ -78,6 +78,11 @@ Each module's header comment in `rtl/` explains its internals.
 | `tx_mac_core` | `ip/tx_mac/` | adds L2 header, padding, FCS, RGMII out | `rgmii_rx_clk` |
 | `ct_pkg` | `common/` | shared parameters, types, structs | none |
 
+Known limit: `portfolio_state` divides with 32-bit operands (`DIV_BITS`). Once
+a position's total value reaches 2^32 (about 4,300 orders at the gateway's
+`MAX_ORDER_VAL`, all one way) the average entry price and realized profit are
+wrong. Nothing caps a position yet ([TODO.md](../TODO.md), "Max position check").
+
 ### Latency
 
 Measured by `integration` test T11 (lines prefixed `[LAT]`, one Add per
@@ -117,7 +122,7 @@ gives three answers.
 
 | Scope | How we know it |
 |---|---|
-| Core | simulation. On the board, the 2-byte trailer in every order (TODO 9) |
+| Core | simulation. On the board, the 2-byte trailer in every order (TODO 11) |
 | Pin to pin | simulation (T11). On the board, two debug pins and a scope (TODO 2) |
 | Wire to wire | estimate. Similar PHYs take 330 to 390 ns together, ours publishes no figure (TODO 2) |
 
@@ -205,6 +210,10 @@ Each ITCH message in the packet changes the book as follows.
   maximum is $429,496. **Shares** is a uint32.
 - **Order references** index a 1024-entry table by their low 10 bits, with no
   collision check. This is fine for the current feed (2 live orders or fewer).
+- **Message lengths are trusted.** The parser does not check a message's
+  length against its type. A shorter message still sends its update, with the
+  missing fields 0, and a length of 0 misreads the rest of that packet. The
+  feed is our own software, so this is accepted.
 
 ### Output: one OUCH Enter Order per approved trade
 

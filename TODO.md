@@ -14,23 +14,24 @@ title.
 
 | #  | Item                                                                                    | Area       | Owner   |
 | -- | --------------------------------------------------------------------------------------- | ---------- | ------- |
-| 1  | [RGMII timing margin](#1-rgmii-timing-margin)                                            | HW timing  | Victor  |
-| 2  | [Latency measurement on the board](#2-latency-measurement-on-the-board)                  | HW test    | Victor  |
-| 3  | [Bigger order book and engine](#3-bigger-order-book-and-engine)                          | HW feature | Victor  |
-| 4  | [Configurable markets and strategy](#4-configurable-markets-and-strategy)                | HW feature | Collins |
-| 5  | [250 MHz and leaner CDC FIFOs](#5-250-mhz-and-leaner-cdc-fifos)                          | HW timing  | Victor  |
-| 6  | [PCIe register file and OUCH ingress](#6-pcie-register-file-and-ouch-ingress)            | HW feature | Owen    |
-| 7  | [Symbol identity](#7-symbol-identity)                                                    | HW ↔ SW   | SW + HW |
-| 8  | [Price range](#8-price-range)                                                            | HW ↔ SW   | both    |
-| 9  | [Latency trailer is ignored](#9-latency-trailer-is-ignored)                             | HW ↔ SW   | SW      |
-| 10 | [Order acknowledgements](#10-order-acknowledgements)                                     | HW ↔ SW   | team    |
-| 11 | [Online mode on native Windows](#11-online-mode-on-native-windows)                       | SW         | SW      |
-| 12 | [Compile API is synthesis-only](#12-compile-api-is-synthesis-only)                       | SW         | SW      |
-| 13 | [Database tables not populated](#13-database-tables-not-populated)                       | SW         | SW      |
-| 14 | [UI: depth ladder and order blotter](#14-ui-depth-ladder-and-order-blotter)              | SW         | Nikola  |
-| 15 | [`DatabaseL1Reader` is a stub](#15-databasel1reader-is-a-stub)                         | SW         | SW      |
-| 16 | [Most Python code has no tests](#16-most-python-code-has-no-tests)                       | process    | SW      |
-| 17 | [Requirements table and release checklist](#17-requirements-table-and-release-checklist) | process    | HW      |
+| 1  | [RGMII timing margin](#1-rgmii-timing-margin)                                           | HW timing  | Victor  |
+| 2  | [Latency measurement on the board](#2-latency-measurement-on-the-board)                 | HW test    | Victor  |
+| 3  | [Bigger order book and engine](#3-bigger-order-book-and-engine)                         | HW feature | Victor  |
+| 4  | [Configurable markets and strategy](#4-configurable-markets-and-strategy)               | HW feature | Collins |
+| 5  | [250 MHz and leaner CDC FIFOs](#5-250-mhz-and-leaner-cdc-fifos)                         | HW timing  | Victor  |
+| 6  | [PCIe register file and OUCH ingress](#6-pcie-register-file-and-ouch-ingress)           | HW feature | Owen    |
+| 7  | [Max position check](#7-max-position-check)                                             | HW feature | Victor  |
+| 8  | [Requirements table and release checklist](#8-requirements-table-and-release-checklist) | HW process | HW      |
+| 9  | [Symbol identity](#9-symbol-identity)                                                   | HW ↔ SW    | SW + HW |
+| 10 | [Price range](#10-price-range)                                                          | HW ↔ SW    | both    |
+| 11 | [Latency trailer is ignored](#11-latency-trailer-is-ignored)                            | HW ↔ SW    | SW      |
+| 12 | [Order acknowledgements](#12-order-acknowledgements)                                    | HW ↔ SW    | team    |
+| 13 | [Online mode on native Windows](#13-online-mode-on-native-windows)                      | SW         | SW      |
+| 14 | [Compile API is synthesis-only](#14-compile-api-is-synthesis-only)                      | SW         | SW      |
+| 15 | [Database tables not populated](#15-database-tables-not-populated)                      | SW         | SW      |
+| 16 | [UI: depth ladder and order blotter](#16-ui-depth-ladder-and-order-blotter)             | SW         | Nikola  |
+| 17 | [`DatabaseL1Reader` is a stub](#17-databasel1reader-is-a-stub)                          | SW         | SW      |
+| 18 | [Most Python code has no tests](#18-most-python-code-has-no-tests)                      | SW process | SW      |
 
 These look like bugs but are **by design**:
 
@@ -155,99 +156,25 @@ These look like bugs but are **by design**:
 - **Check:** Owen's call.
 - **Owner:** Owen.
 
-## HW ↔ SW
+### 7. Max position check
 
-### 7. Symbol identity
+- **Problem:** the risk gateway caps each order (`MAX_QTY` 10,000 shares,
+  `MAX_ORDER_VAL` 1,000,000) but not a position. `portfolio_state` divides
+  with 32-bit operands (`DIV_BITS`), so once a position's total value reaches
+  2^32 (about 4,300 maximum-value orders one way) its average entry price and
+  realized profit are wrong. Bench repro: buy 100,003 @ 200,001 gives an
+  average of 28,207.
+- **Fix:** a per-asset position limit in `pre_trade_risk_gateway`, set so a
+  position's value stays below 2^32. A 64-bit divider is the other way, but it
+  takes about 64 cycles (trades can arrive about 70 apart) and the portfolio
+  paths have little timing slack.
+- **Check:** a bench order that would take a position past the limit is
+  rejected, and a mutant that removes the check is caught.
+- **Owner:** Victor.
 
-- **Problem:** the SW sends every message with Stock Locate 1, so only the MSFT
-  book is used and the pair strategy (assets 0/1) never sees asset 0. The
-  market-data CSV has no symbol column.
-- **Fix:** add a symbol column in `sw/data_pipeline/src/cmd_L1_to_L3.py` mapped
-  to locates 0–4, or item 4. The DB schema (FS-15) may need it too.
-- **Check:** `replay` and `board_mirror` run with real symbols.
-- **Owner:** SW pipeline + HW.
+## Hardware process
 
-### 8. Price range
-
-- **Problem:** prices travel as uint32 × 10⁴, so the maximum is $429,496. The
-  data peaks at $301,000; a higher price wraps silently.
-- **Fix:** bound the feed, or change the scale (`PRICE_W` is shared by every block).
-- **Check:** the SW rejects or clamps out-of-range prices.
-- **Owner:** both.
-
-### 9. Latency trailer is ignored
-
-- **Problem:** every board order carries 2 bytes of latency after the OUCH
-  message (FS-12); the SW decodes the 47-byte message and drops them.
-- **Fix:** read the trailer in `OnlineSimulation` and show it in the UI.
-- **Check:** the UI shows per-order board latency.
-- **Owner:** SW.
-
-### 10. Order acknowledgements
-
-- **Problem:** the SW sends a reply for every order; the board drops it at its
-  port filter. Nothing reconciles `UserRefNum`.
-- **Fix:** decide whether acks are in scope; the RTL side is item 6.
-- **Check:** a team decision written here.
-- **Owner:** team.
-
-## Software
-
-### 11. Online mode on native Windows
-
-- **Problem:** the `pymodule` Windows build excludes `online_simulation.cpp`
-  (`CT_NO_ONLINE_SIM`), so Windows users need WSL2. `socket_compat.h` now wraps
-  Winsock, so the exclusion may no longer be needed.
-- **Fix:** try the build without it on Windows.
-- **Check:** `make pymodule` with online support builds and runs on Windows.
-- **Owner:** SW.
-
-### 12. Compile API is synthesis-only
-
-- **Problem:** `sw/service/src/compile_manager.py` /
-  `vivado/scripts/compile_alpha_engine.tcl` do out-of-context synthesis and a
-  report only: no full bitstream, partial reconfiguration or JTAG flash.
-- **Fix:** add a full-chip flow; check NF-3 (< 80 % utilization) in it.
-- **Check:** a student strategy reaches the board from the UI.
-- **Owner:** SW.
-
-### 13. Database tables not populated
-
-- **Problem:** `book_snapshots`, `orders` and `order_events` in
-  `sw/service/src/db.py` stay empty: `engine_sim.SimulationResult` doesn't expose
-  book depth or order lifecycle events. `db.py` also opens a connection per
-  call, which won't keep up with per-tick writes.
-- **Fix:** extend `orderbook.cpp` / `bindings.cpp` (agree with their owner
-  first); batch writes (design doc: every 200 records or 50 ms).
-- **Check:** a run fills all six tables.
-- **Owner:** SW.
-
-### 14. UI: depth ladder and order blotter
-
-- **Problem:** the L2/L3 ladder (FS-18) and an order-lifecycle blotter aren't built.
-- **Fix:** sync with Nikola before starting.
-- **Check:** both show live data in an online run.
-- **Owner:** Nikola.
-
-### 15. `DatabaseL1Reader` is a stub
-
-- **Problem:** `read_ticks` in `cmd_L1_to_L3.py` is `pass`; only `CSVL1Reader` is used.
-- **Fix:** implement it or delete it (tied to item 7 if the pipeline is reworked).
-- **Check:** no stub left.
-- **Owner:** SW.
-
-## Process
-
-### 16. Most Python code has no tests
-
-- **Problem:** only the bindings are tested (`sw/service/tests/test_bindings.py`,
-  in software CI). `routes.py`, `db.py`, `compile_manager.py`,
-  `stream_manager.py` and `sw/data_pipeline` have none.
-- **Fix:** pytest cases for the routes and the DB first.
-- **Check:** software CI runs them.
-- **Owner:** SW.
-
-### 17. Requirements table and release checklist
+### 8. Requirements table and release checklist
 
 - **Problem:** the design report's requirements (FS-1 to FS-23) appear only
   in scattered comments; 9 of them are cited nowhere in the repo. Nothing
@@ -259,3 +186,93 @@ These look like bugs but are **by design**:
   met, no new warnings (`vivado/scripts/check_warnings.py`), mutants caught (`verif/mutate.py`).
 - **Check:** every FS requirement has a row.
 - **Owner:** HW.
+
+## HW ↔ SW
+
+### 9. Symbol identity
+
+- **Problem:** the SW sends every message with Stock Locate 1, so only the MSFT
+  book is used and the pair strategy (assets 0/1) never sees asset 0. The
+  market-data CSV has no symbol column.
+- **Fix:** add a symbol column in `sw/data_pipeline/src/cmd_L1_to_L3.py` mapped
+  to locates 0–4, or item 4. The DB schema (FS-15) may need it too.
+- **Check:** `replay` and `board_mirror` run with real symbols.
+- **Owner:** SW pipeline + HW.
+
+### 10. Price range
+
+- **Problem:** prices travel as uint32 × 10⁴, so the maximum is $429,496. The
+  data peaks at $301,000; a higher price wraps silently.
+- **Fix:** bound the feed, or change the scale (`PRICE_W` is shared by every block).
+- **Check:** the SW rejects or clamps out-of-range prices.
+- **Owner:** both.
+
+### 11. Latency trailer is ignored
+
+- **Problem:** every board order carries 2 bytes of latency after the OUCH
+  message (FS-12); the SW decodes the 47-byte message and drops them.
+- **Fix:** read the trailer in `OnlineSimulation` and show it in the UI.
+- **Check:** the UI shows per-order board latency.
+- **Owner:** SW.
+
+### 12. Order acknowledgements
+
+- **Problem:** the SW sends a reply for every order; the board drops it at its
+  port filter. Nothing reconciles `UserRefNum`.
+- **Fix:** decide whether acks are in scope; the RTL side is item 6.
+- **Check:** a team decision written here.
+- **Owner:** team.
+
+## Software
+
+### 13. Online mode on native Windows
+
+- **Problem:** the `pymodule` Windows build excludes `online_simulation.cpp`
+  (`CT_NO_ONLINE_SIM`), so Windows users need WSL2. `socket_compat.h` now wraps
+  Winsock, so the exclusion may no longer be needed.
+- **Fix:** try the build without it on Windows.
+- **Check:** `make pymodule` with online support builds and runs on Windows.
+- **Owner:** SW.
+
+### 14. Compile API is synthesis-only
+
+- **Problem:** `sw/service/src/compile_manager.py` /
+  `vivado/scripts/compile_alpha_engine.tcl` do out-of-context synthesis and a
+  report only: no full bitstream, partial reconfiguration or JTAG flash.
+- **Fix:** add a full-chip flow; check NF-3 (< 80 % utilization) in it.
+- **Check:** a student strategy reaches the board from the UI.
+- **Owner:** SW.
+
+### 15. Database tables not populated
+
+- **Problem:** `book_snapshots`, `orders` and `order_events` in
+  `sw/service/src/db.py` stay empty: `engine_sim.SimulationResult` doesn't expose
+  book depth or order lifecycle events. `db.py` also opens a connection per
+  call, which won't keep up with per-tick writes.
+- **Fix:** extend `orderbook.cpp` / `bindings.cpp` (agree with their owner
+  first); batch writes (design doc: every 200 records or 50 ms).
+- **Check:** a run fills all six tables.
+- **Owner:** SW.
+
+### 16. UI: depth ladder and order blotter
+
+- **Problem:** the L2/L3 ladder (FS-18) and an order-lifecycle blotter aren't built.
+- **Fix:** sync with Nikola before starting.
+- **Check:** both show live data in an online run.
+- **Owner:** Nikola.
+
+### 17. `DatabaseL1Reader` is a stub
+
+- **Problem:** `read_ticks` in `cmd_L1_to_L3.py` is `pass`; only `CSVL1Reader` is used.
+- **Fix:** implement it or delete it (tied to item 9 if the pipeline is reworked).
+- **Check:** no stub left.
+- **Owner:** SW.
+
+### 18. Most Python code has no tests
+
+- **Problem:** only the bindings are tested (`sw/service/tests/test_bindings.py`,
+  in software CI). `routes.py`, `db.py`, `compile_manager.py`,
+  `stream_manager.py` and `sw/data_pipeline` have none.
+- **Fix:** pytest cases for the routes and the DB first.
+- **Check:** software CI runs them.
+- **Owner:** SW.
