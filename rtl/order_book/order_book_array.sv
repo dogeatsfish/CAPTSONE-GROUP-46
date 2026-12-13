@@ -160,7 +160,11 @@ module order_book_array
     target_match_d = 1'b0;
     target_found_d = 1'b0;
     for (int unsigned level = 0; level < NUM_LEVELS; level++) begin
+      // Not an expression target. The tool counts the two true rows after the body has set
+      // target_found_d, so it never sees target_found_d as 0 in a true row, though the branch runs.
+      // verilator coverage_off
       if (!target_found_d && (price_match_q[level] || insert_here_q[level])) begin
+      // verilator coverage_on
         target_level_d = LEVEL_IDX_W'(level);
         target_match_d = price_match_q[level];
         target_found_d = 1'b1;
@@ -209,7 +213,10 @@ module order_book_array
         QTY_FROM_UPDATE: write_qty[level] = update_qty_q;
         QTY_FROM_SUM:    write_qty[level] = sum_qty_q[level];
         QTY_FROM_DIFF:   write_qty[level] = diff_qty_q[level];
+        // Unreachable as qty_source_q never holds 3
+        // verilator coverage_off
         default:         write_qty[level] = update_qty_q;
+        // verilator coverage_on
       endcase
     end
   end
@@ -329,7 +336,10 @@ module order_book_array
             if (shift_en_q[level]) begin
               if (remove_q) begin
                 side_copy[level] <= side_copy[level+1];
+              // Unreachable as an insert never shifts level 0
+              // verilator coverage_off
               end else if (level >= 1) begin  // level 0 never moves down, so no side_copy[-1]
+              // verilator coverage_on
                 side_copy[level] <= side_copy[level-1];
               end
             end
@@ -382,7 +392,10 @@ module order_book_array
           state                     <= IDLE;
         end
 
+        // Unreachable as states 10 to 15 are not used
+        // verilator coverage_off
         default: state <= IDLE;
+        // verilator coverage_on
       endcase
     end
   end

@@ -54,9 +54,12 @@ module alpha_engine_core
   input  logic [NUM_ASSETS-1:0]   book_busy,
 
   // Depth read port, driven by the engine and unused by both strategies
+  // Not a toggle target. The outputs are tied to 0 and the input is never read.
+  // verilator coverage_off
   output logic [DEPTH_ADDR_W-1:0] depth_rd_addr,
   output logic                    depth_rd_en,
   input  logic [LEVEL_W-1:0]      depth_rd_data,     // 1 cycle after depth_rd_en
+  // verilator coverage_on
 
   // Portfolio state, no wait
   input  portfolio_state_t        portfolio_state,
@@ -92,12 +95,18 @@ module alpha_engine_core
   // ticker, left-justified and space padded, so it is attached here at the output.
   function automatic logic [TICKER_W-1:0] ticker_of(input logic [ASSET_IDX_W-1:0] a);
     case (a)
+      // A hit case arm with a return shows as unhit, as the tool counts it after the return
+      // verilator coverage_off
       3'd0:    return "AAPL    ";
       3'd1:    return "MSFT    ";
       3'd2:    return "AMZN    ";
       3'd3:    return "GOOG    ";
       3'd4:    return "TSLA    ";
+      // verilator coverage_on
+      // Unreachable as the asset index is below the asset count
+      // verilator coverage_off
       default: return "        ";
+      // verilator coverage_on
     endcase
   endfunction
 

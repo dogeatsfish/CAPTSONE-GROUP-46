@@ -484,7 +484,10 @@ module commontrader_top
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
       rx_bad_frame_count <= 16'd0;
+    // rx_fifo_tready is the always-high parser input, so it is never low when tvalid is high.
+    // verilator coverage_off
     end else if (rx_fifo_tvalid && rx_fifo_tready && rx_fifo_tlast && rx_fifo_tuser &&
+    // verilator coverage_on
                  rx_bad_frame_count != COUNT_SATURATED) begin
       rx_bad_frame_count <= rx_bad_frame_count + 16'd1;
     end

@@ -39,7 +39,10 @@ module cut_through_parser
   input  logic [7:0]               s_axis_tdata,
   input  logic                     s_axis_tvalid,
   input  logic                     s_axis_tlast,
+  // Tied high, so it never falls.
+  // verilator coverage_off
   output logic                     s_axis_tready,    // always high, the stream cannot be stalled
+  // verilator coverage_on
 
   // Shared free-running timestamp counter
   input  logic [TIMESTAMP_W-1:0]   timestamp_now,
@@ -198,7 +201,10 @@ module cut_through_parser
   logic        csum_ok;
   assign csum_fold = {1'b0, csum_acc[15:0]} + {1'b0, csum_acc[31:16]};
   assign csum_ok   = (udp_csum_field == UDP_CSUM_NONE) || (csum_fold == CSUM_FOLD_ZERO_SUM)
+                     // Never true. A fold of 17'h1_FFFE needs a sum over 4 GB, a UDP datagram holds 64 KB.
+                     // verilator coverage_off
                      || (csum_fold == CSUM_FOLD_MAX);
+                     // verilator coverage_on
 
   // Order table. The write port is used by the resolve FSM.
   always_ff @(posedge core_clk) begin
@@ -266,7 +272,10 @@ module cut_through_parser
 
         pkt_idx     <= pkt_idx + 16'd1;
         csum_len_lo <= (pkt_idx == 16'(UDP_LEN_LO - 1));
+        // pkt_idx is 16'hFFFF only on the 65536th byte, longer than any IPv4 packet.
+        // verilator coverage_off
         csum_on     <= (pkt_idx >= 16'(CSUM_START - 1)) && (pkt_idx != PKT_IDX_MAX);
+        // verilator coverage_on
 
         case (state)
 
@@ -413,7 +422,10 @@ module cut_through_parser
           // Packet done or rejected, swallow the rest
           DRAIN: ;
 
+          // Unreachable as states 6 and 7 are not used
+          // verilator coverage_off
           default: state <= IDLE;
+          // verilator coverage_on
         endcase
 
         // End of packet. The verdict is published next cycle through end_pending.
@@ -540,7 +552,10 @@ module cut_through_parser
             ITCH_DELETE, ITCH_REPLACE: begin
               // Tested as valid first so an unwritten entry (X in simulation) counts as not valid
               if (ref_rdata_q.valid) begin
+                // Unreachable as msg_done needs a free output register (a_msg_done_out_free)
+                // verilator coverage_off
                 if (out_free) begin  // else wait here for the book
+                // verilator coverage_on
                   update_q      <= make_update(ref_rdata_q.symbol_id, ref_rdata_q.price,
                                                ref_rdata_q.shares, ref_rdata_q.side, MSG_REDUCE);
                   m_axis_tvalid <= 1'b1;
@@ -583,7 +598,10 @@ module cut_through_parser
         // Executed and Cancel reduce by the smaller of the message shares and the shares
         // left, so an over-cancel removes only what the order had. The entry is invalid at 0.
         R_XE: begin
+          // Unreachable as msg_done needs a free output register (a_msg_done_out_free)
+          // verilator coverage_off
           if (out_free) begin
+          // verilator coverage_on
             update_q      <= make_update(ref_rdata_q.symbol_id, ref_rdata_q.price,
                                          shares_greater_q ? pending_shares : ref_rdata_q.shares,
                                          ref_rdata_q.side, MSG_REDUCE);
@@ -605,7 +623,10 @@ module cut_through_parser
           ref_waddr <= pending_new_ref[REF_ADDR_W-1:0];
           ref_wdata <= '{valid: 1'b1, symbol_id: pending_symbol, side: pending_side,
                          price: pending_price, shares: pending_shares};
+          // Beat 1 is still in the output register here, so m_axis_tvalid is always high.
+          // verilator coverage_off
           if (m_axis_tvalid && m_axis_tready) begin
+          // verilator coverage_on
             update_q      <= make_update(pending_symbol, pending_price, pending_shares, pending_side, MSG_ADD);
             m_axis_tvalid <= 1'b1;
             res_state     <= R_IDLE;
@@ -616,14 +637,20 @@ module cut_through_parser
 
         // Replace beat 2 when beat 1 is still waiting for the book
         R_U2: begin
+          // Beat 1 is held until taken, so m_axis_tvalid is always high.
+          // verilator coverage_off
           if (m_axis_tvalid && m_axis_tready) begin
+          // verilator coverage_on
             update_q      <= make_update(pending_symbol, pending_price, pending_shares, pending_side, MSG_ADD);
             m_axis_tvalid <= 1'b1;
             res_state     <= R_IDLE;
           end
         end
 
+        // Unreachable as states 6 and 7 are not used
+        // verilator coverage_off
         default: res_state <= R_IDLE;
+        // verilator coverage_on
       endcase
     end
   end

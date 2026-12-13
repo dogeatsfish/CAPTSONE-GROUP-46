@@ -248,7 +248,10 @@ module tx_mac_core #(
           ifg_count_q <= ifg_count_q + 4'd1;
         end
 
+        // Unreachable as state 7 is not used
+        // verilator coverage_off
         default: state <= IDLE;
+        // verilator coverage_on
       endcase
     end
   end
@@ -323,7 +326,10 @@ module tx_mac_core #(
       nibble_rise_q <= gmii_txd[3:0];
       nibble_fall_q <= gmii_txd[7:4];
       ctl_rise_q    <= gmii_tx_en;
+      // Excluded from expression coverage, tx_er is only set while tx_en is high, so tx_en low with tx_er high cannot happen
+      // verilator coverage_off
       ctl_fall_q    <= gmii_tx_en ^ gmii_tx_er;
+      // verilator coverage_on
     end
   end
 

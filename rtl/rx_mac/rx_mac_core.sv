@@ -207,7 +207,10 @@ module rx_mac_core
   logic in_frame;
 
   assign in_frame  = sdr_data_valid && (state == STRIP_HEADER || state == STREAM_PAYLOAD);
+  // Excluded from expression coverage, in_frame needs sdr_data_valid, so data valid low with the error bit high cannot happen here
+  // verilator coverage_off
   assign phy_error = in_frame && (sdr_data_valid ^ sdr_error);
+  // verilator coverage_on
 
   logic rxer_seen_q;  // RXER seen in this frame, cleared while hunting for the next preamble
   logic frame_bad;    // frame verdict, set at the end of the file
@@ -233,7 +236,10 @@ module rx_mac_core
       ethertype_drop_q <= 1'b0;
     end else if (state == STRIP_HEADER && sdr_data_valid
                && header_count_q == ETHERTYPE_SEEN_COUNT) begin
+      // Excluded from expression coverage, ETHERTYPE_FILTER_EN is a parameter that no instance sets to 0
+      // verilator coverage_off
       ethertype_drop_q <= ETHERTYPE_FILTER_EN && ({window_q[1], window_q[0]} != ETHERTYPE_ACCEPT);
+      // verilator coverage_on
     end
   end
 
@@ -308,7 +314,9 @@ module rx_mac_core
       end
 
       // Unused encodings go to IDLE, which also keeps state_d from becoming a latch
+      // verilator coverage_off
       default: state_d = IDLE;
+      // verilator coverage_on
     endcase
   end
 

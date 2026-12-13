@@ -290,7 +290,10 @@ module outbound_tx_generator
           state <= IDLE;
         end
 
+        // Unreachable as every state has an arm
+        // verilator coverage_off
         default: state <= IDLE;
+        // verilator coverage_on
       endcase
     end
   end
