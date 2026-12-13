@@ -7,7 +7,7 @@ backend) against the board, continue with
 
 ## How the link works
 
-```
+```text
    your computer (192.168.0.2)                      AX7A200B board (192.168.0.1)
   +----------------------------+     Ethernet      +---------------------------+
   | sw/engine  make run        | ---- ITCH -----> | parse -> order book ->    |
@@ -55,13 +55,16 @@ on native Windows, and WSL's default (NAT) networking can't see the board.
 2. Admin PowerShell: `wsl --install -d Ubuntu-24.04`, reboot, then
    `wsl --update` (needs WSL ≥ 2.0).
 3. Put this in `C:\Users\<you>\.wslconfig`, then run `wsl --shutdown`:
+
    ```ini
    [wsl2]
    networkingMode=mirrored
    ```
+
 4. Check: `wsl -d Ubuntu-24.04 -- wslinfo --networking-mode` prints `mirrored`.
 5. In WSL: `sudo apt update && sudo apt install -y build-essential tcpdump`.
 6. Allow the board's orders through the Windows firewall (admin PowerShell):
+
    ```powershell
    New-NetFirewallRule -DisplayName "FPGA OUCH inbound" -Direction Inbound -Protocol UDP -LocalPort 50001 -Action Allow
    ```
@@ -105,6 +108,7 @@ arp -n 192.168.0.1                             # 0:a:35:1:2:3, permanent
 ip -br addr                                    # your iface UP with 192.168.0.2/24
 ip neigh show 192.168.0.1                      # lladdr 00:0a:35:01:02:03 PERMANENT
 ```
+
 ```powershell
 # Windows
 Get-NetAdapter -Name "Ethernet 3" | Select Name, Status, LinkSpeed, MacAddress
@@ -140,7 +144,7 @@ make run SCALE=1.0 ITCH_ADDR=192.168.0.1
 
 Success: UDP frames in terminal A, and at the end of terminal B a non-zero
 
-```
+```text
 Total trades:      <N>
 ```
 
@@ -160,7 +164,7 @@ container or NAT'd VM.
 
 Start from the left: each column assumes the one before it works.
 
-```
+```text
 LED1 blinking? --no--> link not 1 Gb/s, PHY down, or bitstream not loaded
      | yes
 activity LED flashes on `make flash`? --no--> host not sending: step 1 (IP, ARP entry)

@@ -86,6 +86,7 @@ bottom without detours.
   aligned in one column.
 - **Lists of named items carry their description on each item.** FSM states
   and enum values each get a trailing comment, under one heading for the list.
+
   ```systemverilog
   // One state per cycle. The number counts cycles from the IDLE cycle that
   // accepts the update. A rejected update goes back to IDLE after DECODE.
@@ -94,6 +95,7 @@ bottom without detours.
     LOAD,       // 1  copy the side's levels into side_copy and set book_busy
     ...
   ```
+
 - **Section headings are words.** A heading says what the code does, or is a
   short label for a plain group (`// Outputs`). It may name a state to say
   where a value is set or used, as in `// DECODE logic. Decides what the update
@@ -220,10 +222,12 @@ Port names never change.
 - About 100 characters a line. (Guide)
 - **One statement per line.** If a statement does not fit, name an
   intermediate signal instead of continuing it on the next line.
+
   ```systemverilog
   update_better[level] = is_bid ? update_higher_q[level] : update_lower_q[level];
   insert_here_d[level] = !level_used_q[level] || update_better[level];
   ```
+
 - Every `if`, `else` and `for` has `begin` and `end`, even around one line.
   `begin` sits on the line of its `if`, `else`, `for` or `always`.
   `end else begin` is one line.
@@ -235,11 +239,13 @@ Port names never change.
 - Declarations, port lists and runs of assignments are aligned in columns,
   their trailing comments too. A run of short assignments carries its comments
   at the end of each line rather than above each one.
+
   ```systemverilog
   remove_d     = reduce_match && target_will_empty_q;               // REDUCE empties the level
   do_shift     = (is_add && !target_match_q) || remove_d;           // new price, or a removal
   do_write     = is_add || (reduce_match && !target_will_empty_q);  // ADD, or a partial REDUCE
   ```
+
 - An attribute such as `(* max_fanout = N *)` goes in front of its own
   declaration. Lines without one keep the normal indent and are not padded to
   match. Attribute lines next to each other are aligned with each other, their
@@ -260,9 +266,11 @@ how it is built.
   - Otherwise each such line gets a short trailing comment. One trailing
     comment covers everything on its line, the register stage and the fanout
     alike.
+
   ```systemverilog
   (* max_fanout = 64 *)  book_state_e state;  // fanout, gates side_copy and every step register
   ```
+
   `max_fanout = N` makes Vivado replicate a register so each copy drives at
   most N loads. The values were tuned by hand.
 - Keep `max_fanout` on registers only, never on a combinational `_d` signal.
@@ -310,7 +318,7 @@ Following lowRISC here would rename interfaces other code depends on.
 Use it on every file, whether a person or an agent wrote it. It lists what is
 most often missed. Sections 1 to 10 all apply.
 
-**Layout and comments**
+### Layout and comments
 
 - [ ] The module follows the order of section 1.
 - [ ] The header follows section 2.
@@ -322,7 +330,7 @@ most often missed. Sections 1 to 10 all apply.
 - [ ] No history, no commented-out code, no rule copied from this file, no
       pointer that leads nowhere.
 
-**Names and declarations**
+### Names and declarations
 
 - [ ] Whole-word names, one word per idea, loop variables included.
 - [ ] Every register other than storage, `state` and ports ends in `_q`, and
@@ -331,7 +339,7 @@ most often missed. Sections 1 to 10 all apply.
 - [ ] Every renamed signal is updated in the constraint files, testbenches,
       SVA checkers and the software copy, or was not used there.
 
-**Code**
+### Code
 
 - [ ] One statement per line, every `if` with `begin` and `end`.
 - [ ] Every `case` has a `default`.

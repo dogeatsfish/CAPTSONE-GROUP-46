@@ -3,7 +3,7 @@
 An FPGA trading platform for teaching high-frequency trading.
 ECE 498A/B Capstone, Group 2026.46. Board: Alinx AX7A200B (AMD Artix-7 XC7A200T).
 
-```
+```text
   market simulator (sw/)                FPGA board (rtl/)
  +-----------------------+   ITCH    +----------------------------------------+
  | historical / synthetic | -------> | parse -> order book -> strategy ->     |
