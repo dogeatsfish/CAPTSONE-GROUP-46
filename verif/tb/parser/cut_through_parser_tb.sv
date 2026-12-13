@@ -20,6 +20,9 @@
 //               then Delete
 //   P-m to P-o  frame_open, frame_good and frame_bad timing, tuser on tlast, a frame
 //               ending with a Replace on a busy book
+//   P-p         a 1 byte message is skipped, whether more messages follow or not
+//   P-q         timestamp wrap, an Add and a Replace with extra bytes after their fields, and a
+//               second parser with PKT_FILTER_EN 0 that takes a packet to the wrong port
 // Clock is core_clk. A run takes about 19 us and a watchdog fails it at 500 us.
 //==============================================================================
 
@@ -66,12 +69,13 @@ module cut_through_parser_tb
 
   always #(CORE_PERIOD_NS/2.0) core_clk = ~core_clk;
 
-  // Free-running timestamp
+  // Free-running timestamp. P-q raises the step for a while to take it through a wrap.
+  logic [15:0] ts_step = 16'd1;
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
       timestamp_now <= 16'd0;
     end else begin
-      timestamp_now <= timestamp_now + 16'd1;
+      timestamp_now <= timestamp_now + ts_step;
     end
   end
 
@@ -92,6 +96,50 @@ module cut_through_parser_tb
     .frame_good    (frame_good),
     .frame_bad     (frame_bad)
   );
+
+  // Second parser with the packet filter off. It sees the stream only while nf_en is set.
+  logic                     nf_en = 1'b0;
+  logic                     nf_tvalid;
+  logic                     nf_tready;
+  logic [BOOK_UPDATE_W-1:0] nf_tdata;
+  logic                     nf_update_valid;
+  logic                     nf_r_valid;
+  logic                     nf_frame_open;
+  logic                     nf_frame_good;
+  logic                     nf_frame_bad;
+  int                       nf_count = 0;       // updates taken from the second parser
+  int                       nf_good_count = 0;  // its frame_good pulses
+  book_update_t             nf_update;          // the latest update taken from it
+
+  assign nf_tvalid = s_axis_tvalid && nf_en;
+
+  cut_through_parser #(.PKT_FILTER_EN(1'b0)) dut_nofilter (
+    .core_clk      (core_clk),
+    .core_rst_n    (core_rst_n),
+    .s_axis_tdata  (s_axis_tdata),
+    .s_axis_tvalid (nf_tvalid),
+    .s_axis_tlast  (s_axis_tlast),
+    .s_axis_tuser  (s_axis_tuser),
+    .s_axis_tready (nf_tready),
+    .timestamp_now (timestamp_now),
+    .m_axis_tdata  (nf_tdata),
+    .m_axis_tvalid (nf_update_valid),
+    .m_axis_tready (1'b1),
+    .r_valid       (nf_r_valid),
+    .frame_open    (nf_frame_open),
+    .frame_good    (nf_frame_good),
+    .frame_bad     (nf_frame_bad)
+  );
+
+  always @(posedge core_clk) begin
+    if (core_rst_n && nf_update_valid) begin
+      nf_count  = nf_count + 1;
+      nf_update = book_update_t'(nf_tdata);
+    end
+    if (core_rst_n && nf_frame_good) begin
+      nf_good_count = nf_good_count + 1;
+    end
+  end
 
   // Captured updates, one entry per update the parser emits
   book_update_t captured_update    [0:63];
@@ -486,7 +534,7 @@ module cut_through_parser_tb
     $display("\n[P2] Add + Replace(2 beats, inherited identity) + Cancel");
     captured_count = 0;
     build_encap(16'd3);
-    itch_add    (16'd2,  64'd200, "B", 32'd400, 64'h4D53_4654_2020_2020, 32'd2000000);
+    itch_add    (16'h00E2, 64'd200, "B", 32'hFFFF_FFFF, 64'h4D53_4654_2020_2020, 32'hFFFF_FFFF);
     itch_replace(16'd99, 64'd200, 64'd201, 32'd250, 32'd2050000);
     itch_cancel (16'd99, 64'd201, 32'd100);
     finalize_packet();
@@ -494,10 +542,10 @@ module cut_through_parser_tb
 
     check_int("P2 update count", captured_count, 4);
     check_int("P2 r_valid (good checksum)", int'(r_valid), 1);
-    expect_upd(0, "P2.add",      8'd2, SIDE_BID, 32'd2000000, 32'd400, MSG_ADD);
-    expect_upd(1, "P2.repl-del", 8'd2, SIDE_BID, 32'd2000000, 32'd400, MSG_REDUCE);
-    expect_upd(2, "P2.repl-add", 8'd2, SIDE_BID, 32'd2050000, 32'd250, MSG_ADD);
-    expect_upd(3, "P2.cancel",   8'd2, SIDE_BID, 32'd2050000, 32'd100, MSG_REDUCE);
+    expect_upd(0, "P2.add",      8'hE2, SIDE_BID, 32'hFFFF_FFFF, 32'hFFFF_FFFF, MSG_ADD);
+    expect_upd(1, "P2.repl-del", 8'hE2, SIDE_BID, 32'hFFFF_FFFF, 32'hFFFF_FFFF, MSG_REDUCE);
+    expect_upd(2, "P2.repl-add", 8'hE2, SIDE_BID, 32'd2050000, 32'd250, MSG_ADD);
+    expect_upd(3, "P2.cancel",   8'hE2, SIDE_BID, 32'd2050000, 32'd100, MSG_REDUCE);
 
     // P3. A corrupted payload drops r_valid but the update is still forwarded.
     // A payload byte is flipped after the checksum is computed. Cut-through is optimistic.
@@ -979,6 +1027,92 @@ module cut_through_parser_tb
     check_int("P-o no frame_bad",              bad_count,  0);
     check_int("P-o pulse 2 edges after beat 2 is taken", good_cycle - accept_cycle, 2);
     check_int("P-o frame_open low after the pulse", int'(frame_open), 0);
+
+    // P-p. A 1 byte message is only its type byte. It completes at once, and the next length
+    // field or the packet end follows. An unsupported type sends nothing to the book.
+    $display("\n[P-p] 1 byte message, then an Add / alone in the packet");
+    captured_count = 0;
+    clear_verdicts();
+    build_encap(16'd2);
+    put16(16'd1);
+    put8("S");
+    itch_add(16'd43, 64'd1920, "B", 32'd60, STOCK, 32'd9200000);
+    finalize_packet();
+    send_packet();
+    check_int("P-p short then Add: update count", captured_count, 1);
+    expect_upd(0, "P-p.add", 8'd43, SIDE_BID, 32'd9200000, 32'd60, MSG_ADD);
+    check_int("P-p short then Add: one frame_good", good_count, 1);
+
+    captured_count = 0;
+    clear_verdicts();
+    build_encap(16'd1);
+    put16(16'd1);
+    put8("S");
+    finalize_packet();
+    send_packet();
+    check_int("P-p short alone: no update", captured_count, 0);
+    check_int("P-p short alone: one frame_good", good_count, 1);
+    check_int("P-p short alone: r_valid", int'(r_valid), 1);
+
+    // P-q. The timestamp wraps, a message may run past its fields, and the filter can be off.
+    // The counter step is raised while the bus is idle so the stamp passes every bit.
+    // An Add and a Replace with 4 extra bytes must keep their price, the extra bytes are ignored.
+    // The second parser has PKT_FILTER_EN 0, so it takes the Add sent to the wrong port.
+    $display("\n[P-q] timestamp wrap, long Add and Replace, filter off");
+    ts_step = 16'd257;
+    repeat (300) @(posedge core_clk);  // over 65536, so the stamp wraps at least once
+    while (timestamp_now < 16'hC000) begin
+      @(posedge core_clk);  // stop with bits 15 and 14 set, so the updates below carry them
+    end
+    ts_step = 16'd1;
+
+    captured_count = 0;
+    clear_verdicts();
+    build_encap(16'd2);
+    begin
+      int msg_start;
+
+      msg_start = packet_length;
+      itch_add(16'd50, 64'd2000, "S", 32'd123, STOCK, 32'h0102_0304);
+      packet[msg_start]     = 8'd0;
+      packet[msg_start + 1] = 8'd40;  // 4 bytes longer than an Add
+      repeat (4) put8(8'hEE);
+
+      msg_start = packet_length;
+      itch_replace(16'd99, 64'd2000, 64'd2001, 32'd77, 32'h0A0B_0C0D);
+      packet[msg_start]     = 8'd0;
+      packet[msg_start + 1] = 8'd39;  // 4 bytes longer than a Replace
+      repeat (4) put8(8'hEE);
+    end
+    finalize_packet();
+    send_packet();
+    repeat (40) @(posedge core_clk);  // the verdict waits for the busy book to take the 3 updates
+    check_int("P-q long messages: update count", captured_count, 3);
+    check_int("P-q long messages: r_valid", int'(r_valid), 1);
+    check_int("P-q long messages: one frame_good", good_count, 1);
+    expect_upd(0, "P-q.add",      8'd50, SIDE_ASK, 32'h0102_0304, 32'd123, MSG_ADD);
+    expect_upd(1, "P-q.repl-del", 8'd50, SIDE_ASK, 32'h0102_0304, 32'd123, MSG_REDUCE);
+    expect_upd(2, "P-q.repl-add", 8'd50, SIDE_ASK, 32'h0A0B_0C0D, 32'd77, MSG_ADD);
+
+    // The same wrong port as P-a, now with the filter off
+    captured_count = 0;
+    clear_verdicts();
+    nf_count      = 0;
+    nf_good_count = 0;
+    nf_en         = 1'b1;
+    knob_dst_port = 16'd1234;
+    build_encap(16'd1);
+    itch_add(16'd9, 64'd3000, "B", 32'd5, STOCK, 32'd777);
+    finalize_packet();
+    send_packet();
+    reset_knobs();
+    nf_en = 1'b0;
+    check_int("P-q filter on: no update (wrong port)", captured_count, 0);
+    check_int("P-q filter off: one update (wrong port)", nf_count, 1);
+    check_int("P-q filter off: price",    int'(nf_update.price),     777);
+    check_int("P-q filter off: quantity", int'(nf_update.quantity),  5);
+    check_int("P-q filter off: symbol",   int'(nf_update.symbol_id), 9);
+    check_int("P-q filter off: one frame_good", nf_good_count, 1);
 
     // Summary
     $display("\n==================================================");

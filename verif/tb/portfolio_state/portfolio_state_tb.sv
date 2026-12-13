@@ -13,8 +13,16 @@
 //   T3  Sell part of the AAPL position, profit is realized
 //   T4  Two MSFT buys eight cycles apart, the second reads what the first wrote
 //   T5  Two MSFT sells eight cycles apart, profit is realized twice
+//   T6  Sell a whole AMZN long at a loss, the position goes flat
+//   T7  Sell more GOOG than the long holds, the position flips to short
+//   T8  Buy back a whole TSLA short at a loss, the position goes flat
+//   T9  Buy more AMZN than the short holds, the position flips to long
+//   T10 A trade for an unknown ticker changes nothing, also with every field all ones
+//   T11 TSLA with quantities and prices above 2^16, two buys then a sell at a loss and a
+//       sell at a gain, so every partial product of the multiplier is nonzero
+//   T12 Buy back part of the GOOG short, it stays short
 //
-// Clock is core_clk. The run takes about 170 cycles. The wait after a buy lets
+// Clock is core_clk. The run takes about 400 cycles. The wait after a buy lets
 // the divider finish the new average price.
 //==============================================================================
 
@@ -44,6 +52,7 @@ module portfolio_state_tb
   always #(CORE_PERIOD_NS/2.0) core_clk = ~core_clk;  // 225 MHz
 
   trade_t trade;  // the trade being sent
+  logic [15:0] trade_ts = 16'h1234;  // timestamp field of the trades sent, not used by the DUT
 
   // Sends one trade, one cycle of valid and one cycle of idle
   task automatic send_trade(
@@ -52,7 +61,7 @@ module portfolio_state_tb
     input logic [31:0] qty,
     input logic [31:0] price
   );
-    trade.timestamp  = 16'h1234;
+    trade.timestamp  = trade_ts;
     trade.ticker     = ticker;
     trade.quantity   = qty;
     trade.price      = price;
@@ -137,6 +146,149 @@ module portfolio_state_tb
     check("T5 Total Value == 6000", m_portfolio_state.assets[1].total_position_value === 6000);
     check("T5 Realized PnL == 3000", m_portfolio_state.assets[1].realized_pnl === 3000);
     check("T5 Cash == 9,975,000", m_portfolio_state.available_cash === 64'd9_975_000);
+
+    // T6. Selling the whole long closes it. The loss is realized and nothing is left.
+    $display("\n[T6] Buy 100 AMZN @ 50, then sell 100 AMZN @ 40");
+    send_trade(DIR_BUY, "AMZN    ", 100, 50);
+    repeat (40) @(posedge core_clk);  // the divider finishes before the next trade
+    send_trade(DIR_SELL, "AMZN    ", 100, 40);
+    repeat (10) @(posedge core_clk);
+
+    check_int("T6 Net Position == 0", m_portfolio_state.assets[2].net_position, 0);
+    check_hex("T6 Total Value == 0", m_portfolio_state.assets[2].total_position_value, 64'd0);
+    check_hex("T6 Avg Price == 0", 64'(m_portfolio_state.assets[2].avg_entry_price), 64'd0);
+    check_hex("T6 Realized PnL == -1000", m_portfolio_state.assets[2].realized_pnl, -64'sd1000);
+    check_hex("T6 Cash == 9,974,000", m_portfolio_state.available_cash, 64'd9_974_000);
+
+    // T7. Selling more than the long holds closes it and opens a short of the rest at the sell price.
+    $display("\n[T7] Buy 100 GOOG @ 50, then sell 150 GOOG @ 70");
+    send_trade(DIR_BUY, "GOOG    ", 100, 50);
+    repeat (40) @(posedge core_clk);
+    send_trade(DIR_SELL, "GOOG    ", 150, 70);
+    repeat (40) @(posedge core_clk);
+
+    check_int("T7 Net Position == -50", m_portfolio_state.assets[3].net_position, -50);
+    check_hex("T7 Total Value == 3500", m_portfolio_state.assets[3].total_position_value, 64'd3500);
+    check_hex("T7 Avg Price == 70", 64'(m_portfolio_state.assets[3].avg_entry_price), 64'd70);
+    check_hex("T7 Realized PnL == 2000", m_portfolio_state.assets[3].realized_pnl, 64'sd2000);
+    check_hex("T7 Cash == 9,979,500", m_portfolio_state.available_cash, 64'd9_979_500);
+
+    // T8. Buying back the whole short closes it. The loss is realized and nothing is left.
+    $display("\n[T8] Sell 100 TSLA @ 80, then buy 100 TSLA @ 100");
+    send_trade(DIR_SELL, "TSLA    ", 100, 80);
+    repeat (40) @(posedge core_clk);
+    send_trade(DIR_BUY, "TSLA    ", 100, 100);
+    repeat (10) @(posedge core_clk);
+
+    check_int("T8 Net Position == 0", m_portfolio_state.assets[4].net_position, 0);
+    check_hex("T8 Total Value == 0", m_portfolio_state.assets[4].total_position_value, 64'd0);
+    check_hex("T8 Avg Price == 0", 64'(m_portfolio_state.assets[4].avg_entry_price), 64'd0);
+    check_hex("T8 Realized PnL == -2000", m_portfolio_state.assets[4].realized_pnl, -64'sd2000);
+    check_hex("T8 Cash == 9,977,500", m_portfolio_state.available_cash, 64'd9_977_500);
+
+    // T9. Buying more than the short holds closes it and opens a long of the rest at the buy price.
+    // AMZN is flat from T6 with a realized loss of 1000.
+    $display("\n[T9] Sell 100 AMZN @ 90, then buy 150 AMZN @ 70");
+    send_trade(DIR_SELL, "AMZN    ", 100, 90);
+    repeat (40) @(posedge core_clk);
+    send_trade(DIR_BUY, "AMZN    ", 150, 70);
+    repeat (40) @(posedge core_clk);
+
+    check_int("T9 Net Position == 50", m_portfolio_state.assets[2].net_position, 50);
+    check_hex("T9 Total Value == 3500", m_portfolio_state.assets[2].total_position_value, 64'd3500);
+    check_hex("T9 Avg Price == 70", 64'(m_portfolio_state.assets[2].avg_entry_price), 64'd70);
+    check_hex("T9 Realized PnL == 1000", m_portfolio_state.assets[2].realized_pnl, 64'sd1000);
+    check_hex("T9 Cash == 9,976,000", m_portfolio_state.available_cash, 64'd9_976_000);
+
+    // T10. A trade for a ticker the module does not know is dropped. Cash and positions stay.
+    $display("\n[T10] Buy 10 XXXX @ 10");
+    send_trade(DIR_BUY, "XXXX    ", 10, 10);
+    repeat (40) @(posedge core_clk);
+
+    check_hex("T10 Cash unchanged", m_portfolio_state.available_cash, 64'd9_976_000);
+    check_int("T10 AAPL Position unchanged", m_portfolio_state.assets[0].net_position, 150);
+    check_int("T10 MSFT Position unchanged", m_portfolio_state.assets[1].net_position, 100);
+    check_int("T10 AMZN Position unchanged", m_portfolio_state.assets[2].net_position, 50);
+    check_int("T10 GOOG Position unchanged", m_portfolio_state.assets[3].net_position, -50);
+    check_int("T10 TSLA Position unchanged", m_portfolio_state.assets[4].net_position, 0);
+
+    // The same with every field all ones, so each input bit of the trade is seen high
+    trade_ts = 16'hFFFF;
+    send_trade(DIR_BUY, 64'hFFFF_FFFF_FFFF_FFFF, 32'hFFFF_FFFF, 32'hFFFF_FFFF);
+    repeat (40) @(posedge core_clk);
+    trade_ts = 16'h1234;
+
+    check_hex("T10 all-ones Cash unchanged", m_portfolio_state.available_cash, 64'd9_976_000);
+    check_int("T10 all-ones AAPL Position unchanged", m_portfolio_state.assets[0].net_position, 150);
+    check_int("T10 all-ones TSLA Position unchanged", m_portfolio_state.assets[4].net_position, 0);
+
+    // T11. TSLA, flat with a realized loss of 2000 from T8. Quantities above 2^16 and prices
+    // or price differences above 2^16 in size give every partial product of the multiplier
+    // a nonzero value. Worked by hand, all values exact integers. The total value of the
+    // position stays below 2^32, the size the divider handles.
+    //   Buy 100003 @ 21001    value 100003 * 21001 = 2,100,163,003
+    //                         cash 9,976,000 - 2,100,163,003 = -2,090,187,003, avg 21001
+    //   Buy 50001 @ 29999     value 50001 * 29999 = 1,499,979,999, net 150004
+    //                         cash -3,590,167,002, total value 3,600,143,002
+    //                         avg 3,600,143,002 / 150004 = 24000 (remainder 47002)
+    //   Sell 70001 @ 12       price diff 12 - 24000 = -23988, a loss
+    //                         pnl -23988 * 70001 = -1,679,183,988, realized -1,679,185,988
+    //                         cost basis 24000 * 70001 = 1,680,024,000, total value 1,920,119,002
+    //                         cash -3,590,167,002 + 12 * 70001 (840,012) = -3,589,326,990, net 80003
+    //   Sell 70001 @ 100003   price diff 100003 - 24000 = 76003, a gain, the price is above 2^16
+    //                         pnl 76003 * 70001 = 5,320,286,003, realized 3,641,100,015
+    //                         total value 1,920,119,002 - 1,680,024,000 = 240,095,002
+    //                         cash -3,589,326,990 + 100003 * 70001 (7,000,310,003) = 3,410,983,013, net 10002
+    $display("\n[T11] TSLA operands above 2^16: buy 100003 @ 21001, buy 50001 @ 29999, sell 70001 @ 12, sell 70001 @ 100003");
+    send_trade(DIR_BUY, "TSLA    ", 100003, 21001);
+    repeat (40) @(posedge core_clk);
+
+    check_int("T11 buy 1 Net Position == 100003", m_portfolio_state.assets[4].net_position, 100003);
+    check_hex("T11 buy 1 Total Value == 2100163003", m_portfolio_state.assets[4].total_position_value, 64'd2_100_163_003);
+    check_int("T11 buy 1 Avg Price == 21001", m_portfolio_state.assets[4].avg_entry_price, 21001);
+    check_hex("T11 buy 1 Cash", m_portfolio_state.available_cash, -64'sd2_090_187_003);
+
+    send_trade(DIR_BUY, "TSLA    ", 50001, 29999);
+    repeat (40) @(posedge core_clk);
+
+    check_int("T11 buy 2 Net Position == 150004", m_portfolio_state.assets[4].net_position, 150004);
+    check_hex("T11 buy 2 Total Value == 3600143002", m_portfolio_state.assets[4].total_position_value, 64'd3_600_143_002);
+    check_int("T11 buy 2 Avg Price == 24000", m_portfolio_state.assets[4].avg_entry_price, 24000);
+    check_hex("T11 buy 2 Cash", m_portfolio_state.available_cash, -64'sd3_590_167_002);
+
+    send_trade(DIR_SELL, "TSLA    ", 70001, 12);
+    repeat (40) @(posedge core_clk);
+
+    check_int("T11 sell 1 Net Position == 80003", m_portfolio_state.assets[4].net_position, 80003);
+    check_hex("T11 sell 1 Total Value == 1920119002", m_portfolio_state.assets[4].total_position_value, 64'd1_920_119_002);
+    check_int("T11 sell 1 Avg Price == 24000", m_portfolio_state.assets[4].avg_entry_price, 24000);
+    check_hex("T11 sell 1 Realized PnL", m_portfolio_state.assets[4].realized_pnl, -64'sd1_679_185_988);
+    check_hex("T11 sell 1 Cash", m_portfolio_state.available_cash, -64'sd3_589_326_990);
+
+    send_trade(DIR_SELL, "TSLA    ", 70001, 100003);
+    repeat (40) @(posedge core_clk);
+
+    check_int("T11 sell 2 Net Position == 10002", m_portfolio_state.assets[4].net_position, 10002);
+    check_hex("T11 sell 2 Total Value == 240095002", m_portfolio_state.assets[4].total_position_value, 64'd240_095_002);
+    check_hex("T11 sell 2 Realized PnL", m_portfolio_state.assets[4].realized_pnl, 64'sd3_641_100_015);
+    check_hex("T11 sell 2 Cash", m_portfolio_state.available_cash, 64'sd3_410_983_013);
+
+    // T12. Buying back part of a short keeps it short. GOOG is short 50 at 70 from T7, with a
+    // realized profit of 2000. Buy 20 @ 60 pays 1200, the profit grows by (70 - 60) * 20 = 200,
+    // and the cost basis falls by 70 * 20 = 1400.
+    $display("\n[T12] Buy 20 GOOG @ 60 against a short of 50");
+    send_trade(DIR_BUY, "GOOG    ", 20, 60);
+    repeat (10) @(posedge core_clk);
+
+    check_int("T12 Net Position == -30", m_portfolio_state.assets[3].net_position, -30);
+    check_hex("T12 Total Value == 2100", m_portfolio_state.assets[3].total_position_value, 64'd2100);
+    check_int("T12 Avg Price == 70", m_portfolio_state.assets[3].avg_entry_price, 70);
+    check_hex("T12 Realized PnL == 2200", m_portfolio_state.assets[3].realized_pnl, 64'sd2200);
+    check_hex("T12 Cash, 1200 below the T11 cash", m_portfolio_state.available_cash, 64'sd3_410_981_813);
+
+    // The bus goes idle at zero, so the odd low bits of the last trade fall
+    s_axis_tx_tdata = '0;
+    repeat (2) @(posedge core_clk);
 
     $display("\n==============================================================");
     $display("  portfolio_state : %0d checks, %0d failures", checks, errors);

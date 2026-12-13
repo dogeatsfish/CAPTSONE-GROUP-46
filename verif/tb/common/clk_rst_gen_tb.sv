@@ -20,9 +20,11 @@
 //   T3   link flap, the RX clock stops 100 us, both domain resets assert, the PHY is not reset
 //   T4   lock lost while the RX clock keeps running, same recovery
 //   T5   lock never returns, the MMCM reset is re-run on every timeout, then recovery
+//   T6a  RX clock stops while waiting for lock, the watchdog restarts before the lock timeout
+//   T6b  RX clock stops with lock still high, the clock watchdog alone resets both domains
 //   ALL  the PHY reset request waits for core_rst_n, and each release is on its own clock edge
 //
-// Clock is a 200 MHz board_clk and a 125 MHz rgmii_rx_clk. A full pass takes about 85 ms
+// Clock is a 200 MHz board_clk and a 125 MHz rgmii_rx_clk. A full pass takes about 90 ms
 // of simulated time and a watchdog stops the run at 150 ms.
 // See TODO.md, "250 MHz and leaner CDC FIFOs".
 //==============================================================================
@@ -236,6 +238,10 @@ module clk_rst_gen_tb;
           core_rst_n === 1'b1 && phy_rst_n === 1'b1 && eth_phy_rst_n === 1'b1);
   endtask
 
+  // Sequencer state as an int, xsim does not wake a wait on the enum cast of a hierarchical signal
+  int seq_i = 0;
+  always @(dut.seq) seq_i = int'(dut.seq);
+
   // Wait for the domain resets to come back up after a fault
   task automatic wait_up();
     wait (core_rst_n === 1'b1 && phy_rst_n === 1'b1);
@@ -428,13 +434,56 @@ module clk_rst_gen_tb;
     release dut.mmcm_locked;
     wait_up();
     check_bringup("T5", t_mrst_rise);
+    #(100_000);
 
-    // Checks over the whole run, six bring-ups (P, T1, T2c, T3, T4, T5)
+    // T6a. The RX clock stops while the MMCM waits for lock (lock held low), the watchdog restarts at once
+    $display("\n[T6a] RX clock stops while waiting for lock");
+    n0_relock = dut.relock_count;
+    force dut.mmcm_locked = 1'b0;
+    wait (seq_i == 1);  // S_WAIT_LOCK, reached after the lock loss and CLK_STABLE
+    #(10_000);
+    @(negedge rgmii_rx_clk);
+    link_up = 1'b0;
+    #(5_000);
+    check("T6a back to waiting for the clock, MMCM in reset long before the lock timeout",
+          int'(dut.seq) == 0 && dut.mmcm_rst_q === 1'b1);
+    check("T6a relock_count counts the lock loss and the clock loss",
+          dut.relock_count == n0_relock + 2, $sformatf("(%0d -> %0d)", n0_relock, dut.relock_count));
+    release dut.mmcm_locked;
+    t_clk_start = $realtime;
+    link_up     = 1'b1;
+    wait_up();
+    check_bringup("T6a", t_clk_start);
+    #(100_000);
+
+    // T6b. The RX clock stops while mmcm_locked still reads high, the clock watchdog alone resets both domains
+    $display("\n[T6b] RX clock stops, lock still reads high");
+    n0_relock = dut.relock_count;
+    force dut.mmcm_locked = 1'b1;
+    @(negedge rgmii_rx_clk);
+    t_stop  = $realtime;
+    link_up = 1'b0;
+    #(5_000);
+    delta = t_core_fall - t_stop;
+    check("T6b core_rst_n asserted by the clock watchdog", delta >= 0 && delta < STEP_NS,
+          $sformatf("(%0.1f ns)", delta));
+    delta = t_phy_fall - t_stop;
+    check("T6b phy_rst_n asserted by the clock watchdog", delta >= 0 && delta < STEP_NS,
+          $sformatf("(%0.1f ns)", delta));
+    check("T6b relock_count incremented once", dut.relock_count == n0_relock + 1,
+          $sformatf("(%0d -> %0d)", n0_relock, dut.relock_count));
+    release dut.mmcm_locked;
+    t_clk_start = $realtime;
+    link_up     = 1'b1;
+    wait_up();
+    check_bringup("T6b", t_clk_start);
+
+    // Checks over the whole run, eight bring-ups (P, T1, T2c, T3, T4, T5, T6a, T6b)
     check("ALL phy_rst_n request only released after core_rst_n (every bring-up)",
-          n_phy_req_rise == 6 && n_phy_req_early == 0,
+          n_phy_req_rise == 8 && n_phy_req_early == 0,
           $sformatf("(%0d releases, %0d early)", n_phy_req_rise, n_phy_req_early));
     check("Every reset release is on its own clock edge",
-          n_rel_seen == 12 && n_rel_off_edge == 0,  // core and phy, six bring-ups
+          n_rel_seen == 16 && n_rel_off_edge == 0,  // core and phy, eight bring-ups
           $sformatf("(%0d releases, %0d off the edge)", n_rel_seen, n_rel_off_edge));
 
     // Summary

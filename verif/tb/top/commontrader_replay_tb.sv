@@ -4,7 +4,7 @@
 // Replays recorded market data through the whole chip and checks the top of book and every
 // OUCH order it sends.
 //
-// The frames and the reference top of book come from verif/csv_to_itch.py, which reads
+// The frames and the reference top of book come from verif/tools/csv_to_itch.py, which reads
 // sw/data_pipeline/data/synthetic_mbo_stream.csv. The script owns the mapping from the
 // recording to ITCH messages (see rtl/README.md, "Wire format"). The feed keeps at most one
 // live order per side, so only level 0 of each book is used. Book depth is the job of
@@ -334,7 +334,7 @@ module commontrader_replay_tb
     end
 
     if (frame_count == 0) begin
-      $display("  [FAIL] no frames loaded -- run verif/csv_to_itch.py first");
+      $display("  [FAIL] no frames loaded -- run verif/tools/csv_to_itch.py first");
       $display("  commontrader_replay_tb : 1 checks, 1 failures");
       $display("  RESULT: 1 FAILURE(S)");
       $finish;

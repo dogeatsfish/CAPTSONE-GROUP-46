@@ -14,9 +14,13 @@
 //   T3   the egress frame, field by field, and its FCS (T4)
 //   T5   the FS-12 latency trailer is non-zero and plausible. T6 no overflow or back-pressure
 //   T7   an ITCH locate past the last asset is discarded. T8 UserRefNum rises by one
+//   T8b  almost full holds two orders, each is booked once. A mid move of 800 trades
 //   T9   bad FCS (T9, T9c) or bad UDP checksum (T9b) drops the order, good FCS (T9d) sends it
 //   T11  latency probe, per stage ([LAT] lines). Runs before T10
+//   T12  status LEDs the other tests never light, TX FIFO overflow, order drop and heartbeat
+//   T13  16-bit counters stop at 65535, timestamp wrap, bad-frame LED falls. Runs before T10
 //   T10  kill switch (FS-10) suppresses the outbound path
+//   T14  reset key pressed mid-run clears every counter and flag, then a good frame is counted good
 //
 // It runs about 0.14 ms of simulated time, or about 26 ms with SYNTH=1, where the real reset
 // and kill timers apply. A watchdog stops it at 200 ms.
@@ -765,6 +769,19 @@ module commontrader_top_tb
               int'(spread < 56.0), 1);
   endtask
 
+  // Makes the TX FIFO write side report not ready for the first bytes of the next frame. The
+  // FIFO itself stays ready, so the frame is intact, only the overflow flag sees a refused byte.
+  bit overflow_probe = 1'b0;
+
+  always @(posedge dut.tx_byte_tvalid) begin
+    if (overflow_probe) begin
+      overflow_probe = 1'b0;
+      force dut.tx_fifo_wr_ready = 1'b0;
+      repeat (2) @(posedge dut.core_clk);
+      release dut.tx_fifo_wr_ready;
+    end
+  end
+
   // Test sequence
   bit          got;             // the last wait_tx_frame saw a frame
   int          frames_before;
@@ -773,6 +790,7 @@ module commontrader_top_tb
   int          bad_before;
   int          good_before;
   int          order_before;
+  longint      cash_before;
   int          handshake_before;
   logic [15:0] latency;         // FS-12 trailer of the captured frame
 
@@ -872,6 +890,33 @@ module commontrader_top_tb
     check_int("T8 second order frame emitted", int'(got), 1);
     check_order_frame("T8", 8'h53 /* 'S' */, 32'd100, "MSFT    ",
                       32'd8000, 32'd2 /* UserRefNum increments */);
+
+    // T8b. Two orders in one packet while the TX FIFO reports almost full
+    // The orders wait, then leave one after the other. The second waits at the portfolio too,
+    // and is booked once. Asset 3 has a mid move of 800, above the default THRESHOLD 100 and
+    // below 1000, so it also pins ENGINE_THRESHOLD. Each order sells LOT_SIZE.
+    $display("\n[T8b] Almost full holds the orders, each is booked once");
+    frames_before = tx_frame_count;
+    cash_before   = dut.portfolio.available_cash;
+    force dut.tx_fifo_almost_full = 1'b1;
+    build_encap(16'd3);
+    itch_add(16'd3, 64'd22, "B", 32'd200, "GOOG    ", 32'd1000);
+    itch_add(16'd3, 64'd23, "S", 32'd200, "GOOG    ", 32'd1600);
+    itch_add(16'd1, 64'd24, "B", 32'd400, "MSFT    ", 32'd9000);
+    finalize_packet();
+
+    send_frame();
+    repeat (800) @(posedge rgmii_rx_clk);
+    check_int("T8b no frame while the TX FIFO is almost full", tx_frame_count - frames_before, 0);
+    release dut.tx_fifo_almost_full;
+    wait_tx_frame(2000, got);
+    check_int("T8b first order frame emitted", int'(got), 1);
+    wait_tx_frame(2000, got);
+    check_int("T8b second order frame emitted", int'(got), 1);
+    repeat (800) @(posedge rgmii_rx_clk);
+    check_int("T8b exactly two frames", tx_frame_count - frames_before, 2);
+    check_int("T8b each order booked once in the portfolio",
+              int'(dut.portfolio.available_cash - cash_before), 100 * 1000 + 100 * 9000);
 
     // T9. Ingress FCS error, frame_bad, and the Risk Gateway drops the order
     // The order waits in the gateway while the frame is open, so frame_bad can drop and count it.
@@ -1009,15 +1054,120 @@ module commontrader_top_tb
     $display("\n[T11] Latency probe: tIND/tLI to tFO, per stage, 10 repetitions");
     run_latency_probe();
 
+    // T12. The overflow, drop and heartbeat conditions never happen on their own in a short run.
+    // Each is forced where it starts, and the check is on the LED pin.
+    // Runs before T10 because the kill switch latches until reset, and the overflow flag does too.
+    $display("\n[T12] TX overflow, order drop and heartbeat LEDs");
+    check_int("T12 overflow LED off before", int'(led_overflow_n), 1);
+    check_int("T12 drop LED off before",     int'(led_drop_n),     1);
+
+    // A refused byte on a real frame sets the sticky flag, and the LED follows it
+    frames_before  = tx_frame_count;
+    overflow_probe = 1'b1;
+    build_encap(16'd1);
+    itch_add(16'd0, 64'd500, "B", 32'd500, "AAPL    ", 32'd9990);
+    finalize_packet();
+    send_frame();
+    wait_tx_frame(2000, got);
+    repeat (10) @(posedge dut.core_clk);
+    check_int("T12 frame still left intact",  tx_frame_count - frames_before, 1);
+    check_int("T12 overflow flag set",        int'(tx_fifo_overflow), 1);
+    check_int("T12 overflow LED lit",         int'(led_overflow_n),   0);
+
+    // One lost order lights the drop LED and counts once
+    @(negedge dut.core_clk);
+    force dut.queue_drop = 1'b1;
+    @(negedge dut.core_clk);
+    force dut.queue_drop = 1'b0;  // xsim holds a released net until its driver next changes, so force the idle value first
+    release dut.queue_drop;
+    repeat (4) @(posedge dut.core_clk);
+    check_int("T12 drop count is 1",          int'(order_drop_count), 1);
+    check_int("T12 drop LED lit",             int'(led_drop_n),       0);
+
+    // The heartbeat toggles every half second, so the counter is forced to its last count.
+    // The forced edge flips the LED.
+    begin
+      int led_before;
+      led_before = int'(led_heartbeat_n);
+      @(negedge dut.core_clk);
+      force dut.heartbeat_count_q = dut.HEARTBEAT_HALF_CYCLES - 1;
+      @(posedge dut.core_clk);
+      #1;
+      check_int("T12 heartbeat LED flips at the half period", int'(led_heartbeat_n), 1 - led_before);
+      release dut.heartbeat_count_q;
+    end
+
+    // T13. The 16-bit counters stop at 65535, and the timestamp wraps.
+    // Nothing reaches 65535 events or 65536 cycles in a short run, so each is forced to its
+    // last value first. A force held for one cycle leaves the register at that value.
+    // Runs before T10 because the kill switch latches until reset.
+    $display("\n[T13] Saturating counters, timestamp wrap and the bad-frame LED falling");
+
+    // The drop counter is full, one more lost order must leave it at 65535
+    @(negedge dut.core_clk);
+    force dut.order_drop_count = 16'hFFFF;
+    @(negedge dut.core_clk);
+    release dut.order_drop_count;
+    repeat (2) @(posedge dut.core_clk);
+    check_int("T13 drop count forced to 65535", int'(order_drop_count), 65535);
+    @(negedge dut.core_clk);
+    force dut.queue_drop = 1'b1;
+    @(negedge dut.core_clk);
+    force dut.queue_drop = 1'b0;  // xsim holds a released net until its driver next changes, so force the idle value first
+    release dut.queue_drop;
+    repeat (4) @(posedge dut.core_clk);
+    check_int("T13 drop count stays at 65535", int'(order_drop_count), 65535);
+
+    // The bad-frame counter is full, one more corrupt frame must leave it at 65535
+    @(negedge dut.core_clk);
+    force dut.rx_bad_frame_count = 16'hFFFF;
+    @(negedge dut.core_clk);
+    release dut.rx_bad_frame_count;
+    repeat (2) @(posedge dut.core_clk);
+    check_int("T13 bad-frame count forced to 65535", int'(dut.rx_bad_frame_count), 65535);
+    bad_before = frame_bad_count;
+    build_encap(16'd1);
+    itch_add(16'd2, 64'd70, "B", 32'd100, "AMZN    ", 32'd5500);
+    finalize_packet();
+    send_frame(1'b1);  // corrupt FCS
+    repeat (1500) @(posedge rgmii_rx_clk);
+    check_int("T13 corrupt frame was seen", frame_bad_count - bad_before, 1);
+    check_int("T13 bad-frame count stays at 65535", int'(dut.rx_bad_frame_count), 65535);
+
+    // The bad-frame LED flashes 100 ms, so its counter is forced to the last count to end the flash
+    check_int("T13 bad-frame LED lit", int'(led_rx_bad), 1);
+    @(negedge dut.core_clk);
+    force dut.rx_bad_flash_count_q = 1;
+    @(negedge dut.core_clk);
+    release dut.rx_bad_flash_count_q;
+    repeat (4) @(posedge dut.core_clk);
+    check_int("T13 bad-frame LED off after the flash", int'(led_rx_bad), 0);
+
+    // The timestamp is forced to just below 0x8000, then just below the wrap at 0xFFFF
+    @(negedge dut.core_clk);
+    force dut.u_timestamp.timestamp_now = 16'h7FF8;
+    @(negedge dut.core_clk);
+    release dut.u_timestamp.timestamp_now;
+    repeat (20) @(posedge dut.core_clk);
+    check_int("T13 timestamp passed 0x8000", int'(dut.timestamp_now >= 16'h8000 && dut.timestamp_now < 16'hC000), 1);
+    check_int("T13 timestamp has not wrapped yet", int'(ts_wrapped), 0);
+    @(negedge dut.core_clk);
+    force dut.u_timestamp.timestamp_now = 16'hFFF8;
+    @(negedge dut.core_clk);
+    release dut.u_timestamp.timestamp_now;
+    repeat (20) @(posedge dut.core_clk);
+    check_int("T13 timestamp wrapped to a small value", int'(dut.timestamp_now < 16'h0100), 1);
+    check_int("T13 wrapped flag set", int'(ts_wrapped), 1);
+
     // T10. The kill switch (FS-10) acts only after its debounce, lights its LED and blocks orders
     // kill_switch_violation latches until reset, so this test runs last.
     $display("\n[T10] Hardware kill switch (FS-10)");
     hw_kill_switch_n = 1'b0;  // active low, so this presses the key and asserts the kill
 
-    // Check at 0.4x and 2x the kill debounce time
-    #(KILL_DEBOUNCE_NS * 2 / 5);
+    // Check at 0.9x and 2x the kill debounce time
+    #(KILL_DEBOUNCE_NS * 9 / 10);
     check_int("T10 kill not active before the debounce time", int'(led_kill_n), 1);
-    #(KILL_DEBOUNCE_NS * 8 / 5);
+    #(KILL_DEBOUNCE_NS * 11 / 10);
 
     // The kill switch LED is active low
     check_int("T10 kill switch LED lit up (led_kill_n == 0)", int'(led_kill_n), 0);
@@ -1032,6 +1182,39 @@ module commontrader_top_tb
     repeat (800) @(posedge rgmii_rx_clk);
     check_int("T10 kill switch suppressed the order",
               tx_frame_count - frames_before, 0);
+
+    // T14. A reset key press in the middle of a run. The PHY reset pin and the core reset fall,
+    // every counter, flag and latch clears, and the chip then works again.
+    // The reset key is the only way to make eth_phy_rst_n and sys_rst_n fall after power-up.
+    $display("\n[T14] Reset key pressed mid-run");
+    hw_kill_switch_n = 1'b1;  // release the kill key first, or the kill latches again
+    @(negedge dut.core_clk);
+    sys_rst_n = 1'b0;
+    #10_000;  // held 10 us, over the 5 us debounce
+    check_int("T14 PHY reset pin low",   int'(eth_phy_rst_n),     0);
+    check_int("T14 core reset asserted", int'(dut.core_rst_n),    0);
+    sys_rst_n = 1'b1;
+    wait (eth_phy_rst_n);
+    wait (dut.core_rst_n && dut.phy_rst_n);
+    @(posedge dut.core_clk);
+    check_int("T14 drop count cleared",       int'(order_drop_count),         0);
+    check_int("T14 bad-frame count cleared",  int'(dut.rx_bad_frame_count),   0);
+    check_int("T14 timestamp wrapped flag cleared", int'(ts_wrapped),         0);
+    check_int("T14 overflow flag cleared",    int'(tx_fifo_overflow),         0);
+    check_int("T14 overflow LED off",         int'(led_overflow_n),           1);
+    check_int("T14 bad-frame LED off",        int'(led_rx_bad),               0);
+
+    // The RX path works again. The order book keeps its levels over a reset (order_book_array),
+    // so no order is expected here, only a good verdict for a good frame.
+    good_before = frame_good_count;
+    bad_before  = frame_bad_count;
+    build_encap(16'd1);
+    itch_add(16'd0, 64'd80, "B", 32'd100, "AAPL    ", 32'd4000);
+    finalize_packet();
+    send_frame();
+    repeat (1500) @(posedge rgmii_rx_clk);
+    check_int("T14 good frame after the reset: frame_good", frame_good_count - good_before, 1);
+    check_int("T14 good frame after the reset: no frame_bad", frame_bad_count - bad_before, 0);
 
     $display("\n==============================================================");
     $display("  commontrader_top_tb : %0d checks, %0d failures", checks, errors);

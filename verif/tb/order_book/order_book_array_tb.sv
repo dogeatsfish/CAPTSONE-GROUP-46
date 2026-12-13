@@ -19,8 +19,14 @@
 //            REDUCE by more than the level holds removes it
 //   T15-T17  MSG_DELETE and MSG_RSVD are ignored, an update sent while busy waits, REDUCE of
 //            a level that fell off a full side is a miss
+//   T18      a worse price on a full side is rejected, a removal empties the bottom level
+//   T19      every asset and side with full-width price, quantity and timestamp patterns
+//            (0x55555555 and 0xAAAAAAAA): two ADDs, then two removals that promote the levels
+//   T20      updates for assets 5 and up are dropped, whatever bits of symbol_id are set
+//   T21      reduce_miss_count saturates at 0xFFFF and a reset clears it, keeping the book
 //
-// Clock is core_clk. The run takes about 6 us and a watchdog stops it at 100 us.
+// Clock is core_clk. The run takes about 2.1 ms, nearly all of it T21, and a watchdog stops it
+// at 6 ms.
 // See TODO.md, "Bigger order book and engine".
 //==============================================================================
 
@@ -198,6 +204,54 @@ module order_book_array_tb
     read_depth(asset, side, level, read_data);
     check_hex($sformatf("asset%0d %s depth[%0d]", asset, side == SIDE_BID ? "bid" : "ask", level),
               read_data, make_level(price, qty));
+  endtask
+
+  // Walk one side of one asset through two ADDs and two removals with full-width values. The
+  // ADDs make a worse then a better top, the removals promote the levels back, and the side
+  // ends as it began. The side must hold only prices better than 0x55555555 on the way in.
+  task automatic wide_walk(input int asset, input logic side);
+    localparam logic [31:0] LO = 32'h5555_5555;
+    localparam logic [31:0] HI = 32'hAAAA_AAAA;
+    logic [31:0] worse, better;  // bid is better when higher, ask when lower
+    logic [15:0] worse_ts, better_ts;
+    logic [31:0] start_price, start_qty;
+    string       name;
+    int unsigned strobes;
+    name         = $sformatf("asset%0d %s", asset, side == SIDE_BID ? "bid" : "ask");
+    worse        = (side == SIDE_BID) ? LO : HI;
+    better       = (side == SIDE_BID) ? HI : LO;
+    worse_ts     = worse[15:0];
+    better_ts    = better[15:0];
+    start_price  = (side == SIDE_BID) ? tob_bid_price[asset] : tob_ask_price[asset];
+    start_qty    = (side == SIDE_BID) ? tob_bid_qty[asset]   : tob_ask_qty[asset];
+
+    strobes = tob_updated_count[asset];
+    send(asset, side, worse, worse, MSG_ADD, worse_ts);
+    expect_depth(asset, side, 0, worse, worse);
+    check_int({name, " wide ADD timestamp"}, int'(tob_timestamp[asset]), int'(worse_ts));
+    check_int({name, " wide ADD strobe"}, tob_updated_count[asset] - strobes, 1);
+
+    strobes = tob_updated_count[asset];
+    send(asset, side, better, better, MSG_ADD, better_ts);
+    expect_depth(asset, side, 0, better, better);
+    expect_depth(asset, side, 1, worse, worse);
+    check_int({name, " wide better ADD timestamp"}, int'(tob_timestamp[asset]), int'(better_ts));
+    check_int({name, " wide better ADD strobe"}, tob_updated_count[asset] - strobes, 1);
+
+    strobes = tob_updated_count[asset];
+    send(asset, side, better, 32'hFFFF_FFFF, MSG_REDUCE, worse_ts);  // removes the whole level
+    expect_depth(asset, side, 0, worse, worse);
+    check_int({name, " wide removal timestamp"}, int'(tob_timestamp[asset]), int'(worse_ts));
+    check_int({name, " wide removal strobe"}, tob_updated_count[asset] - strobes, 1);
+
+    strobes = tob_updated_count[asset];
+    send(asset, side, worse, 32'hFFFF_FFFF, MSG_REDUCE, better_ts);
+    check_int({name, " wide last removal strobe"}, tob_updated_count[asset] - strobes, 1);
+    if (side == SIDE_BID) begin
+      expect_tob_bid(asset, start_price, start_qty);
+    end else begin
+      expect_tob_ask(asset, start_price, start_qty);
+    end
   endtask
 
   // Test sequence
@@ -432,6 +486,97 @@ module order_book_array_tb
     expect_depth(3, SIDE_BID, 0,  32'd17, 32'd100);
     expect_depth(3, SIDE_BID, 15, 32'd2,  32'd100);
 
+    // T18. A price worse than every level of a full side is rejected, and a removal from a
+    // full side moves every level up and empties the bottom one
+    $display("\n[T18] Full side: worse ADD rejected, removal empties the bottom level");
+    send(3, SIDE_BID, 32'd1, 32'd7, MSG_ADD, 16'hE012);
+    expect_tob_bid(3, 32'd17, 32'd100);
+    expect_depth(3, SIDE_BID, 1,  32'd16, 32'd100);
+    expect_depth(3, SIDE_BID, 15, 32'd2,  32'd100);
+    send(3, SIDE_BID, 32'd17, 32'd100, MSG_REDUCE, 16'hE013);
+    expect_tob_bid(3, 32'd16, 32'd100);
+    expect_depth(3, SIDE_BID, 14, 32'd2,  32'd100);
+    expect_depth(3, SIDE_BID, 15, 32'd0,  32'd0);
+
+    // T19. Full-width values on every asset and side. The asks of assets 1 and 4 still hold
+    // small prices, which would stay better than the patterns, so they are removed first.
+    $display("\n[T19] Full-width price, quantity and timestamp on every asset and side");
+    misses_before = int'(reduce_miss_count);
+    send(1, SIDE_ASK, 32'd199, 32'hFFFF_FFFF, MSG_REDUCE, 16'hF001);
+    send(1, SIDE_ASK, 32'd200, 32'hFFFF_FFFF, MSG_REDUCE, 16'hF002);
+    send(1, SIDE_ASK, 32'd201, 32'hFFFF_FFFF, MSG_REDUCE, 16'hF003);
+    send(4, SIDE_ASK, 32'd690, 32'hFFFF_FFFF, MSG_REDUCE, 16'hF004);
+    send(4, SIDE_ASK, 32'd700, 32'hFFFF_FFFF, MSG_REDUCE, 16'hF005);
+    send(4, SIDE_ASK, 32'd710, 32'hFFFF_FFFF, MSG_REDUCE, 16'hF006);
+    expect_tob_ask(1, 32'd0, 32'd0);
+    expect_tob_ask(4, 32'd0, 32'd0);
+    check_int("T19 cleanup REDUCEs are not misses", int'(reduce_miss_count) - misses_before, 0);
+    for (int a = 0; a < NUM_ASSETS; a++) begin
+      wide_walk(a, SIDE_BID);
+      wide_walk(a, SIDE_ASK);
+    end
+
+    // T20. An update for an asset the book does not hold is dropped, whatever bits of
+    // symbol_id are set, and is not a REDUCE miss. Each push is taken at once and tready is
+    // high again right after it.
+    $display("\n[T20] Updates for assets 5 and up are dropped");
+    misses_before  = int'(reduce_miss_count);
+    strobes_before = 0;
+    for (int unsigned a = 0; a < NUM_ASSETS; a++) begin
+      strobes_before += tob_updated_count[a];
+    end
+    begin
+      automatic int          dropped_syms [8] = '{5, 7, 8, 16, 32, 64, 128, 255};
+      automatic int          stall_count;
+      automatic int unsigned strobes_after = 0;
+      foreach (dropped_syms[i]) begin
+        // A bid ADD at a price above every book would become a top if it were applied
+        push(dropped_syms[i], SIDE_BID, 32'hDEAD_BEEF, 32'd5, MSG_ADD, 16'hF100, stall_count);
+        check_int($sformatf("T20 symbol %0d taken at once", dropped_syms[i]), stall_count, 0);
+        check_int($sformatf("T20 symbol %0d tready high after", dropped_syms[i]),
+                  int'(s_axis_tready), 1);
+        push(dropped_syms[i], SIDE_ASK, 32'd1, 32'd5, MSG_REDUCE, 16'hF101, stall_count);
+        check_int($sformatf("T20 symbol %0d REDUCE taken at once", dropped_syms[i]), stall_count, 0);
+      end
+      repeat (30) @(posedge core_clk);
+      for (int unsigned a = 0; a < NUM_ASSETS; a++) begin
+        strobes_after += tob_updated_count[a];
+      end
+      check_int("T20 no tob strobe", strobes_after - strobes_before, 0);
+    end
+    check_int("T20 dropped REDUCEs are not misses", int'(reduce_miss_count) - misses_before, 0);
+    check_int("T20 book_busy idle", int'(book_busy), 0);
+    expect_tob_bid(0, 32'd100, 32'd6);
+    expect_tob_bid(3, 32'd16, 32'd100);  // T19 pushed price 2 off the full side
+
+    // T21. A REDUCE miss on an empty side counts up to 0xFFFF and stays there, with no wrap to 0.
+    // The loop sends every miss for real, so it takes about 65,000 updates. A reset then clears
+    // the count and leaves the book as it was.
+    $display("\n[T21] reduce_miss_count saturates at 0xFFFF, a reset clears it");
+    begin
+      automatic int stall_count;
+      for (int unsigned n = 0; n < 65540; n++) begin
+        push(0, SIDE_ASK, 32'd1, 32'd1, MSG_REDUCE, 16'hF200, stall_count);
+      end
+      repeat (30) @(posedge core_clk);
+      check_hex("T21 reduce_miss_count saturated", 32'(reduce_miss_count), 32'h0000_FFFF);
+      push(0, SIDE_ASK, 32'd1, 32'd1, MSG_REDUCE, 16'hF201, stall_count);
+      repeat (30) @(posedge core_clk);
+      check_hex("T21 one more miss stays at 0xFFFF", 32'(reduce_miss_count), 32'h0000_FFFF);
+    end
+    @(negedge core_clk);
+    core_rst_n = 1'b0;
+    repeat (3) @(posedge core_clk);
+    @(negedge core_clk);
+    core_rst_n = 1'b1;
+    repeat (3) @(posedge core_clk);
+    check_int("T21 reset clears reduce_miss_count", int'(reduce_miss_count), 0);
+    check_int("T21 s_axis_tready high after reset", int'(s_axis_tready), 1);
+    check_int("T21 book_busy idle after reset", int'(book_busy), 0);
+    expect_tob_bid(3, 32'd16, 32'd100);  // a reset leaves the book and tob as they were
+    expect_depth(3, SIDE_BID, 13, 32'd3,  32'd100);
+    expect_depth(3, SIDE_BID, 14, 32'd0,  32'd0);
+
     // Summary
     $display("\n==================================================");
     $display("  order_book_array_tb : %0d checks, %0d failures", checks, errors);
@@ -447,7 +592,7 @@ module order_book_array_tb
 
   // Watchdog, something hung if the run goes far past its length
   initial begin
-    #100000;
+    #6000000;
     $display("  [FAIL] watchdog timeout");
     $fatal(1, "watchdog timeout");
   end

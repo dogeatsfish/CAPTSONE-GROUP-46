@@ -19,6 +19,11 @@
 //   C1-C5  cooldown blocks inside it, issues at RATE_LIMIT + 4 cycles, is per asset, counts
 //          cycles not timestamps, RATE_LIMIT 0 issues back-to-back
 //   D1     a BUY needs available cash
+//   D2     the order carries the ticker of an asset no other test trades
+//   D3     a delta of exactly THRESHOLD is not a sell, one more is
+//   E1-E5  every asset with full-width prices, quantities and timestamps: book_busy of that
+//          asset masks its strobe, then a BUY at the ask, a SELL at the bid, and a SELL whose
+//          quantity has only high bits set
 //
 // Clock is core_clk. The run takes about 9 us of simulated time.
 //==============================================================================
@@ -35,6 +40,7 @@ module alpha_engine_core_tb
   localparam int RL        = 40;  // RATE_LIMIT of dut_rl
 
   localparam logic [63:0] TICKER_AAPL = "AAPL    ";
+  localparam logic [63:0] TICKER_MSFT = "MSFT    ";
   localparam logic [63:0] TICKER_AMZN = "AMZN    ";
   localparam logic [63:0] TICKER_GOOG = "GOOG    ";
   localparam logic [63:0] TICKER_TSLA = "TSLA    ";
@@ -204,6 +210,17 @@ module alpha_engine_core_tb
     tob_updated = '0;
     repeat (gap - 2) @(negedge core_clk);
   endtask
+
+  // The ticker the engine attaches to an asset
+  function automatic logic [63:0] ticker_of_asset(input int asset);
+    case (asset)
+      0:       return TICKER_AAPL;
+      1:       return TICKER_MSFT;
+      2:       return TICKER_AMZN;
+      3:       return TICKER_GOOG;
+      default: return TICKER_TSLA;
+    endcase
+  endfunction
 
   // Checks every field of a captured order
   task automatic expect_order(input string label, input trade_t o, input logic dir,
@@ -397,6 +414,72 @@ module alpha_engine_core_tb
     ema_start = ema_count;
     buy_strobe(4, 16'h6001, 100);
     check_int("D1 same BUY with cash is issued", ema_count - ema_start, 1);
+
+    // D2. The ticker is looked up for every asset. MSFT is the only one no other test trades.
+    // Asset 1 has an average near 1000 from phase B, so mid 100 is a buy signal.
+    ema_start = ema_count;
+    buy_strobe(1, 16'h7000, 100);
+    check_int("D2 asset 1 issues one order", ema_count - ema_start, 1);
+    expect_order("D2 MSFT order", ema_order[ema_start], ema_dir[ema_start], DIR_BUY,
+                 32'd105, 32'd100, TICKER_MSFT, 16'h7000);
+
+    // D3. A delta of exactly THRESHOLD is not a sell, one more is. A reset clears the averages.
+    // The priming sample sets the average to 1000, and the next mid 1100 moves it up by 6.
+    $display("\n[D3] The sell threshold is strict");
+    core_rst_n = 1'b0;
+    repeat (5) @(posedge core_clk);
+    @(negedge core_clk);
+    core_rst_n = 1'b1;
+    repeat (2) @(posedge core_clk);
+    ema_start = ema_count;
+    tob_update(2, 32'd990,  32'd500, 32'd1010, 32'd500, 16'h8001);
+    tob_update(2, 32'd1090, 32'd500, 32'd1110, 32'd500, 16'h8002);
+    check_int("D3 delta equal to THRESHOLD emits nothing", ema_count - ema_start, 0);
+    tob_update(2, 32'd1097, 32'd500, 32'd1117, 32'd500, 16'h8003);
+    check_int("D3 delta THRESHOLD + 1 sells", ema_count - ema_start, 1);
+
+    // Phase E. Full-width values on every asset. The reset clears the averages, so each
+    // asset starts unprimed. Prices run 0xAAAAAAAA and 0x55555555. The two prices of the first
+    // strobe add up to 33 bits, which the work width must hold.
+    $display("\n[E] Full-width values and book_busy on every asset");
+    core_rst_n = 1'b0;
+    repeat (5) @(posedge core_clk);
+    @(negedge core_clk);
+    core_rst_n = 1'b1;
+    repeat (2) @(posedge core_clk);
+    for (int a = 0; a < NUM_ASSETS; a++) begin
+      ema_start = ema_count;
+
+      // E1. The priming sample emits nothing
+      tob_update(a, 32'hAAAA_AAAA, 32'hAAAA_AAAA, 32'hAAAA_AAAA, 32'hAAAA_AAAA, 16'hAAAA);
+      check_int($sformatf("E1 asset%0d priming emits nothing", a), ema_count - ema_start, 0);
+
+      // E2. A strong buy signal while this asset's book is busy is ignored
+      book_busy[a] = 1'b1;
+      tob_update(a, 32'h5555_5555, 32'h5555_5555, 32'h5555_5555, 32'h5555_5555, 16'h5555);
+      book_busy[a] = 1'b0;
+      check_int($sformatf("E2 asset%0d book_busy masks the strobe", a), ema_count - ema_start, 0);
+
+      // E3. The same strobe with the book idle buys at the ask, capped at LOT_SIZE
+      tob_update(a, 32'h5555_5555, 32'h5555_5555, 32'h5555_5555, 32'h5555_5555, 16'h5555);
+      check_int($sformatf("E3 asset%0d buy count", a), ema_count - ema_start, 1);
+      expect_order($sformatf("E3 asset%0d buy", a), ema_order[ema_start], ema_dir[ema_start],
+                   DIR_BUY, 32'h5555_5555, 32'(LOT_SIZE), ticker_of_asset(a), 16'h5555);
+
+      // E4. The mid rises back above the average, so SELL at the bid
+      tob_update(a, 32'hAAAA_AAAA, 32'hAAAA_AAAA, 32'hAAAA_AAAA, 32'hAAAA_AAAA, 16'hAAAA);
+      check_int($sformatf("E4 asset%0d sell count", a), ema_count - ema_start, 2);
+      expect_order($sformatf("E4 asset%0d sell", a), ema_order[ema_start + 1],
+                   ema_dir[ema_start + 1], DIR_SELL, 32'hAAAA_AAAA, 32'(LOT_SIZE),
+                   ticker_of_asset(a), 16'hAAAA);
+
+      // E5. A bid quantity with only high bits set still counts as liquidity
+      tob_update(a, 32'hAAAA_AAAA, 32'h0001_0000, 32'hAAAA_AAAA, 32'hAAAA_AAAA, 16'hAAAB);
+      check_int($sformatf("E5 asset%0d sell count", a), ema_count - ema_start, 3);
+      expect_order($sformatf("E5 asset%0d sell", a), ema_order[ema_start + 2],
+                   ema_dir[ema_start + 2], DIR_SELL, 32'hAAAA_AAAA, 32'(LOT_SIZE),
+                   ticker_of_asset(a), 16'hAAAB);
+    end
 
     // Summary
     $display("\n==================================================");

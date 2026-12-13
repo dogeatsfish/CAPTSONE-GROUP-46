@@ -16,6 +16,7 @@
 //   T1  A buy of AAPL, the first packet
 //   T2  A sell of MSFT, the next UserRefNum and a different side and symbol
 //   T3  No room in the TX FIFO, the generator stalls and starts when room appears
+//   T4  All trade fields at their largest and the timestamp wrapped, so the latency wraps
 //
 // Clock is core_clk. A packet is 77 bytes and the run ends after a few hundred cycles.
 //==============================================================================
@@ -61,12 +62,14 @@ module outbound_tx_generator_tb
   initial core_clk = 1'b0;
   always #(CORE_PERIOD_NS/2.0) core_clk = ~core_clk;  // 225 MHz
 
-  // The free-running timestamp counter that the top level provides in the real system
+  // The free-running timestamp counter that the top level provides in the real system.
+  // T4 raises the step for a while to take it through a wrap.
+  logic [15:0] ts_step = 16'd1;
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
       timestamp_now <= 16'd0;
     end else begin
-      timestamp_now <= timestamp_now + 16'd1;
+      timestamp_now <= timestamp_now + ts_step;
     end
   end
 
@@ -414,6 +417,21 @@ module outbound_tx_generator_tb
       repeat (PKT_LEN + 8) @(negedge core_clk);
       check_int("tready restored after frame", int'(s_axis_trade_tready), 1);
     end
+
+    // T4. Every field at its largest. The ticker, quantity, price and trade timestamp are all ones,
+    // and the free-running timestamp has just wrapped, so the latency wraps too (mod 65536).
+    // UserRefNum is 4 and the identification is 3.
+    ts_step = 16'd257;
+    repeat (300) @(posedge core_clk);
+    ts_step = 16'd1;
+    run_trade(1'b1, 16'hFFFF, 64'hFFFF_FFFF_FFFF_FFFF, 32'hFFFF_FFFF, 32'hFFFF_FFFF,
+              accept_timestamp);
+    exp_latency = accept_timestamp - 16'hFFFF;
+    build_expected(1'b1, 64'hFFFF_FFFF_FFFF_FFFF, 32'hFFFF_FFFF, 32'hFFFF_FFFF,
+                   32'd4, 16'd3, exp_latency, exp);
+    verify_packet("T4 Enter/BUY all-ones fields", exp, 16'd3);
+    check_int("T4 UserRefNum", int'({capture[29], capture[30], capture[31], capture[32]}), 4);
+    check_int("T4 latency field", int'({capture[75], capture[76]}), int'(exp_latency));
 
     // tlast was never high without tvalid, in any idle or stalled cycle above
     check_int("no tlast while idle", tlast_idle_count, 0);

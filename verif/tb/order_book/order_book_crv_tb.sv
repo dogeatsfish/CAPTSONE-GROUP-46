@@ -21,7 +21,7 @@
 //
 // +SEED seeds the run and +NTXN sets the transaction count. The bench prints its seed.
 //   python verif/run_tb.py order_book_crv +SEED=12345
-// See TODO.md, "Bigger order book and engine" and "Mutation testing".
+// See TODO.md, "Bigger order book and engine".
 //==============================================================================
 
 `timescale 1ns/1ps

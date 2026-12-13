@@ -36,6 +36,12 @@ module tb_pre_trade_risk_gateway;
   localparam int          RATE_PERIOD   = ct_pkg::CORE_CLK_HZ / 1000;
   localparam logic [63:0] BL_TICKER_0   = "TSLA    ";  // blacklisted in dut_bl
   localparam logic [63:0] BL_TICKER_1   = "AMZN    ";  // blacklisted in dut_bl
+  localparam logic [63:0] BL_TICKER_2   = "GOOG    ";  // blacklisted in dut_bl
+  localparam logic [63:0] BL_TICKER_3   = "NFLX    ";  // blacklisted in dut_bl
+  localparam logic [63:0] BL_TICKER_4   = "ORCL    ";  // blacklisted in dut_bl
+  localparam logic [63:0] BL_TICKER_5   = "INTC    ";  // blacklisted in dut_bl
+  localparam logic [63:0] BL_TICKER_6   = "QCOM    ";  // blacklisted in dut_bl
+  localparam logic [63:0] BL_TICKER_7   = 64'hFFFF_FFFF_FFFF_FFFF;  // blacklisted in dut_bl, every bit set
 
   // Refill periods of dut_t32 and dut_t1k. Each is longer than a burst, so no refill lands mid-burst.
   localparam int T32_PERIOD = 200;
@@ -113,8 +119,9 @@ module tb_pre_trade_risk_gateway;
     .MAX_ORDER_VAL(MAX_ORDER_VAL),
     .RATE_TOKENS(RATE_TOKENS),
     .RATE_PERIOD(RATE_PERIOD),
-    .BLACKLIST_N(2),
-    .BLACKLIST('{BL_TICKER_0, BL_TICKER_1, 64'h0, 64'h0, 64'h0, 64'h0, 64'h0, 64'h0})
+    .BLACKLIST_N(8),
+    .BLACKLIST('{BL_TICKER_0, BL_TICKER_1, BL_TICKER_2, BL_TICKER_3,
+                 BL_TICKER_4, BL_TICKER_5, BL_TICKER_6, BL_TICKER_7})
   ) dut_bl (
     .core_clk(core_clk),
     .rst_n(rst_n),
@@ -132,7 +139,8 @@ module tb_pre_trade_risk_gateway;
     .queue_drop(bl_queue_drop)
   );
 
-  // dut_t32 and dut_t1k, always ready and with no frames
+  // dut_t32 and dut_t1k, always ready and with no frames. dut_t1k has no quantity cap (all
+  // ones as an unsigned compare), so a full-width quantity reaches its output.
   pre_trade_risk_gateway #(
     .RATE_TOKENS(32),
     .RATE_PERIOD(T32_PERIOD)
@@ -154,6 +162,7 @@ module tb_pre_trade_risk_gateway;
   );
 
   pre_trade_risk_gateway #(
+    .MAX_QTY(-1),
     .RATE_TOKENS(1000),
     .RATE_PERIOD(T1K_PERIOD)
   ) dut_t1k (
@@ -227,6 +236,12 @@ module tb_pre_trade_risk_gateway;
 
   // Test driver tasks. Orders change on the negedge, so the DUT captures them on the posedge.
 
+  // True if dut_bl lists the ticker
+  function automatic bit is_blacklisted(input logic [63:0] ticker);
+    return ticker inside {BL_TICKER_0, BL_TICKER_1, BL_TICKER_2, BL_TICKER_3,
+                          BL_TICKER_4, BL_TICKER_5, BL_TICKER_6, BL_TICKER_7};
+  endfunction
+
   // Sets the order inputs and the scoreboard expectation, without waiting
   task set_trade(
     input string       name,
@@ -240,7 +255,7 @@ module tb_pre_trade_risk_gateway;
     begin
       current_test_name     = name;
       current_test_expected = expect_pass;
-      current_bl_expected   = expect_pass && (ticker != BL_TICKER_0) && (ticker != BL_TICKER_1);
+      current_bl_expected   = expect_pass && !is_blacklisted(ticker);
       s_axis_order_tvalid <= 1'b1;
       s_axis_order_tuser  <= user;
       s_axis_order_tdata  <= {trade_stamp, ticker, qty, price};  // trade_t, so the stamp is bits [143:128]
@@ -442,6 +457,14 @@ module tb_pre_trade_risk_gateway;
     drive_idle();
     repeat(6) @(posedge core_clk);
 
+    // T2b. The quantity limit itself passes and one share more is dropped
+    drive_trade("TEST 2b: Quantity at MAX_QTY (Pass)", 16'h2B2B, "MSFT    ", MAX_QTY, 32'd10, 1'b1, 1'b1);
+    drive_idle();
+    repeat(6) @(posedge core_clk);
+    drive_trade("TEST 2b: Quantity at MAX_QTY + 1 (Fail)", 16'h2B2C, "MSFT    ", MAX_QTY + 1, 32'd10, 1'b1, 1'b0);
+    drive_idle();
+    repeat(6) @(posedge core_clk);
+
     // T3. A value above the limit is dropped, 2000 x 1000 is 2 million
     drive_trade("TEST 3: Max Value Violation ($2M Order)", 16'h3333, "TSLA    ", 32'd2000, 32'd1000, 1'b0, 1'b0);
     drive_idle();
@@ -472,6 +495,9 @@ module tb_pre_trade_risk_gateway;
     drive_trade("TEST 6: Rate Limiter Exhausted (Fail)", 16'h60FF, "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b0);
     drive_idle();
     repeat(10) @(posedge core_clk);
+
+    // A reset refills the bucket, so only the kill switch can drop the T7 and T7b orders
+    do_reset();
 
     // T7. The hardware kill switch drops orders
     @(negedge core_clk);
@@ -738,6 +764,18 @@ module tb_pre_trade_risk_gateway;
     check("TEST 9: Blacklist drops not counted as corrupt", dut_bl.corrupt_drop_count == 0,
           $sformatf("(got %0d)", dut_bl.corrupt_drop_count));
 
+    // T9f. Each of the other 6 entries of dut_bl drops its ticker and refunds the token
+    drive_trade("TEST 9f: GOOG (dut Pass, dut_bl Fail)", 16'h9010, BL_TICKER_2, 32'd100, 32'd100, 1'b1, 1'b1);
+    drive_trade("TEST 9f: NFLX (dut Pass, dut_bl Fail)", 16'h9011, BL_TICKER_3, 32'd100, 32'd100, 1'b1, 1'b1);
+    drive_trade("TEST 9f: ORCL (dut Pass, dut_bl Fail)", 16'h9012, BL_TICKER_4, 32'd100, 32'd100, 1'b1, 1'b1);
+    drive_trade("TEST 9f: INTC (dut Pass, dut_bl Fail)", 16'h9013, BL_TICKER_5, 32'd100, 32'd100, 1'b1, 1'b1);
+    drive_trade("TEST 9f: QCOM (dut Pass, dut_bl Fail)", 16'h9014, BL_TICKER_6, 32'd100, 32'd100, 1'b1, 1'b1);
+    drive_trade("TEST 9f: All-ones ticker (dut Pass, dut_bl Fail)", 16'h9015, BL_TICKER_7, 32'd100, 32'd100, 1'b1, 1'b1);
+    drive_idle();
+    repeat(8) @(posedge core_clk);
+    check("TEST 9f: dut_bl refunded the 6 blacklist drops", dut_bl.token_bucket == RATE_TOKENS - 4,
+          $sformatf("(exp %0d got %0d)", RATE_TOKENS - 4, dut_bl.token_bucket));
+
     // T10. Rate-limit refill timing at RATE_PERIOD
     $display("--- Starting Rate Limiter Refill Timing Test ---");
     do_reset();
@@ -828,6 +866,24 @@ module tb_pre_trade_risk_gateway;
     check("TEST 11: 1000 tokens, the refilled token passes one order", t1k_count == 1,
           $sformatf("(got %0d)", t1k_count));
     check("TEST 11: No unexpected queue drops", !t32_queue_drop && !t1k_queue_drop);
+
+    // T12. Every bit of the fields reaches the output. A zero quantity passes the value limit
+    // at any price. dut_t1k has no quantity cap, so it passes a full-width quantity.
+    $display("--- Starting Field Width Tests ---");
+    do_reset();
+    drive_trade("TEST 12a: Zero Qty, Full Price (Pass)", 16'hD001, BL_TICKER_7, 32'd0, 32'hFFFF_FFFF, 1'b1, 1'b1);
+    drive_idle();
+    repeat(8) @(posedge core_clk);
+    check("TEST 12a: dut passes all 144 bits unchanged",
+          m_axis_tx_tdata === {16'hD001, BL_TICKER_7, 32'd0, 32'hFFFF_FFFF},
+          $sformatf("(got %h)", m_axis_tx_tdata));
+    drive_trade("TEST 12b: Full Qty, Zero Price (dut Fail, dut_t1k Pass)", 16'hD002, "BIGQ    ", 32'hFFFF_FFFF, 32'd0, 1'b1, 1'b0);
+    drive_idle();
+    repeat(8) @(posedge core_clk);
+    check("TEST 12b: dut_t1k passes all 144 bits unchanged",
+          t1k_tdata === {16'hD002, "BIGQ    ", 32'hFFFF_FFFF, 32'd0},
+          $sformatf("(got %h)", t1k_tdata));
+    do_reset();
 
     // Summary
     $display("\n=================================================");

@@ -15,8 +15,9 @@
 //   T4  the inter-frame gap is at least 12 byte times
 //   T5  tx_er stays low, since the payload never runs dry
 //   T6  the RGMII DDR pins carry both frames, the last one byte for byte as on GMII
+//   T7  a payload that runs dry mid-frame sends zero bytes with tx_er, the frame stays whole
 //
-// Clock is the 125 MHz GMII clock. The bench sends two frames and runs about 2 us.
+// Clock is the 125 MHz GMII clock. The bench sends three frames and runs about 3 us.
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -88,6 +89,7 @@ module tx_mac_core_tb;
   int         last_gap;           // idle cycles before the latest frame
   logic       in_frame;
   logic       er_seen;            // tx_er was high during a frame
+  logic       er_buf [0:511];     // tx_er of each byte of the latest frame
 
   always @(posedge gmii_tx_clk) begin
     if (!rst_n) begin
@@ -106,6 +108,7 @@ module tx_mac_core_tb;
         gap_count        = 0;
       end
       frame_buf[frame_byte_count] = gmii_txd;
+      er_buf[frame_byte_count]    = gmii_tx_er;
       frame_byte_count            = frame_byte_count + 1;
       if (gmii_tx_er) begin
         er_seen = 1'b1;
@@ -173,6 +176,33 @@ module tx_mac_core_tb;
     i = 0;
     @(negedge gmii_tx_clk);
     while (i < n) begin
+      s_axis_tdata  = payload[i];
+      s_axis_tlast  = (i == n - 1);
+      s_axis_tvalid = 1'b1;
+      @(posedge gmii_tx_clk);
+      if (s_axis_tready) begin
+        i++;
+      end
+      @(negedge gmii_tx_clk);
+    end
+    s_axis_tvalid = 1'b0;
+    s_axis_tlast  = 1'b0;
+  endtask
+
+  // Like send_payload, but tvalid drops for gap cycles before byte at (a mid-frame underrun)
+  task automatic send_payload_gap(input int n, input int at, input int gap);
+    int i;
+    bit paused;
+    i      = 0;
+    paused = 1'b0;
+    @(negedge gmii_tx_clk);
+    while (i < n) begin
+      if (i == at && !paused) begin
+        paused        = 1'b1;
+        s_axis_tvalid = 1'b0;
+        s_axis_tlast  = 1'b0;
+        repeat (gap) @(negedge gmii_tx_clk);
+      end
       s_axis_tdata  = payload[i];
       s_axis_tlast  = (i == n - 1);
       s_axis_tvalid = 1'b1;
@@ -274,7 +304,7 @@ module tx_mac_core_tb;
     s_axis_tvalid = 1'b0;
     s_axis_tlast  = 1'b0;
     for (int i = 0; i < 256; i++) begin
-      payload[i] = 8'(i + 1);
+      payload[i] = 8'(i * 3 + 1);  // spans all 8 bits, never 0 below 85
     end
 
     rst_n = 1'b0;
@@ -323,7 +353,74 @@ module tx_mac_core_tb;
       check_int("T6 DDR bytes match GMII bytes", bad, 0);
     end
 
+    // T7. The payload stops for 3 cycles after byte 20. Each missing byte goes out as 0x00 with
+    // tx_er, the CRC covers those zeros, and the frame is as long as the data plus the gap.
+    $display("\n[T7] 60-byte payload with a 3 cycle underrun after byte 20");
+    send_payload_gap(60, 20, 3);
+    wait (frames_done == 3);
+    repeat (20) @(posedge gmii_tx_clk);
+
+    begin
+      int er_bytes;
+      int er_in_gap;
+      er_bytes  = 0;
+      er_in_gap = 0;
+      for (int i = 0; i < frame_len; i++) begin
+        if (er_buf[i]) begin
+          er_bytes++;
+          if (i >= PRE_LEN + L2_LEN + 20 && i < PRE_LEN + L2_LEN + 23) begin
+            er_in_gap++;
+          end
+        end
+      end
+      check_int("T7 tx_er on exactly 3 bytes", er_bytes, 3);
+      check_int("T7 tx_er on the 3 gap bytes", er_in_gap, 3);
+    end
+
+    // The data after the gap moved up by 3, and the gap bytes are zero
+    for (int i = 59; i >= 20; i--) begin
+      payload[i+3] = payload[i];
+    end
+    for (int i = 20; i < 23; i++) begin
+      payload[i] = 8'h00;
+    end
+    verify_frame("T7", 63);
+
+    // T4b. Two frames with the second already waiting. The gap is the least the DUT leaves.
+    $display("\n[T4b] Back-to-back frames: minimum inter-frame gap");
+    send_payload(60);
+    send_payload(60);
+    wait (frames_done == 5);
+    repeat (20) @(posedge gmii_tx_clk);
+    check_int("T4b minimum inter-frame gap is 12 byte times", last_gap, IFG_LEN);
+
+    // T8. A reset in the middle of a frame stops it at once, and the next frame is clean again
+    $display("\n[T8] Reset asserted mid-frame, then a normal frame");
+    s_axis_tdata  = 8'h55;
+    s_axis_tlast  = 1'b0;
+    s_axis_tvalid = 1'b1;
+    wait (frame_byte_count > 30);
+    @(negedge gmii_tx_clk);
+    rst_n = 1'b0;
+    #1;
+    check_int("T8 tx_en low as soon as reset asserts", int'(gmii_tx_en), 0);
+    check_int("T8 tx_er low as soon as reset asserts", int'(gmii_tx_er), 0);
+    s_axis_tvalid = 1'b0;
+    repeat (4) @(posedge gmii_tx_clk);
+    @(negedge gmii_tx_clk);
+    rst_n = 1'b1;
+    repeat (4) @(posedge gmii_tx_clk);
+    check_int("T8 idle after reset", int'(gmii_tx_en), 0);
+    for (int i = 0; i < 256; i++) begin
+      payload[i] = 8'(i * 3 + 1);
+    end
+    send_payload(60);
+    wait (frames_done == 1);
+    repeat (20) @(posedge gmii_tx_clk);
+    verify_frame("T8", 60);
+
     // Summary
+
     $display("\n==================================================");
     $display("  tx_mac_core_tb : %0d checks, %0d failures", checks, errors);
     $display("==================================================");
