@@ -1,73 +1,50 @@
 //==============================================================================
-// cut_through_parser_tb  -  unit testbench for rtl/parser/cut_through_parser.sv
+// cut_through_parser_tb
 //
-// Self-checking SystemVerilog testbench (Vivado xsim).
+// Directed testbench of cut_through_parser.
 //
-// Builds real IPv4/UDP/MoldUDP64/ITCH packets byte-by-byte (with a correctly
-// computed UDP checksum), streams them in at 1 B/cycle, and checks the
-// resolved price-level updates emitted to the Order Book Array.
+// It streams IPv4, UDP, MoldUDP64 and ITCH packets in at one byte per cycle and checks the
+// updates sent to the order book, r_valid, frame_open and the frame_good and frame_bad
+// pulses. A book model holds m_axis_tready low for a few cycles after each update.
+// Executed, Cancel, Delete and Replace carry a wrong Stock Locate (99), so a correct
+// result proves the parser takes symbol, side and price from its table.
 //
-// Coverage:
-//   The book-side m_axis_tready model goes low for 9 cycles after each accepted
-//   update (like the real book); P-i and P-k change it (see below).
-//   P1  Add(bid), Add(ask), Executed(partial)  -> ADD, ADD, REDUCE(executed qty)
-//   P2  Add, Replace, Cancel                   -> ADD, REDUCE+ADD, REDUCE
-//         (Replace emits TWO beats and must INHERIT symbol/side from the
-//          original reference -- the wire carries a deliberately WRONG locate)
-//   P3  corrupted payload                      -> r_valid low, but the update
-//         is still forwarded (FS-1 optimistic cut-through)
-//   P-a wrong UDP port / P-b host reply datagram (port 50000) / P-c IPv4
-//       protocol TCP / P-d garbage + truncated packets   -> packet filter drops
-//       them: no update, no frame_open, no verdict, and the parser recovers
-//   P-e unsupported ITCH type followed by an Add -> only the Add updates
-//   P-f Cancel partial then full                 -> REDUCE, REDUCE
-//   P-g UDP checksum: bad -> updates forwarded + one frame_bad pulse;
-//       good / zero field -> frame_good
-//   P-h ref aliasing (ref and ref+1024)          -> pins a known limitation
-//   P-i FS-2 latency: last message byte -> m_axis_tvalid, per type A/E/X/D/U
-//       (always-ready book: A 2, D 4, X/E 5, U beat 1 4)
-//   P-j Cancel more than the order has left      -> REDUCE by what was left, a
-//       second cancel emits nothing
-//   P-k Replace while the book is busy           -> beat 1 held, then beat 2,
-//       both in order; the new ref is live afterwards
-//   P-l Partial cancel then Delete               -> REDUCE, REDUCE by the remainder
-//   P-m Good one-Add frame: frame_open at byte 24, frame_good after the update
-//       is taken; cycles from tlast to the pulse are printed and checked
-//   P-n s_axis_tuser on tlast with a good checksum -> frame_bad; rejected
-//       packet or one that ends before byte 24 -> no open, no pulse
-//   P-o Frame ending with a Replace while the book is busy -> the pulse comes
-//       only after beat 2 is accepted
-//
-// Non-Add messages carry a deliberately bogus Stock Locate (99) to prove the
-// parser recovers symbol/side/price from the Order Reference Table rather than
-// from the wire.
+// Tests
+//   P1-P4       Add and partial Executed, Replace keeps its order identity, corrupt payload
+//               drops r_valid but is forwarded, a clean packet restores r_valid
+//   P-a to P-d  wrong UDP port, host reply on port 50000, TCP, garbage and truncated
+//               packets are filtered, the parser recovers
+//   P-e to P-h  unsupported ITCH type, partial then full Cancel, UDP checksum bad, good
+//               and zero, references 5 and 1029 share a table slot (a known limitation)
+//   P-i to P-l  latency per message type, over-Cancel, Replace on a busy book, Cancel
+//               then Delete
+//   P-m to P-o  frame_open, frame_good and frame_bad timing, tuser on tlast, a frame
+//               ending with a Replace on a busy book
+// Clock is core_clk. A run takes about 19 us and a watchdog fails it at 500 us.
 //==============================================================================
 
 `timescale 1ns/1ps
 
 module cut_through_parser_tb
   import ct_pkg::*;
+  import ct_tb_pkg::*;
 ;
 
-  //--------------------------------------------------------------------------
-  // Network constants used to build packets (must satisfy the DUT's parsing)
-  //--------------------------------------------------------------------------
-  // Host 192.168.0.2 sends ITCH to the FPGA 192.168.0.1, UDP port 50001.
-  localparam logic [31:0] SRC_IP   = 32'hC0A8_0002;   // 192.168.0.2
-  localparam logic [31:0] DST_IP   = 32'hC0A8_0001;   // 192.168.0.1
+  // Network constants for the packets, which go from the host to the FPGA
+  localparam logic [31:0] SRC_IP   = 32'hC0A8_0002;  // host, 192.168.0.2
+  localparam logic [31:0] DST_IP   = 32'hC0A8_0001;  // FPGA, 192.168.0.1
   localparam logic [15:0] SRC_PORT = 16'd1234;
-  localparam logic [15:0] DST_PORT = 16'd50001;
+  localparam logic [15:0] DST_PORT = 16'd50001;      // ITCH_UDP_PORT of the parser
 
-  // Header knobs for the filter tests; restored by reset_knobs().
-  logic [15:0] k_dst_port = DST_PORT;
-  logic [7:0]  k_proto    = 8'd17;
+  // Header knobs for the filter tests, restored by reset_knobs
+  logic [15:0] knob_dst_port = DST_PORT;  // UDP destination port
+  logic [7:0]  knob_protocol = 8'd17;     // IPv4 protocol, 17 is UDP
 
-  //--------------------------------------------------------------------------
-  // Clock / reset / DUT
-  //--------------------------------------------------------------------------
+  // Clock and reset
   logic core_clk;
   logic core_rst_n;
 
+  // DUT ports
   logic [7:0]               s_axis_tdata;
   logic                     s_axis_tvalid;
   logic                     s_axis_tlast;
@@ -82,12 +59,20 @@ module cut_through_parser_tb
   logic                     frame_good;
   logic                     frame_bad;
 
-  initial core_clk = 1'b0;
+  // Clock
+  initial begin
+    core_clk = 1'b0;
+  end
+
   always #(CORE_PERIOD_NS/2.0) core_clk = ~core_clk;
 
+  // Free-running timestamp
   always_ff @(posedge core_clk or negedge core_rst_n) begin
-    if (!core_rst_n) timestamp_now <= 16'd0;
-    else             timestamp_now <= timestamp_now + 16'd1;
+    if (!core_rst_n) begin
+      timestamp_now <= 16'd0;
+    end else begin
+      timestamp_now <= timestamp_now + 16'd1;
+    end
   end
 
   cut_through_parser dut (
@@ -102,322 +87,373 @@ module cut_through_parser_tb
     .m_axis_tdata  (m_axis_tdata),
     .m_axis_tvalid (m_axis_tvalid),
     .m_axis_tready (m_axis_tready),
-    .r_valid      (r_valid),
+    .r_valid       (r_valid),
     .frame_open    (frame_open),
     .frame_good    (frame_good),
     .frame_bad     (frame_bad)
   );
 
-  //--------------------------------------------------------------------------
-  // Scoreboard
-  //--------------------------------------------------------------------------
-  int unsigned checks = 0;
-  int unsigned errors = 0;
+  // Captured updates, one entry per update the parser emits
+  book_update_t captured_update    [0:63];
+  logic [15:0]  captured_timestamp [0:63];  // timestamp_now at the edge the update was seen
+  int           captured_cycle     [0:63];  // posedge number at which the update was seen
+  int           captured_count;             // updates captured since the test cleared it
 
-  task automatic check_int(input string name, input int got, input int exp);
-    checks++;
-    if (got !== exp) begin
-      errors++;
-      $display("  [FAIL] %-40s got=%0d exp=%0d", name, got, exp);
-    end
+  // Cycle bookkeeping, done in one clocked block so the order within an edge is defined.
+  // An edge number is the edge at which the bench sees a signal high.
+  int unsigned cycle               = 0;     // posedge counter
+  int          beat_index          = 0;     // index of the current s_axis beat within its packet
+  int          latency_target_beat = -1;    // beat whose sampling edge is kept in latency_beat_cycle
+  int          latency_beat_cycle  = 0;     // edge at which the target beat was sampled
+  int          tlast_cycle         = 0;     // edge at which the latest tlast beat was sampled
+  int          open_count          = 0;     // rising edges of frame_open seen
+  int          open_cycle          = 0;     // edge of the latest frame_open
+  int          good_count          = 0;     // frame_good pulses seen
+  int          good_cycle          = 0;     // edge of the latest frame_good
+  int          bad_count           = 0;     // frame_bad pulses seen
+  int          bad_cycle           = 0;     // edge of the latest frame_bad
+  int          accept_cycle        = 0;     // edge at which the book last took an update
+  logic        open_q              = 1'b0;  // frame_open one cycle ago
+
+  // Forget the frame opens and verdicts seen so far
+  task automatic clear_verdicts();
+    open_count = 0;
+    good_count = 0;
+    bad_count  = 0;
   endtask
 
-  //--------------------------------------------------------------------------
-  // Emitted-update capture
-  //--------------------------------------------------------------------------
-  book_update_t cap_upd [0:63];
-  logic [15:0]  cap_ts  [0:63];
-  int           cap_cyc [0:63];     // posedge number at which each update was seen
-  int           cap_n;
-
-  // Cycle bookkeeping (all in the one block below so the ordering is defined).
-  //   cyc          posedge counter
-  //   beat_n       index of the current s_axis beat within its packet
-  //   lat_target   beat index whose sampling edge is recorded in lat_beat_cyc
-  //   tlast_cyc    edge at which the last tlast beat was sampled
-  //   open_n       rising edges of frame_open seen; open_cyc = edge of the latest
-  //   good_n/bad_n frame_good / frame_bad pulses seen; *_cyc = edge of the latest
-  //   acc_cyc      edge at which the book last took an update
-  //   (an edge number is the edge at which the bench SEES a signal high)
-  int unsigned  cyc        = 0;
-  int           beat_n     = 0;
-  int           lat_target = -1;
-  int           lat_beat_cyc = 0;
-  int           tlast_cyc  = 0;
-  int           open_n     = 0;
-  int           open_cyc   = 0;
-  int           good_n     = 0;
-  int           good_cyc   = 0;
-  int           bad_n      = 0;
-  int           bad_cyc    = 0;
-  int           acc_cyc    = 0;
-  logic         open_q     = 1'b0;
-
-  task automatic clr_verdicts();
-    open_n = 0; good_n = 0; bad_n = 0;
-  endtask
-
-  // Book-side tready model. Like the real book, tready goes low for
-  // BOOK_BUSY_CYCLES cycles after it accepts an update. tready_always = 1 gives
-  // an always-ready book. busy_cnt is updated at posedge, tready at negedge, so
-  // the DUT and this bench see the same value at every edge.
-  // 9 = the book's states between accepting an update and returning to IDLE
-  // (LOAD, four search stages, SHIFT, WRITE_COMMIT, STORE_CMP, STORE).
+  // Book-side tready model. After it accepts an update the book holds tready low for
+  // BOOK_BUSY_CYCLES cycles, one per state of order_book_array from LOAD to STORE.
   localparam int BOOK_BUSY_CYCLES = 9;
-  int  busy_cnt       = 0;
-  int  upd_pend       = 0;
-  bit  tready_always  = 1'b0;
-  bit  tready_block   = 1'b0;   // 1 = book stuck busy (tready forced low)
-  initial m_axis_tready = 1'b1;
-  always @(negedge core_clk)
-    m_axis_tready = !tready_block && (tready_always || (busy_cnt == 0));
+
+  int busy_cycles_left = 0;     // cycles the book stays busy
+  int update_pending   = 0;     // an update is held high waiting for tready
+  bit tready_always    = 1'b0;  // 1 gives an always-ready book
+  bit tready_block     = 1'b0;  // 1 holds the book busy, tready forced low
+
+  initial begin
+    m_axis_tready = 1'b1;
+  end
+
+  // Set at negedge, so the DUT and the bench see the same tready at every posedge
+  always @(negedge core_clk) begin
+    m_axis_tready = !tready_block && (tready_always || (busy_cycles_left == 0));
+  end
 
   always @(posedge core_clk) begin
-    cyc = cyc + 1;
+    cycle = cycle + 1;
+
+    // Note the sampling edge of the target beat and of the tlast beat
     if (core_rst_n && s_axis_tvalid) begin
-      if (beat_n == lat_target) lat_beat_cyc = int'(cyc);
+      if (beat_index == latency_target_beat) begin
+        latency_beat_cycle = int'(cycle);
+      end
       if (s_axis_tlast) begin
-        tlast_cyc = int'(cyc);
-        beat_n    = 0;
+        tlast_cycle = int'(cycle);
+        beat_index  = 0;
       end else begin
-        beat_n    = beat_n + 1;
+        beat_index  = beat_index + 1;
       end
     end
-    // Record each update once, the first edge it is seen high (a held update is
-    // not recorded again; the next update may follow with tvalid still high).
+
+    // Record each update once, at the first edge it is seen high. A held update is not
+    // recorded again, and the next update may follow with tvalid still high.
     if (core_rst_n && m_axis_tvalid) begin
-      if (!upd_pend) begin
-        cap_upd[cap_n] = book_update_t'(m_axis_tdata);
-        cap_ts [cap_n] = timestamp_now;
-        cap_cyc[cap_n] = int'(cyc);
-        cap_n          = cap_n + 1;
+      if (!update_pending) begin
+        captured_update[captured_count]    = book_update_t'(m_axis_tdata);
+        captured_timestamp[captured_count] = timestamp_now;
+        captured_cycle[captured_count]     = int'(cycle);
+        captured_count                     = captured_count + 1;
       end
-      upd_pend = !m_axis_tready;         // still waiting for the book
+      update_pending = !m_axis_tready;
     end
+
+    // Book busy model
     if (core_rst_n && m_axis_tvalid && m_axis_tready) begin
-      busy_cnt = tready_always ? 0 : BOOK_BUSY_CYCLES;   // update accepted
-      acc_cyc  = int'(cyc);
-    end else if (busy_cnt > 0)
-      busy_cnt = busy_cnt - 1;
+      busy_cycles_left = tready_always ? 0 : BOOK_BUSY_CYCLES;  // update accepted
+      accept_cycle     = int'(cycle);
+    end else if (busy_cycles_left > 0) begin
+      busy_cycles_left = busy_cycles_left - 1;
+    end
+
+    // Frame opens and verdicts
     if (core_rst_n && frame_open && !open_q) begin
-      open_n   = open_n + 1;
-      open_cyc = int'(cyc);
+      open_count = open_count + 1;
+      open_cycle = int'(cycle);
     end
     if (core_rst_n && frame_good) begin
-      good_n   = good_n + 1;
-      good_cyc = int'(cyc);
+      good_count = good_count + 1;
+      good_cycle = int'(cycle);
     end
     if (core_rst_n && frame_bad) begin
-      bad_n    = bad_n + 1;
-      bad_cyc  = int'(cyc);
+      bad_count = bad_count + 1;
+      bad_cycle = int'(cycle);
     end
     open_q = frame_open;
   end
 
-  //--------------------------------------------------------------------------
   // Packet builder
-  //--------------------------------------------------------------------------
-  logic [7:0] pkt [0:2047];
-  int         pkt_len;
+  logic [7:0] packet [0:2047];
+  int         packet_length;
 
-  task automatic put8 (input logic [7:0]  v); pkt[pkt_len] = v; pkt_len++; endtask
-  task automatic put16(input logic [15:0] v); put8(v[15:8]);  put8(v[7:0]);   endtask
-  task automatic put32(input logic [31:0] v); put16(v[31:16]); put16(v[15:0]); endtask
-  task automatic put48(input logic [47:0] v); put16(v[47:32]); put32(v[31:0]); endtask
-  task automatic put64(input logic [63:0] v); put32(v[63:32]); put32(v[31:0]); endtask
+  task automatic put8(input logic [7:0] v);
+    packet[packet_length] = v;
+    packet_length++;
+  endtask
 
-  // IPv4 (20) + UDP (8) = 28 bytes. Protocol and UDP dst port come from the
-  // k_proto / k_dst_port knobs so the filter tests can vary them.
+  task automatic put16(input logic [15:0] v);
+    put8(v[15:8]);
+    put8(v[7:0]);
+  endtask
+
+  task automatic put32(input logic [31:0] v);
+    put16(v[31:16]);
+    put16(v[15:0]);
+  endtask
+
+  task automatic put48(input logic [47:0] v);
+    put16(v[47:32]);
+    put32(v[31:0]);
+  endtask
+
+  task automatic put64(input logic [63:0] v);
+    put32(v[63:32]);
+    put32(v[31:0]);
+  endtask
+
+  // IPv4 and UDP headers, 28 bytes. The protocol and UDP destination port come from the knobs.
   task automatic put_ipudp_hdr();
-    pkt_len = 0;
-    // ---- IPv4 ----
-    put8(8'h45); put8(8'h00);
-    put16(16'd0);                 // [2:3]  total length   (patched)
-    put16(16'd0);                 // [4:5]  identification
-    put16(16'h4000);              // [6:7]  DF
-    put8(8'd64); put8(k_proto);   // TTL, protocol (17 = UDP)
-    put16(16'd0);                 // [10:11] IP checksum (not checked by DUT)
-    put32(SRC_IP); put32(DST_IP);
-    // ---- UDP ----
-    put16(SRC_PORT); put16(k_dst_port);
-    put16(16'd0);                 // [24:25] UDP length   (patched)
-    put16(16'd0);                 // [26:27] UDP checksum (patched)
+    packet_length = 0;
+
+    // IPv4
+    put8(8'h45);
+    put8(8'h00);
+    put16(16'd0);           // total length, patched by finalize_packet
+    put16(16'd0);           // identification
+    put16(16'h4000);        // flags, DF
+    put8(8'd64);            // TTL
+    put8(knob_protocol);
+    put16(16'd0);           // header checksum, the DUT does not check it
+    put32(SRC_IP);
+    put32(DST_IP);
+
+    // UDP
+    put16(SRC_PORT);
+    put16(knob_dst_port);
+    put16(16'd0);           // length, patched by finalize_packet
+    put16(16'd0);           // checksum, patched by finalize_packet
   endtask
 
   task automatic reset_knobs();
-    k_dst_port = DST_PORT;
-    k_proto    = 8'd17;
+    knob_dst_port = DST_PORT;
+    knob_protocol = 8'd17;
   endtask
 
-  // IPv4 (20) + UDP (8) + MoldUDP64 (20) = 48 bytes of encapsulation.
+  // IPv4, UDP and MoldUDP64 headers, 48 bytes before the first ITCH message
   task automatic build_encap(input logic [15:0] num_msgs);
     put_ipudp_hdr();
-    // ---- MoldUDP64 ----
-    for (int i = 0; i < 10; i++) put8(8'h20);   // session (10 B, spaces)
-    put64(64'd1);                               // sequence number
-    put16(num_msgs);                            // message count
+
+    // MoldUDP64
+    for (int i = 0; i < 10; i++) begin
+      put8(8'h20);  // session, spaces
+    end
+    put64(64'd1);   // sequence number
+    put16(num_msgs);
   endtask
 
-  // ---- ITCH message builders (each prefixed by the MoldUDP64 length) ------
+  // ITCH message builders. Each message starts with its MoldUDP64 length.
   task automatic itch_add(input logic [15:0] locate, input logic [63:0] ref_num,
-                          input logic [7:0]  side_ch, input logic [31:0] shares,
+                          input logic [7:0]  side_char, input logic [31:0] shares,
                           input logic [63:0] stock,  input logic [31:0] price);
     put16(16'd36);
-    put8("A"); put16(locate); put16(16'd0); put48(48'd0);
-    put64(ref_num); put8(side_ch); put32(shares); put64(stock); put32(price);
+    put8("A");
+    put16(locate);
+    put16(16'd0);
+    put48(48'd0);
+    put64(ref_num);
+    put8(side_char);
+    put32(shares);
+    put64(stock);
+    put32(price);
   endtask
 
   task automatic itch_exec(input logic [15:0] locate, input logic [63:0] ref_num,
                            input logic [31:0] exec_shares);
     put16(16'd31);
-    put8("E"); put16(locate); put16(16'd0); put48(48'd0);
-    put64(ref_num); put32(exec_shares); put64(64'd0);
+    put8("E");
+    put16(locate);
+    put16(16'd0);
+    put48(48'd0);
+    put64(ref_num);
+    put32(exec_shares);
+    put64(64'd0);
   endtask
 
   task automatic itch_cancel(input logic [15:0] locate, input logic [63:0] ref_num,
-                             input logic [31:0] canc_shares);
+                             input logic [31:0] cancel_shares);
     put16(16'd23);
-    put8("X"); put16(locate); put16(16'd0); put48(48'd0);
-    put64(ref_num); put32(canc_shares);
+    put8("X");
+    put16(locate);
+    put16(16'd0);
+    put48(48'd0);
+    put64(ref_num);
+    put32(cancel_shares);
   endtask
 
   task automatic itch_delete(input logic [15:0] locate, input logic [63:0] ref_num);
     put16(16'd19);
-    put8("D"); put16(locate); put16(16'd0); put48(48'd0); put64(ref_num);
+    put8("D");
+    put16(locate);
+    put16(16'd0);
+    put48(48'd0);
+    put64(ref_num);
   endtask
 
-  task automatic itch_replace(input logic [15:0] locate, input logic [63:0] orig_ref,
+  task automatic itch_replace(input logic [15:0] locate, input logic [63:0] original_ref,
                               input logic [63:0] new_ref, input logic [31:0] shares,
                               input logic [31:0] price);
     put16(16'd35);
-    put8("U"); put16(locate); put16(16'd0); put48(48'd0);
-    put64(orig_ref); put64(new_ref); put32(shares); put32(price);
+    put8("U");
+    put16(locate);
+    put16(16'd0);
+    put48(48'd0);
+    put64(original_ref);
+    put64(new_ref);
+    put32(shares);
+    put32(price);
   endtask
 
-  // Patch lengths and compute the UDP checksum over pseudo-header + datagram.
+  // Patch the lengths and compute the UDP checksum over the pseudo-header and datagram
   task automatic finalize_packet();
     int unsigned sum;
-    int          udp_l;
-    logic [15:0] csum;
-    logic [7:0]  hi, lo;
+    int          udp_length;
+    logic [15:0] checksum;
+    logic [7:0]  high_byte, low_byte;  // the two bytes of one checksum word
 
-    pkt[2]  = 8'(pkt_len >> 8);  pkt[3]  = 8'(pkt_len);
-    udp_l   = pkt_len - 20;
-    pkt[24] = 8'(udp_l >> 8);    pkt[25] = 8'(udp_l);
-    pkt[26] = 8'h00;             pkt[27] = 8'h00;   // zero before computing
+    packet[2]  = 8'(packet_length >> 8);
+    packet[3]  = 8'(packet_length);
+    udp_length = packet_length - 20;
+    packet[24] = 8'(udp_length >> 8);
+    packet[25] = 8'(udp_length);
+    packet[26] = 8'h00;  // the checksum field is zero while it is computed
+    packet[27] = 8'h00;
 
     sum  = 0;
-    sum += 32'(SRC_IP[31:16]); sum += 32'(SRC_IP[15:0]);
-    sum += 32'(DST_IP[31:16]); sum += 32'(DST_IP[15:0]);
+    sum += 32'(SRC_IP[31:16]);
+    sum += 32'(SRC_IP[15:0]);
+    sum += 32'(DST_IP[31:16]);
+    sum += 32'(DST_IP[15:0]);
     sum += 32'h0000_0011;
-    sum += 32'(udp_l);
-    for (int i = 20; i < pkt_len; i += 2) begin
-      hi   = pkt[i];
-      lo   = (i + 1 < pkt_len) ? pkt[i+1] : 8'h00;
-      sum += 32'({hi, lo});
+    sum += 32'(udp_length);
+    for (int i = 20; i < packet_length; i += 2) begin
+      high_byte = packet[i];
+      low_byte  = (i + 1 < packet_length) ? packet[i+1] : 8'h00;
+      sum      += 32'({high_byte, low_byte});
     end
-    sum  = (sum & 32'h0000_FFFF) + (sum >> 16);
-    sum  = (sum & 32'h0000_FFFF) + (sum >> 16);
-    csum = ~sum[15:0];
-    if (csum == 16'h0000) csum = 16'hFFFF;          // RFC 768
-    pkt[26] = csum[15:8];  pkt[27] = csum[7:0];
+    sum      = (sum & 32'h0000_FFFF) + (sum >> 16);
+    sum      = (sum & 32'h0000_FFFF) + (sum >> 16);
+    checksum = ~sum[15:0];
+    if (checksum == 16'h0000) begin
+      checksum = 16'hFFFF;  // RFC 768
+    end
+    packet[26] = checksum[15:8];
+    packet[27] = checksum[7:0];
   endtask
 
-  // Knobs for the frame verdict tests: k_tuser is the RX MAC error bit sent on
-  // the tlast beat; k_block_beat forces the book busy from that beat on.
-  bit k_tuser      = 1'b0;
-  int k_block_beat = -1;
+  // Knobs for the frame verdict tests
+  bit knob_tuser      = 1'b0;  // RX MAC error bit sent on the tlast beat
+  int knob_block_beat = -1;    // force the book busy from this beat on
 
-  // Stream the packet in at 1 byte per cycle, tlast on the final byte.
+  // Stream the packet in at one byte per cycle, tlast on the final byte
   task automatic send_packet();
     @(negedge core_clk);
-    for (int i = 0; i < pkt_len; i++) begin
-      s_axis_tdata  = pkt[i];
+    for (int i = 0; i < packet_length; i++) begin
+      s_axis_tdata  = packet[i];
       s_axis_tvalid = 1'b1;
-      s_axis_tlast  = (i == pkt_len - 1);
-      s_axis_tuser  = (i == pkt_len - 1) && k_tuser;
-      if (i == k_block_beat) tready_block = 1'b1;
+      s_axis_tlast  = (i == packet_length - 1);
+      s_axis_tuser  = (i == packet_length - 1) && knob_tuser;
+      if (i == knob_block_beat) begin
+        tready_block = 1'b1;
+      end
       @(negedge core_clk);
     end
     s_axis_tvalid = 1'b0;
     s_axis_tlast  = 1'b0;
     s_axis_tuser  = 1'b0;
     s_axis_tdata  = 8'h00;
-    repeat (12) @(posedge core_clk);   // let the resolve/emit pipeline drain
+    repeat (12) @(posedge core_clk);  // let the resolve and emit pipeline drain
   endtask
 
-  //--------------------------------------------------------------------------
-  // Expectation helper
-  //--------------------------------------------------------------------------
+  // Check one captured update against its expected fields
   task automatic expect_upd(input int idx, input string label,
-                            input logic [7:0]  sym,  input logic side,
+                            input logic [7:0]  symbol, input logic side,
                             input logic [31:0] price, input logic [31:0] qty,
-                            input msg_type_e   mt);
-    book_update_t u;
-    u = cap_upd[idx];
-    check_int({label, " symbol_id"}, int'(u.symbol_id), int'(sym));
-    check_int({label, " side"},      int'(u.side),      int'(side));
-    check_int({label, " price"},     int'(u.price),     int'(price));
-    check_int({label, " quantity"},  int'(u.quantity),  int'(qty));
-    check_int({label, " msg_type"},  int'(u.msg_type),  int'(mt));
-    // timestamp is registered one cycle before the strobe is observed
-    check_int({label, " timestamp"}, int'(u.timestamp), int'(cap_ts[idx]) - 1);
+                            input msg_type_e   message_type);
+    book_update_t update;
+    update = captured_update[idx];
+    check_int({label, " symbol_id"}, int'(update.symbol_id), int'(symbol));
+    check_int({label, " side"},      int'(update.side),      int'(side));
+    check_int({label, " price"},     int'(update.price),     int'(price));
+    check_int({label, " quantity"},  int'(update.quantity),  int'(qty));
+    check_int({label, " msg_type"},  int'(update.msg_type),  int'(message_type));
+
+    // The timestamp is registered one cycle before the strobe is seen
+    check_int({label, " timestamp"}, int'(update.timestamp), int'(captured_timestamp[idx]) - 1);
   endtask
 
-  //--------------------------------------------------------------------------
-  // Helpers for the filter / latency tests
-  //--------------------------------------------------------------------------
-  localparam logic [63:0] STOCK = 64'h4141_504C_2020_2020;   // "AAPL    "
+  localparam logic [63:0] STOCK = 64'h4141_504C_2020_2020;  // "AAPL    "
 
-  // FS-2 measured latency (spec asks 1 cycle; Adds within 2 cycles)
-  // Cycles from the edge sampling the message's last byte to the edge at which
-  // m_axis_tvalid is first seen high for that message.
-  // With an always-ready book: A 2, D 4, X/E 5, U beat 1 (the REDUCE) 4.
-  localparam int LAT_A = 2;
-  localparam int LAT_E = 5;
-  localparam int LAT_X = 5;
-  localparam int LAT_D = 4;
-  localparam int LAT_U = 4;
+  // Expected latency in cycles from the edge that samples a message's last byte to the edge
+  // at which m_axis_tvalid is first seen high for it. The book is always ready.
+  localparam int LAT_A = 2;  // Add
+  localparam int LAT_E = 5;  // Executed
+  localparam int LAT_X = 5;  // Cancel
+  localparam int LAT_D = 4;  // Delete
+  localparam int LAT_U = 4;  // Replace, beat 1 (the REDUCE)
 
-  int lat_tgt, lat_a, lat_e, lat_x, lat_d, lat_u;
+  int message_end_beat;  // beat with the last byte of the message under test
+  int latency_a;
+  int latency_e;
+  int latency_x;
+  int latency_d;
+  int latency_u;
 
-  // Deterministic pseudo-random bytes (no $urandom, so runs are repeatable).
+  // Repeatable pseudo-random bytes, no $urandom
   logic [31:0] rng_state = 32'hC0FF_EE01;
-  function automatic logic [7:0] rnd8();
+
+  function automatic logic [7:0] random_byte();
     rng_state = rng_state * 32'd1664525 + 32'd1013904223;
     return rng_state[23:16];
   endfunction
 
-  // Send a clean Delete for `ref_num` on the real port and leave its result in
-  // cap_n: 0 means the reference was not live.
+  // Send a clean Delete for ref_num on the real port.
+  // captured_count is 0 if the reference was not live.
   task automatic send_delete_probe(input logic [63:0] ref_num);
-    cap_n = 0;
+    captured_count = 0;
     build_encap(16'd1);
     itch_delete(16'd99, ref_num);
     finalize_packet();
     send_packet();
   endtask
 
-  // Send the finalised packet and measure the latency (see LAT_* above) of the
-  // message whose last byte is beat `tgt`. lat = -1 if no update appeared.
-  task automatic send_measured(input int tgt, output int lat);
-    cap_n      = 0;
-    lat_target = tgt;
+  // Send the finalized packet and measure the latency of the message whose last byte is
+  // beat target_beat. The latency is -1 if no update appeared.
+  task automatic send_measured(input int target_beat, output int latency);
+    captured_count      = 0;
+    latency_target_beat = target_beat;
     send_packet();
-    lat_target = -1;
-    lat        = (cap_n > 0) ? (cap_cyc[0] - lat_beat_cyc) : -1;
+    latency_target_beat = -1;
+    latency             = (captured_count > 0) ? (captured_cycle[0] - latency_beat_cycle) : -1;
   endtask
 
-  //--------------------------------------------------------------------------
-  // Test sequence
-  //--------------------------------------------------------------------------
   initial begin
-    s_axis_tdata  = 8'h00;
-    s_axis_tvalid = 1'b0;
-    s_axis_tlast  = 1'b0;
-    s_axis_tuser  = 1'b0;
-    cap_n         = 0;
+    s_axis_tdata   = 8'h00;
+    s_axis_tvalid  = 1'b0;
+    s_axis_tlast   = 1'b0;
+    s_axis_tuser   = 1'b0;
+    captured_count = 0;
 
+    // Reset
     core_rst_n = 1'b0;
     repeat (5) @(posedge core_clk);
     @(negedge core_clk);
@@ -426,31 +462,29 @@ module cut_through_parser_tb
 
     check_int("s_axis_tready tied high", int'(s_axis_tready), 1);
 
-    //------------------------------------------------------------------ P1
-    // Add bid (ref 100, 500 @ 1,000,000), Add ask (ref 101, 300 @ 1,010,000),
-    // then execute 200 of ref 100 -> 300 remaining.
+    // P1. Add bid, Add ask and a partial Executed give ADD, ADD and REDUCE.
+    // The Executed is resolved from the reference table, not from the wrong locate on the wire.
     $display("\n[P1] Add(bid) + Add(ask) + Executed(partial)");
-    cap_n = 0;
+    captured_count = 0;
     build_encap(16'd3);
     itch_add   (16'd1,  64'd100, "B", 32'd500, 64'h4141_504C_2020_2020, 32'd1000000);
     itch_add   (16'd1,  64'd101, "S", 32'd300, 64'h4141_504C_2020_2020, 32'd1010000);
-    itch_exec  (16'd99, 64'd100, 32'd200);      // bogus locate on purpose
+    itch_exec  (16'd99, 64'd100, 32'd200);  // wrong locate on purpose
     finalize_packet();
-    pkt[10] = 8'hA5;  pkt[11] = 8'h3C;   // non-zero IP header checksum: not part of the UDP sum
+    packet[10] = 8'hA5;  // non-zero IP header checksum, not part of the UDP sum
+    packet[11] = 8'h3C;
     send_packet();
 
-    check_int("P1 update count", cap_n, 3);
+    check_int("P1 update count", captured_count, 3);
     check_int("P1 r_valid (good checksum)", int'(r_valid), 1);
     expect_upd(0, "P1.add-bid", 8'd1, SIDE_BID, 32'd1000000, 32'd500, MSG_ADD);
     expect_upd(1, "P1.add-ask", 8'd1, SIDE_ASK, 32'd1010000, 32'd300, MSG_ADD);
-    // resolved from the ref table, NOT from the bogus locate on the wire
     expect_upd(2, "P1.exec",    8'd1, SIDE_BID, 32'd1000000, 32'd200, MSG_REDUCE);
 
-    //------------------------------------------------------------------ P2
-    // Add (ref 200, 400 @ 2,000,000), Replace -> ref 201, 250 @ 2,050,000,
-    // then cancel 100 of ref 201 -> 150 remaining.
+    // P2. Add, Replace and Cancel, both Replace beats keep the symbol and side of ref 200.
+    // Beat 1 removes the old level and beat 2 adds the new one, despite locate 99.
     $display("\n[P2] Add + Replace(2 beats, inherited identity) + Cancel");
-    cap_n = 0;
+    captured_count = 0;
     build_encap(16'd3);
     itch_add    (16'd2,  64'd200, "B", 32'd400, 64'h4D53_4654_2020_2020, 32'd2000000);
     itch_replace(16'd99, 64'd200, 64'd201, 32'd250, 32'd2050000);
@@ -458,248 +492,258 @@ module cut_through_parser_tb
     finalize_packet();
     send_packet();
 
-    check_int("P2 update count", cap_n, 4);
+    check_int("P2 update count", captured_count, 4);
     check_int("P2 r_valid (good checksum)", int'(r_valid), 1);
     expect_upd(0, "P2.add",      8'd2, SIDE_BID, 32'd2000000, 32'd400, MSG_ADD);
-    // Replace beat 1: remove the old level (identity inherited from ref 200)
     expect_upd(1, "P2.repl-del", 8'd2, SIDE_BID, 32'd2000000, 32'd400, MSG_REDUCE);
-    // Replace beat 2: add the new level, still symbol 2 / bid despite locate 99
     expect_upd(2, "P2.repl-add", 8'd2, SIDE_BID, 32'd2050000, 32'd250, MSG_ADD);
     expect_upd(3, "P2.cancel",   8'd2, SIDE_BID, 32'd2050000, 32'd100, MSG_REDUCE);
 
-    //------------------------------------------------------------------ P3
-    // Corrupt a payload byte AFTER the checksum was computed. The update must
-    // still be forwarded (cut-through is optimistic); only r_valid drops.
+    // P3. A corrupted payload drops r_valid but the update is still forwarded.
+    // A payload byte is flipped after the checksum is computed. Cut-through is optimistic.
     $display("\n[P3] Corrupted payload -> r_valid low, update still forwarded");
-    cap_n = 0;
+    captured_count = 0;
     build_encap(16'd1);
     itch_add(16'd3, 64'd300, "B", 32'd700, 64'h5445_5354_2020_2020, 32'd3000000);
     finalize_packet();
-    pkt[60] = pkt[60] ^ 8'hFF;      // flip a byte inside the ITCH message
+    packet[60] = packet[60] ^ 8'hFF;  // a byte inside the ITCH message
     send_packet();
 
     check_int("P3 r_valid (corrupt)", int'(r_valid), 0);
-    check_int("P3 update still forwarded", cap_n, 1);
+    check_int("P3 update still forwarded", captured_count, 1);
 
-    //------------------------------------------------------------------ P4
-    // A clean packet after a corrupt one must restore r_valid.
+    // P4. A clean packet after a corrupt one restores r_valid
     $display("\n[P4] Recovery: clean packet restores r_valid");
-    cap_n = 0;
+    captured_count = 0;
     build_encap(16'd1);
-    itch_delete(16'd99, 64'd300);   // deletes the order added in P3
+    itch_delete(16'd99, 64'd300);  // deletes the order added in P3
     finalize_packet();
     send_packet();
 
     check_int("P4 r_valid restored", int'(r_valid), 1);
-    check_int("P4 update count", cap_n, 1);
+    check_int("P4 update count", captured_count, 1);
     expect_upd(0, "P4.delete", 8'd3, SIDE_BID, 32'd3000000, 32'd700, MSG_REDUCE);
 
-
-    //==================================================================
-    // Packet filter, frame verdict, FS-2 latency (P-a .. P-i)
-    //==================================================================
-
-    //------------------------------------------------------------------ P-a
-    // A well-formed ITCH Add sent to the wrong UDP port must be ignored. The
-    // follow-up Delete proves the Add never reached the reference table.
+    // P-a. A wrong UDP destination port is filtered.
+    // A well-formed Add goes to the wrong port. The Delete after it proves the Add
+    // never reached the reference table.
     $display("\n[P-a] wrong UDP dst port (1234) -> filtered");
-    cap_n = 0; clr_verdicts();
-    k_dst_port = 16'd1234;
+    captured_count = 0;
+    clear_verdicts();
+    knob_dst_port = 16'd1234;
     build_encap(16'd1);
     itch_add(16'd10, 64'd1000, "B", 32'd100, STOCK, 32'd5000000);
     finalize_packet();
     send_packet();
     reset_knobs();
-    check_int("P-a no update (wrong UDP port)",  cap_n,  0);
-    check_int("P-a no open, no verdict",         open_n + good_n + bad_n, 0);
+    check_int("P-a no update (wrong UDP port)",  captured_count,  0);
+    check_int("P-a no open, no verdict",         open_count + good_count + bad_count, 0);
     send_delete_probe(64'd1000);
-    check_int("P-a ref table untouched (Delete of ref 1000 silent)", cap_n, 0);
+    check_int("P-a ref table untouched (Delete of ref 1000 silent)", captured_count, 0);
 
-    //------------------------------------------------------------------ P-b
-    // The host's 25-byte reply datagram: IPv4/UDP to port 50000 with arbitrary
-    // payload. The payload is shaped so an UNFILTERED parser would decode a
-    // 1-byte Add (count 1 at bytes 46-47, length 1 at 48-49, type 'A' at 50) and
-    // emit an all-zero ADD, so this check fails if the filter is bypassed.
+    // P-b. The host reply datagram is filtered.
+    // A 25-byte datagram to port 50000, shaped so a parser without the filter would emit an ADD.
     $display("\n[P-b] host reply datagram (UDP port 50000, 25 B payload) -> filtered");
-    cap_n = 0; clr_verdicts();
-    k_dst_port = 16'd50000;
+    captured_count = 0;
+    clear_verdicts();
+    knob_dst_port = 16'd50000;
     put_ipudp_hdr();
-    for (int i = 0; i < 25; i++) put8(rnd8());
-    pkt[28 + 18] = 8'h00; pkt[28 + 19] = 8'h01;     // "message count" = 1
-    pkt[28 + 20] = 8'h00; pkt[28 + 21] = 8'h01;     // "message length" = 1
-    pkt[28 + 22] = "A";                             // "message type"
+    for (int i = 0; i < 25; i++) begin
+      put8(random_byte());
+    end
+    packet[28 + 18] = 8'h00;  // message count = 1
+    packet[28 + 19] = 8'h01;
+    packet[28 + 20] = 8'h00;  // message length = 1
+    packet[28 + 21] = 8'h01;
+    packet[28 + 22] = "A";    // message type
     finalize_packet();
-    check_int("P-b datagram length is 28 + 25", pkt_len, 53);
+    check_int("P-b datagram length is 28 + 25", packet_length, 53);
     send_packet();
     reset_knobs();
-    check_int("P-b no update (reply datagram)",  cap_n,  0);
-    check_int("P-b no open, no verdict",         open_n + good_n + bad_n, 0);
+    check_int("P-b no update (reply datagram)",  captured_count,  0);
+    check_int("P-b no open, no verdict",         open_count + good_count + bad_count, 0);
 
-    //------------------------------------------------------------------ P-c
-    // IPv4 protocol 6 (TCP), otherwise a valid ITCH Add on port 50001.
+    // P-c. IPv4 protocol TCP is filtered.
+    // Protocol 6 with an otherwise valid ITCH Add on DST_PORT.
     $display("\n[P-c] IPv4 protocol TCP with ITCH-looking payload -> filtered");
-    cap_n = 0; clr_verdicts();
-    k_proto = 8'd6;
+    captured_count = 0;
+    clear_verdicts();
+    knob_protocol = 8'd6;
     build_encap(16'd1);
     itch_add(16'd10, 64'd1010, "B", 32'd100, STOCK, 32'd5000000);
     finalize_packet();
     send_packet();
     reset_knobs();
-    check_int("P-c no update (protocol TCP)",    cap_n,  0);
-    check_int("P-c no open, no verdict",         open_n + good_n + bad_n, 0);
+    check_int("P-c no update (protocol TCP)",    captured_count,  0);
+    check_int("P-c no open, no verdict",         open_count + good_count + bad_count, 0);
     send_delete_probe(64'd1010);
-    check_int("P-c ref table untouched (Delete of ref 1010 silent)", cap_n, 0);
+    check_int("P-c ref table untouched (Delete of ref 1010 silent)", captured_count, 0);
 
-    //------------------------------------------------------------------ P-d
-    // Garbage and truncated packets, then a good packet.
+    // P-d. Garbage and truncated packets give no update, then a good packet parses
     $display("\n[P-d] garbage / truncated packets -> no update, parser recovers");
-    cap_n = 0; clr_verdicts();
-    pkt_len = 0;
-    for (int i = 0; i < 28; i++) put8(rnd8());
-    pkt[0] = 8'h00;                         // not IPv4, whatever else is random
+    captured_count = 0;
+    clear_verdicts();
+    packet_length = 0;
+    for (int i = 0; i < 28; i++) begin
+      put8(random_byte());
+    end
+    packet[0] = 8'h00;  // not IPv4, whatever else is random
     send_packet();
-    pkt_len = 0;
-    for (int i = 0; i < 40; i++) put8(rnd8());
+    packet_length = 0;
+    for (int i = 0; i < 40; i++) begin
+      put8(random_byte());
+    end
     send_packet();
-    check_int("P-d no update (garbage 28 B / 40 B)", cap_n,  0);
-    check_int("P-d no open, no verdict (garbage)",   open_n + good_n + bad_n, 0);
+    check_int("P-d no update (garbage 28 B / 40 B)", captured_count,  0);
+    check_int("P-d no open, no verdict (garbage)",   open_count + good_count + bad_count, 0);
 
-    // Header accepted, then tlast arrives in the middle of an ITCH message.
+    // The header is accepted, then tlast arrives in the middle of an ITCH message
     build_encap(16'd1);
     itch_add(16'd10, 64'd1020, "B", 32'd100, STOCK, 32'd5000000);
     finalize_packet();
-    pkt_len = 60;
+    packet_length = 60;
     send_packet();
-    check_int("P-d no update (truncated mid-message)", cap_n, 0);
+    check_int("P-d no update (truncated mid-message)", captured_count, 0);
 
-    // A good packet right after must parse normally.
+    // A good packet right after parses normally
     build_encap(16'd1);
     itch_add(16'd12, 64'd1030, "S", 32'd250, STOCK, 32'd6000000);
     finalize_packet();
     send_packet();
-    check_int("P-d recovery: update count", cap_n, 1);
+    check_int("P-d recovery: update count", captured_count, 1);
     check_int("P-d recovery: r_valid",      int'(r_valid), 1);
     expect_upd(0, "P-d.recover", 8'd12, SIDE_ASK, 32'd6000000, 32'd250, MSG_ADD);
 
-    //------------------------------------------------------------------ P-e
-    // Unsupported ITCH type ('S' System Event, 12 B) then an Add in the same
-    // packet: only the Add produces an update.
+    // P-e. An unsupported ITCH type then an Add, only the Add updates.
+    // The unsupported message is type S (System Event, 12 bytes).
     $display("\n[P-e] unsupported type 'S' then Add -> only the Add updates");
-    cap_n = 0; clr_verdicts();
+    captured_count = 0;
+    clear_verdicts();
     build_encap(16'd2);
     put16(16'd12);
-    put8("S"); put16(16'd0); put16(16'd0); put48(48'd0); put8("O");
+    put8("S");
+    put16(16'd0);
+    put16(16'd0);
+    put48(48'd0);
+    put8("O");
     itch_add(16'd13, 64'd1040, "B", 32'd75, STOCK, 32'd7000000);
     finalize_packet();
     send_packet();
-    check_int("P-e update count",  cap_n,  1);
+    check_int("P-e update count",  captured_count,  1);
     check_int("P-e r_valid",       int'(r_valid), 1);
     expect_upd(0, "P-e.add", 8'd13, SIDE_BID, 32'd7000000, 32'd75, MSG_ADD);
 
-    //------------------------------------------------------------------ P-f
-    // Cancel partial then full. (P2 already covers a partial cancel; the full
-    // cancel -> DELETE case was not covered at unit level.)
+    // P-f. A partial then a full Cancel each give a REDUCE of the cancelled shares
     $display("\n[P-f] Add, Cancel partial, Cancel remainder -> ADD, REDUCE, REDUCE");
-    cap_n = 0; clr_verdicts();
+    captured_count = 0;
+    clear_verdicts();
     build_encap(16'd3);
     itch_add   (16'd14, 64'd1050, "B", 32'd500, STOCK, 32'd1500000);
     itch_cancel(16'd99, 64'd1050, 32'd200);
     itch_cancel(16'd99, 64'd1050, 32'd300);
     finalize_packet();
     send_packet();
-    check_int("P-f update count", cap_n, 3);
+    check_int("P-f update count", captured_count, 3);
     expect_upd(0, "P-f.add",         8'd14, SIDE_BID, 32'd1500000, 32'd500, MSG_ADD);
     expect_upd(1, "P-f.cancel-part", 8'd14, SIDE_BID, 32'd1500000, 32'd200, MSG_REDUCE);
     expect_upd(2, "P-f.cancel-full", 8'd14, SIDE_BID, 32'd1500000, 32'd300, MSG_REDUCE);
 
-    //------------------------------------------------------------------ P-g
-    // UDP checksum failure on an ACCEPTED packet: updates are still forwarded
-    // (optimistic) and exactly one frame_bad pulse follows the tlast.
+    // P-g. UDP checksum gives frame_bad when bad and frame_good when good or zero.
+    // A bad checksum on an accepted packet still forwards the updates (optimistic).
+    // One frame_bad pulse follows the tlast.
     $display("\n[P-g] UDP checksum -> frame_bad (bad), frame_good (good / zero)");
-    // g1: bad checksum
-    cap_n = 0; clr_verdicts();
+
+    // g1. Bad checksum
+    captured_count = 0;
+    clear_verdicts();
     build_encap(16'd1);
     itch_add(16'd15, 64'd1060, "B", 32'd10, STOCK, 32'd8000000);
     finalize_packet();
-    pkt[26] = pkt[26] ^ 8'hFF;
+    packet[26] = packet[26] ^ 8'hFF;
     send_packet();
-    check_int("P-g bad csum: update still forwarded", cap_n,  1);
+    check_int("P-g bad csum: update still forwarded", captured_count,  1);
     check_int("P-g bad csum: r_valid low",            int'(r_valid), 0);
-    check_int("P-g bad csum: one frame_bad pulse",    bad_n,  1);
-    check_int("P-g bad csum: no frame_good",          good_n, 0);
-    check_int("P-g bad csum: one frame_open",         open_n, 1);
-    // g2: good checksum
-    cap_n = 0; clr_verdicts();
+    check_int("P-g bad csum: one frame_bad pulse",    bad_count,  1);
+    check_int("P-g bad csum: no frame_good",          good_count, 0);
+    check_int("P-g bad csum: one frame_open",         open_count, 1);
+
+    // g2. Good checksum
+    captured_count = 0;
+    clear_verdicts();
     build_encap(16'd1);
     itch_add(16'd15, 64'd1061, "B", 32'd10, STOCK, 32'd8000000);
     finalize_packet();
     send_packet();
-    check_int("P-g good csum: update forwarded",      cap_n,  1);
+    check_int("P-g good csum: update forwarded",      captured_count,  1);
     check_int("P-g good csum: r_valid high",          int'(r_valid), 1);
-    check_int("P-g good csum: one frame_good",        good_n, 1);
-    check_int("P-g good csum: no frame_bad",          bad_n,  0);
-    // g3: zero checksum field means "no checksum"
-    cap_n = 0; clr_verdicts();
+    check_int("P-g good csum: one frame_good",        good_count, 1);
+    check_int("P-g good csum: no frame_bad",          bad_count,  0);
+
+    // g3. A zero checksum field means no checksum
+    captured_count = 0;
+    clear_verdicts();
     build_encap(16'd1);
     itch_add(16'd15, 64'd1062, "B", 32'd10, STOCK, 32'd8000000);
     finalize_packet();
-    pkt[26] = 8'h00; pkt[27] = 8'h00;
+    packet[26] = 8'h00;
+    packet[27] = 8'h00;
     send_packet();
-    check_int("P-g zero csum: update forwarded",      cap_n,  1);
+    check_int("P-g zero csum: update forwarded",      captured_count,  1);
     check_int("P-g zero csum: r_valid high",          int'(r_valid), 1);
-    check_int("P-g zero csum: one frame_good",        good_n, 1);
-    check_int("P-g zero csum: no frame_bad",          bad_n,  0);
-    // g4: a REJECTED packet with a bad checksum opens no frame and sends no verdict
-    cap_n = 0; clr_verdicts();
-    k_dst_port = 16'd1234;
+    check_int("P-g zero csum: one frame_good",        good_count, 1);
+    check_int("P-g zero csum: no frame_bad",          bad_count,  0);
+
+    // g4. A rejected packet with a bad checksum opens no frame and sends no verdict
+    captured_count = 0;
+    clear_verdicts();
+    knob_dst_port = 16'd1234;
     build_encap(16'd1);
     itch_add(16'd15, 64'd1063, "B", 32'd10, STOCK, 32'd8000000);
     finalize_packet();
-    pkt[26] = pkt[26] ^ 8'hFF;
+    packet[26] = packet[26] ^ 8'hFF;
     send_packet();
     reset_knobs();
-    check_int("P-g rejected + bad csum: no update",       cap_n,  0);
-    check_int("P-g rejected + bad csum: no open, no verdict", open_n + good_n + bad_n, 0);
-    // g5: a back-to-back pair of bad packets gives two separate pulses
-    cap_n = 0; clr_verdicts();
+    check_int("P-g rejected + bad csum: no update",       captured_count,  0);
+    check_int("P-g rejected + bad csum: no open, no verdict", open_count + good_count + bad_count, 0);
+
+    // g5. Two bad packets back to back give two separate pulses
+    captured_count = 0;
+    clear_verdicts();
     for (int k = 0; k < 2; k++) begin
       build_encap(16'd1);
       itch_add(16'd15, 64'd1064 + k, "B", 32'd10, STOCK, 32'd8000000);
       finalize_packet();
-      pkt[27] = pkt[27] ^ 8'h5A;
+      packet[27] = packet[27] ^ 8'h5A;
       send_packet();
     end
-    check_int("P-g two bad packets: two pulses", bad_n, 2);
+    check_int("P-g two bad packets: two pulses", bad_count, 2);
 
-    //------------------------------------------------------------------ P-h
-    // Reference aliasing. The ref table is direct-indexed by ref[9:0], so ref 5
-    // and ref 5+1024 share a slot; Delete(5) then resolves against whichever
-    // Add landed last.
+    // P-h. References 5 and 1029 share a table slot, a known limitation of the parser.
+    // The reference table is indexed directly by ref[9:0] with no collision
+    // detection, so Delete 5 resolves against whichever Add landed last.
     $display("\n[P-h] ref aliasing: Add 5, Add 1029, Delete 5");
-    cap_n = 0; clr_verdicts();
+    captured_count = 0;
+    clear_verdicts();
     build_encap(16'd3);
     itch_add   (16'd6, 64'd5,    "B", 32'd111, STOCK, 32'd4000000);
     itch_add   (16'd7,  64'd1029, "S", 32'd222, STOCK, 32'd4100000);
     itch_delete(16'd99, 64'd5);
     finalize_packet();
     send_packet();
-    // pins known limitation: ref table is direct-indexed by ref[9:0], no collision detection (TODO.md)
-    check_int("P-h update count (Delete resolves)", cap_n, 3);
+    check_int("P-h update count (Delete resolves)", captured_count, 3);
     expect_upd(0, "P-h.add-5",    8'd6, SIDE_BID, 32'd4000000, 32'd111, MSG_ADD);
     expect_upd(1, "P-h.add-1029", 8'd7, SIDE_ASK, 32'd4100000, 32'd222, MSG_ADD);
-    // Delete(ref 5) removes the level of the LATER Add (ref 1029), not ref 5's own.
+
+    // Delete 5 removes the level of the later Add (ref 1029), not the level of ref 5
     expect_upd(2, "P-h.delete-5 (aliased to ref 1029)", 8'd7, SIDE_ASK, 32'd4100000, 32'd222, MSG_REDUCE);
 
-    //------------------------------------------------------------------ P-i
-    // FS-2 latency: from the sampling edge of the s_axis beat carrying the
-    // message's LAST byte to the edge at which the TB sees m_axis_tvalid high
-    // for that message (first beat for Replace). Two padding bytes follow each
-    // message so its last byte is not the tlast beat.
+    // P-i. Latency from the last message byte to m_axis_tvalid, per message type.
+    // Two padding bytes follow each message so its last byte is not the tlast beat.
     $display("\n[P-i] FS-2 latency, last message byte -> m_axis_tvalid");
-    // always-ready book for this test, so latency is not hidden by tready
-    tready_always = 1'b1;
-    // seed the reference table
-    cap_n = 0;
+    tready_always = 1'b1;  // an always-ready book, so tready does not hide the latency
+
+    // Seed the reference table
+    captured_count = 0;
     build_encap(16'd4);
     itch_add(16'd20, 64'd1501, "B", 32'd400, STOCK, 32'd2500000);
     itch_add(16'd20, 64'd1502, "B", 32'd400, STOCK, 32'd2510000);
@@ -707,217 +751,236 @@ module cut_through_parser_tb
     itch_add(16'd20, 64'd1504, "B", 32'd400, STOCK, 32'd2530000);
     finalize_packet();
     send_packet();
-    check_int("P-i seed update count", cap_n, 4);
+    check_int("P-i seed update count", captured_count, 4);
 
-    // A
+    // Add
     build_encap(16'd1);
     itch_add(16'd20, 64'd1500, "B", 32'd400, STOCK, 32'd2540000);
-    lat_tgt = pkt_len - 1;  put8(8'h00); put8(8'h00);
+    message_end_beat = packet_length - 1;
+    put8(8'h00);
+    put8(8'h00);
     finalize_packet();
-    send_measured(lat_tgt, lat_a);
-    check_int("P-i A update count", cap_n, 1);
-    // E
+    send_measured(message_end_beat, latency_a);
+    check_int("P-i A update count", captured_count, 1);
+
+    // Executed
     build_encap(16'd1);
     itch_exec(16'd99, 64'd1501, 32'd100);
-    lat_tgt = pkt_len - 1;  put8(8'h00); put8(8'h00);
+    message_end_beat = packet_length - 1;
+    put8(8'h00);
+    put8(8'h00);
     finalize_packet();
-    send_measured(lat_tgt, lat_e);
-    check_int("P-i E update count", cap_n, 1);
-    // X
+    send_measured(message_end_beat, latency_e);
+    check_int("P-i E update count", captured_count, 1);
+
+    // Cancel
     build_encap(16'd1);
     itch_cancel(16'd99, 64'd1502, 32'd100);
-    lat_tgt = pkt_len - 1;  put8(8'h00); put8(8'h00);
+    message_end_beat = packet_length - 1;
+    put8(8'h00);
+    put8(8'h00);
     finalize_packet();
-    send_measured(lat_tgt, lat_x);
-    check_int("P-i X update count", cap_n, 1);
-    // D
+    send_measured(message_end_beat, latency_x);
+    check_int("P-i X update count", captured_count, 1);
+
+    // Delete
     build_encap(16'd1);
     itch_delete(16'd99, 64'd1503);
-    lat_tgt = pkt_len - 1;  put8(8'h00); put8(8'h00);
+    message_end_beat = packet_length - 1;
+    put8(8'h00);
+    put8(8'h00);
     finalize_packet();
-    send_measured(lat_tgt, lat_d);
-    check_int("P-i D update count", cap_n, 1);
-    // U (two beats; latency of the first)
+    send_measured(message_end_beat, latency_d);
+    check_int("P-i D update count", captured_count, 1);
+
+    // Replace, two beats, the latency is that of the first
     build_encap(16'd1);
     itch_replace(16'd99, 64'd1504, 64'd1505, 32'd300, 32'd2550000);
-    lat_tgt = pkt_len - 1;  put8(8'h00); put8(8'h00);
+    message_end_beat = packet_length - 1;
+    put8(8'h00);
+    put8(8'h00);
     finalize_packet();
-    send_measured(lat_tgt, lat_u);
-    check_int("P-i U update count", cap_n, 2);
+    send_measured(message_end_beat, latency_u);
+    check_int("P-i U update count", captured_count, 2);
 
     $display("  measured FS-2 latency (cycles): A=%0d E=%0d X=%0d D=%0d U=%0d",
-             lat_a, lat_e, lat_x, lat_d, lat_u);
-    // FS-2 measured latency (spec asks 1 cycle; Adds within 2 cycles)
-    check_int("P-i FS-2 latency A", lat_a, LAT_A);
-    check_int("P-i FS-2 latency E", lat_e, LAT_E);
-    check_int("P-i FS-2 latency X", lat_x, LAT_X);
-    check_int("P-i FS-2 latency D", lat_d, LAT_D);
-    check_int("P-i FS-2 latency U", lat_u, LAT_U);
+             latency_a, latency_e, latency_x, latency_d, latency_u);
+    check_int("P-i FS-2 latency A", latency_a, LAT_A);
+    check_int("P-i FS-2 latency E", latency_e, LAT_E);
+    check_int("P-i FS-2 latency X", latency_x, LAT_X);
+    check_int("P-i FS-2 latency D", latency_d, LAT_D);
+    check_int("P-i FS-2 latency U", latency_u, LAT_U);
     tready_always = 1'b0;
 
-    //------------------------------------------------------------------ P-j
-    // Cancel more shares than the order has left: the REDUCE carries only what
-    // was left, the entry goes invalid, and a second cancel emits nothing.
+    // P-j. Cancel of more than the order has left.
+    // The REDUCE carries only what was left. The entry goes invalid, so a second
+    // Cancel emits nothing.
     $display("\n[P-j] over-cancel -> REDUCE by what was left, then nothing");
-    cap_n = 0;
+    captured_count = 0;
     build_encap(16'd3);
     itch_add   (16'd30, 64'd1600, "S", 32'd100, STOCK, 32'd3500000);
     itch_cancel(16'd99, 64'd1600, 32'd150);
     itch_cancel(16'd99, 64'd1600, 32'd10);
     finalize_packet();
     send_packet();
-    check_int("P-j update count (second cancel silent)", cap_n, 2);
+    check_int("P-j update count (second cancel silent)", captured_count, 2);
     expect_upd(0, "P-j.add",         8'd30, SIDE_ASK, 32'd3500000, 32'd100, MSG_ADD);
     expect_upd(1, "P-j.over-cancel", 8'd30, SIDE_ASK, 32'd3500000, 32'd100, MSG_REDUCE);
 
-    //------------------------------------------------------------------ P-k
-    // Replace while the book is busy (tready forced low). Beat 1 must be held
-    // unchanged; once the book takes it, beat 2 follows. The new reference is
-    // written meanwhile, so a Delete of it reduces by the new shares.
+    // P-k. Replace while the book is busy, both beats in order.
+    // With tready forced low, beat 1 is held unchanged and beat 2 waits behind it.
+    // The new reference is written meanwhile, so a Delete of it reduces by the new shares.
     $display("\n[P-k] Replace with a busy book -> both beats, in order");
-    cap_n = 0;
+    captured_count = 0;
     build_encap(16'd1);
     itch_add(16'd31, 64'd1700, "B", 32'd400, STOCK, 32'd3600000);
     finalize_packet();
     send_packet();
-    check_int("P-k seed update count", cap_n, 1);
+    check_int("P-k seed update count", captured_count, 1);
 
-    cap_n = 0;
-    tready_block = 1'b1;
+    captured_count = 0;
+    tready_block   = 1'b1;
     build_encap(16'd1);
     itch_replace(16'd99, 64'd1700, 64'd1701, 32'd250, 32'd3650000);
     finalize_packet();
     send_packet();
-    check_int("P-k beat 1 waiting, beat 2 not sent", cap_n, 1);
+    check_int("P-k beat 1 waiting, beat 2 not sent", captured_count, 1);
     expect_upd(0, "P-k.beat1", 8'd31, SIDE_BID, 32'd3600000, 32'd400, MSG_REDUCE);
     repeat (5) @(posedge core_clk);
     check_int("P-k beat 1 still held", int'(m_axis_tvalid), 1);
     tready_block = 1'b0;
     repeat (20) @(posedge core_clk);
-    check_int("P-k update count after release", cap_n, 2);
+    check_int("P-k update count after release", captured_count, 2);
     expect_upd(1, "P-k.beat2", 8'd31, SIDE_BID, 32'd3650000, 32'd250, MSG_ADD);
 
-    cap_n = 0;
+    captured_count = 0;
     build_encap(16'd1);
     itch_delete(16'd99, 64'd1701);
     finalize_packet();
     send_packet();
-    check_int("P-k new ref live: update count", cap_n, 1);
+    check_int("P-k new ref live: update count", captured_count, 1);
     expect_upd(0, "P-k.delete-new", 8'd31, SIDE_BID, 32'd3650000, 32'd250, MSG_REDUCE);
     send_delete_probe(64'd1700);
-    check_int("P-k old ref retired", cap_n, 0);
+    check_int("P-k old ref retired", captured_count, 0);
 
-    //------------------------------------------------------------------ P-l
-    // Partial cancel, then Delete: the Delete reduces by the remainder.
+    // P-l. Partial Cancel then Delete.
+    // The Delete reduces by the remainder.
     $display("\n[P-l] Add 500, Cancel 120, Delete -> REDUCE 120, REDUCE 380");
-    cap_n = 0;
+    captured_count = 0;
     build_encap(16'd3);
     itch_add   (16'd32, 64'd1800, "B", 32'd500, STOCK, 32'd3700000);
     itch_cancel(16'd99, 64'd1800, 32'd120);
     itch_delete(16'd99, 64'd1800);
     finalize_packet();
     send_packet();
-    check_int("P-l update count", cap_n, 3);
+    check_int("P-l update count", captured_count, 3);
     expect_upd(1, "P-l.cancel", 8'd32, SIDE_BID, 32'd3700000, 32'd120, MSG_REDUCE);
     expect_upd(2, "P-l.delete", 8'd32, SIDE_BID, 32'd3700000, 32'd380, MSG_REDUCE);
 
-    //------------------------------------------------------------------ P-m
-    // Good one-Add frame, always-ready book. frame_open rises on the edge after
-    // byte 24 is sampled; frame_good follows once the update has been taken.
+    // P-m. Good one-Add frame, frame_open and frame_good timing.
+    // The book is always ready. frame_open rises on the edge after byte 24 is sampled.
+    // frame_good follows once the update has been taken.
     $display("\n[P-m] good frame: frame_open at byte 24, frame_good after the update");
     tready_always = 1'b1;
-    cap_n = 0; clr_verdicts();
+    captured_count = 0;
+    clear_verdicts();
     build_encap(16'd1);
     itch_add(16'd40, 64'd1900, "B", 32'd10, STOCK, 32'd9000000);
     finalize_packet();
-    lat_target = 24;
+    latency_target_beat = 24;
     send_packet();
-    lat_target = -1;
-    check_int("P-m update count",              cap_n,  1);
-    check_int("P-m one frame_open",            open_n, 1);
-    check_int("P-m frame_open 1 edge after byte 24", open_cyc - lat_beat_cyc, 1);
-    check_int("P-m one frame_good",            good_n, 1);
-    check_int("P-m no frame_bad",              bad_n,  0);
+    latency_target_beat = -1;
+    check_int("P-m update count",              captured_count,  1);
+    check_int("P-m one frame_open",            open_count, 1);
+    check_int("P-m frame_open 1 edge after byte 24", open_cycle - latency_beat_cycle, 1);
+    check_int("P-m one frame_good",            good_count, 1);
+    check_int("P-m no frame_bad",              bad_count,  0);
     check_int("P-m frame_open low after the pulse", int'(frame_open), 0);
-    check_int("P-m pulse 2 edges after the update is taken", good_cyc - acc_cyc, 2);
-    $display("  tlast -> frame_good: %0d cycles (one Add, tready high)", good_cyc - tlast_cyc);
-    check_int("P-m tlast -> frame_good cycles", good_cyc - tlast_cyc, 4);
+    check_int("P-m pulse 2 edges after the update is taken", good_cycle - accept_cycle, 2);
+    $display("  tlast -> frame_good: %0d cycles (one Add, tready high)", good_cycle - tlast_cycle);
+    check_int("P-m tlast -> frame_good cycles", good_cycle - tlast_cycle, 4);
     tready_always = 1'b0;
 
-    //------------------------------------------------------------------ P-n
-    // The RX MAC error bit on tlast makes the frame bad even with a good
-    // checksum. Rejected packets and packets that end before byte 24 never open
-    // a frame, whatever the bit says.
+    // P-n. The RX MAC error bit gives frame_bad, rejected or short packets give nothing.
+    // The error bit on tlast makes the frame bad even with a good checksum. A rejected
+    // packet, or one that ends by byte 24, never opens a frame whatever the bit says.
     $display("\n[P-n] tuser on tlast -> frame_bad; rejected / short -> nothing");
-    cap_n = 0; clr_verdicts();
-    k_tuser = 1'b1;
+    captured_count = 0;
+    clear_verdicts();
+    knob_tuser = 1'b1;
     build_encap(16'd1);
     itch_add(16'd41, 64'd1901, "B", 32'd10, STOCK, 32'd9010000);
     finalize_packet();
     send_packet();
-    k_tuser = 1'b0;
-    check_int("P-n tuser: update forwarded",   cap_n,  1);
+    knob_tuser = 1'b0;
+    check_int("P-n tuser: update forwarded",   captured_count,  1);
     check_int("P-n tuser: r_valid (csum ok)",  int'(r_valid), 1);
-    check_int("P-n tuser: one frame_bad",      bad_n,  1);
-    check_int("P-n tuser: no frame_good",      good_n, 0);
-    // a good frame right after is good again
-    cap_n = 0; clr_verdicts();
+    check_int("P-n tuser: one frame_bad",      bad_count,  1);
+    check_int("P-n tuser: no frame_good",      good_count, 0);
+
+    // A good frame right after is good again
+    captured_count = 0;
+    clear_verdicts();
     build_encap(16'd1);
     itch_add(16'd41, 64'd1902, "B", 32'd10, STOCK, 32'd9020000);
     finalize_packet();
     send_packet();
-    check_int("P-n next frame: frame_good",    good_n, 1);
-    check_int("P-n next frame: no frame_bad",  bad_n,  0);
-    // rejected (wrong port) with tuser = 1
-    cap_n = 0; clr_verdicts();
-    k_tuser = 1'b1;
-    k_dst_port = 16'd1234;
+    check_int("P-n next frame: frame_good",    good_count, 1);
+    check_int("P-n next frame: no frame_bad",  bad_count,  0);
+
+    // A rejected packet (wrong port) with tuser set
+    captured_count = 0;
+    clear_verdicts();
+    knob_tuser    = 1'b1;
+    knob_dst_port = 16'd1234;
     build_encap(16'd1);
     itch_add(16'd41, 64'd1903, "B", 32'd10, STOCK, 32'd9030000);
     finalize_packet();
     send_packet();
     reset_knobs();
-    k_tuser = 1'b0;
-    check_int("P-n rejected: no update",       cap_n,  0);
-    check_int("P-n rejected: no open, no verdict", open_n + good_n + bad_n, 0);
-    // tlast before byte 24, and on byte 24 itself
+    knob_tuser = 1'b0;
+    check_int("P-n rejected: no update",       captured_count,  0);
+    check_int("P-n rejected: no open, no verdict", open_count + good_count + bad_count, 0);
+
+    // tlast before byte 24 and on byte 24 itself
     for (int n = 20; n <= 25; n += 5) begin
-      cap_n = 0; clr_verdicts();
+      captured_count = 0;
+      clear_verdicts();
       build_encap(16'd1);
       itch_add(16'd41, 64'd1904, "B", 32'd10, STOCK, 32'd9040000);
       finalize_packet();
-      pkt_len = n;
+      packet_length = n;
       send_packet();
       check_int($sformatf("P-n %0d-byte packet: no open, no verdict", n),
-                open_n + good_n + bad_n, 0);
+                open_count + good_count + bad_count, 0);
     end
 
-    //------------------------------------------------------------------ P-o
-    // Add + Replace in one frame. The book goes busy (tready low) while the
-    // Replace is resolved, so beat 1 is held and beat 2 waits behind it. The
-    // pulse must come only after beat 2 is accepted.
+    // P-o. A frame ending with a Replace on a busy book, the pulse follows beat 2.
+    // The book goes busy while the Replace is resolved, so beat 1 is held and beat 2
+    // waits behind it. The pulse must come only after beat 2 is accepted.
     $display("\n[P-o] frame ending with a Replace, busy book -> pulse after beat 2");
-    cap_n = 0; clr_verdicts();
+    captured_count = 0;
+    clear_verdicts();
     build_encap(16'd2);
     itch_add    (16'd42, 64'd1910, "B", 32'd400, STOCK, 32'd9100000);
     itch_replace(16'd99, 64'd1910, 64'd1911, 32'd250, 32'd9150000);
     finalize_packet();
-    k_block_beat = 100;               // after the Add has been taken
+    knob_block_beat = 100;  // after the Add has been taken
     send_packet();
-    k_block_beat = -1;
-    check_int("P-o Add + beat 1 seen, beat 2 held back", cap_n, 2);
+    knob_block_beat = -1;
+    check_int("P-o Add + beat 1 seen, beat 2 held back", captured_count, 2);
     check_int("P-o frame still open",          int'(frame_open), 1);
-    check_int("P-o no verdict while beat 1 is held", good_n + bad_n, 0);
+    check_int("P-o no verdict while beat 1 is held", good_count + bad_count, 0);
     tready_block = 1'b0;
     repeat (30) @(posedge core_clk);
-    check_int("P-o update count after release", cap_n, 3);
+    check_int("P-o update count after release", captured_count, 3);
     expect_upd(2, "P-o.beat2", 8'd42, SIDE_BID, 32'd9150000, 32'd250, MSG_ADD);
-    check_int("P-o one frame_good",            good_n, 1);
-    check_int("P-o no frame_bad",              bad_n,  0);
-    check_int("P-o pulse 2 edges after beat 2 is taken", good_cyc - acc_cyc, 2);
+    check_int("P-o one frame_good",            good_count, 1);
+    check_int("P-o no frame_bad",              bad_count,  0);
+    check_int("P-o pulse 2 edges after beat 2 is taken", good_cycle - accept_cycle, 2);
     check_int("P-o frame_open low after the pulse", int'(frame_open), 0);
 
-    //------------------------------------------------------------------ Summary
+    // Summary
     $display("\n==================================================");
     $display("  cut_through_parser_tb : %0d checks, %0d failures", checks, errors);
     $display("==================================================");
@@ -930,6 +993,7 @@ module cut_through_parser_tb
     end
   end
 
+  // Watchdog
   initial begin
     #500000;
     $display("  [FAIL] watchdog timeout");

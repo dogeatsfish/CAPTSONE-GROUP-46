@@ -22,18 +22,17 @@ title.
 | 6 | [Configurable markets and strategy](#6-configurable-markets-and-strategy) | HW feature | Collins |
 | 7 | [250 MHz and leaner CDC FIFOs](#7-250-mhz-and-leaner-cdc-fifos) | HW timing | Victor |
 | 8 | [PCIe register file and OUCH ingress](#8-pcie-register-file-and-ouch-ingress) | HW feature | Owen |
-| 9 | [RTL and testbench readability](#9-rtl-and-testbench-readability) | HW cleanup | HW |
-| 10 | [Symbol identity](#10-symbol-identity) | HW ↔ SW | SW + HW |
-| 11 | [Price range](#11-price-range) | HW ↔ SW | both |
-| 12 | [Latency trailer is ignored](#12-latency-trailer-is-ignored) | HW ↔ SW | SW |
-| 13 | [Order acknowledgements](#13-order-acknowledgements) | HW ↔ SW | team |
-| 14 | [Online mode on native Windows](#14-online-mode-on-native-windows) | SW | SW |
-| 15 | [Compile API is synthesis-only](#15-compile-api-is-synthesis-only) | SW | SW |
-| 16 | [Database tables not populated](#16-database-tables-not-populated) | SW | SW |
-| 17 | [UI: depth ladder and order blotter](#17-ui-depth-ladder-and-order-blotter) | SW | Nikola |
-| 18 | [`DatabaseL1Reader` is a stub](#18-databasel1reader-is-a-stub) | SW | SW |
-| 19 | [Most Python code has no tests](#19-most-python-code-has-no-tests) | process | SW |
-| 20 | [Requirements table and release checklist](#20-requirements-table-and-release-checklist) | process | HW |
+| 9 | [Symbol identity](#9-symbol-identity) | HW ↔ SW | SW + HW |
+| 10 | [Price range](#10-price-range) | HW ↔ SW | both |
+| 11 | [Latency trailer is ignored](#11-latency-trailer-is-ignored) | HW ↔ SW | SW |
+| 12 | [Order acknowledgements](#12-order-acknowledgements) | HW ↔ SW | team |
+| 13 | [Online mode on native Windows](#13-online-mode-on-native-windows) | SW | SW |
+| 14 | [Compile API is synthesis-only](#14-compile-api-is-synthesis-only) | SW | SW |
+| 15 | [Database tables not populated](#15-database-tables-not-populated) | SW | SW |
+| 16 | [UI: depth ladder and order blotter](#16-ui-depth-ladder-and-order-blotter) | SW | Nikola |
+| 17 | [`DatabaseL1Reader` is a stub](#17-databasel1reader-is-a-stub) | SW | SW |
+| 18 | [Most Python code has no tests](#18-most-python-code-has-no-tests) | process | SW |
+| 19 | [Requirements table and release checklist](#19-requirements-table-and-release-checklist) | process | HW |
 
 These look like bugs but are **by design**:
 
@@ -67,7 +66,7 @@ These look like bugs but are **by design**:
     on. The PHY's own default is off, and there is no public schematic to
     check against.
 - **Fix:** before the board, run the benches with the real Xilinx primitives
-  (`SYNTH=1`, `sim/README.md`). On the board, the core board's LED flashes
+  (`SYNTH=1`, `verif/README.md`). On the board, the core board's LED flashes
   for every received frame with a bad CRC. If it does, sweep the tap; if the
   host gets bad or no frames from the board, the transmit clock has to be
   sent a quarter period late (an RTL change). Steps: `setup/README.md`,
@@ -89,8 +88,7 @@ These look like bugs but are **by design**:
     the synthesis and implementation logs.
 - **Fix:**
   - Coverage: xsim's code coverage (`xelab -cc_type`, merged with `xcrg`)
-    in `sim/`, with a short list of lines excluded on purpose. Do it after
-    "RTL and testbench readability", which would move the excluded lines.
+    in `verif/`, with a short list of lines excluded on purpose.
   - Warnings: read every warning once. Fix it, or write down why it is
     harmless: a waiver with a reason in the constraint file for report
     warnings, a table in `vivado/README.md` for log warnings. Start with
@@ -105,12 +103,11 @@ These look like bugs but are **by design**:
   line broken on a copy, and the bench must fail. The script and the mutants
   are not in the repo, so nobody can re-run them, and a check can stop
   working without anyone noticing.
-- **Fix:** do this after "RTL and testbench readability": a mutant is a text
-  substitution on one RTL line, so the refactor would break most of them.
+- **Fix:**
   - Research first: how industry does mutation testing for RTL (how mutants
     are chosen, what tools exist, when they run, what counts as enough) and
     how far a project this size should take it.
-  - Then a script and a mutant list in `sim/`, run on demand and before a
+  - Then a script and a mutant list in `verif/`, run on demand and before a
     release, never from `run_tb.py`.
 - **Check:** every mutant in the list is caught by its bench's own checks; a
   mutant whose line no longer exists is reported, not skipped.
@@ -139,7 +136,8 @@ These look like bugs but are **by design**:
 ## Hardware features
 
 ### 5. Bigger order book and engine
-- **Problem:** 5 assets × 16 levels, 1024 tracked orders (`ct_pkg.sv:27-30`).
+- **Problem:** 5 assets × 16 levels, 1024 tracked orders (`NUM_ASSETS`,
+  `NUM_LEVELS` and `NUM_LIVE_ORDERS` in `ct_pkg.sv`).
   The book is ~10k flip-flops and the slowest stage of the data path (10
   cycles, 44 ns).
 - **Fix:** raise `NUM_ASSETS` to 8 and check timing; move the book to block or
@@ -151,7 +149,7 @@ These look like bugs but are **by design**:
 
 ### 6. Configurable markets and strategy
 - **Problem:** tickers are hardcoded in two places
-  (`portfolio_state.sv:32-40`, `alpha_engine_core.sv:124-128`), and the pair
+  (`asset_of` in `portfolio_state.sv`, `ticker_of` in `alpha_engine_core.sv`), and the pair
   strategy trades assets 0/1 (`PAIR_A`, `PAIR_B`).
 - **Fix:** one symbol table in `ct_pkg`, later a register (needs item 8).
 - **Check:** changing markets needs no RTL edit outside `ct_pkg`.
@@ -161,8 +159,8 @@ These look like bugs but are **by design**:
 - **Problem:** two limits on speed. Do this item last: it changes clocking
   and reset sequencing, and every latency number measured before it.
   - Clock: the spec asked for 250 MHz; the design runs at 225.
-  - Latency: the two clock-crossing FIFOs (`commontrader_top.sv:273` RX, 32
-    entries; `:506` TX, 128) cost about 20 ns (RX) and 26 ns (TX) of the
+  - Latency: the two clock-crossing FIFOs (`u_rx_fifo` in `commontrader_top.sv`,
+    32 entries; `u_tx_fifo`, 128) cost about 20 ns (RX) and 26 ns (TX) of the
     212 ns pin-to-pin latency. The core and TX clocks are made from the RX
     clock, so the three are phase-locked and the FIFOs' synchronisers are not
     strictly needed.
@@ -190,32 +188,9 @@ These look like bugs but are **by design**:
 - **Check:** Owen's call.
 - **Owner:** Owen.
 
-### 9. RTL and testbench readability
-- **Problem:** much of `rtl/` and `tb/` is hard to read. Comments are long,
-  repeat the code, and narrate timing-closure history ("ROUND 4", "ROUND 19")
-  in the middle of the logic: `order_book_array.sv` is about 60 % comment
-  lines. Naming, formatting and reset style differ from file to file, and
-  some blocks keep dead or commented-out code.
-- **Fix:** a refactor with no change in behaviour, one module per commit:
-  - comments say what a block does and why, in a few lines; the
-    timing-closure history moves to `rtl/README.md` (Timing) or git history;
-  - one style for names, resets, `always_ff` / `always_comb` and module
-    headers, written down in `rtl/README.md`;
-  - long processes split into named pieces; magic numbers become parameters;
-    dead code removed, including the unused signals the linter lists
-    (`vivado/README.md`, section 4), and the signed cast in
-    `portfolio_state.sv` made explicit;
-  - the same pass over the testbenches: shared tasks in `ct_tb_pkg.sv`, one
-    layout for checks and summaries.
-  Keep every `max_fanout` attribute and register stage: they are there for
-  timing, even where the comment explaining them goes.
-- **Check:** `python sim/run_tb.py` passes with identical check counts before
-  and after each commit, and a build still meets timing.
-- **Owner:** HW.
-
 ## HW ↔ SW
 
-### 10. Symbol identity
+### 9. Symbol identity
 - **Problem:** the SW sends every message with Stock Locate 1, so only the MSFT
   book is used and the pair strategy (assets 0/1) never sees asset 0. The
   market-data CSV has no symbol column.
@@ -224,21 +199,21 @@ These look like bugs but are **by design**:
 - **Check:** `replay` and `board_mirror` run with real symbols.
 - **Owner:** SW pipeline + HW.
 
-### 11. Price range
+### 10. Price range
 - **Problem:** prices travel as uint32 × 10⁴, so the maximum is $429,496. The
   data peaks at $301,000; a higher price wraps silently.
 - **Fix:** bound the feed, or change the scale (`PRICE_W` is shared by every block).
 - **Check:** the SW rejects or clamps out-of-range prices.
 - **Owner:** both.
 
-### 12. Latency trailer is ignored
+### 11. Latency trailer is ignored
 - **Problem:** every board order carries 2 bytes of latency after the OUCH
   message (FS-12); the SW decodes the 47-byte message and drops them.
 - **Fix:** read the trailer in `OnlineSimulation` and show it in the UI.
 - **Check:** the UI shows per-order board latency.
 - **Owner:** SW.
 
-### 13. Order acknowledgements
+### 12. Order acknowledgements
 - **Problem:** the SW sends a reply for every order; the board drops it at its
   port filter. Nothing reconciles `UserRefNum`.
 - **Fix:** decide whether acks are in scope; the RTL side is item 8.
@@ -247,7 +222,7 @@ These look like bugs but are **by design**:
 
 ## Software
 
-### 14. Online mode on native Windows
+### 13. Online mode on native Windows
 - **Problem:** the `pymodule` Windows build excludes `online_simulation.cpp`
   (`CT_NO_ONLINE_SIM`), so Windows users need WSL2. `socket_compat.h` now wraps
   Winsock, so the exclusion may no longer be needed.
@@ -255,7 +230,7 @@ These look like bugs but are **by design**:
 - **Check:** `make pymodule` with online support builds and runs on Windows.
 - **Owner:** SW.
 
-### 15. Compile API is synthesis-only
+### 14. Compile API is synthesis-only
 - **Problem:** `sw/service/src/compile_manager.py` /
   `vivado/scripts/compile_alpha_engine.tcl` do out-of-context synthesis and a
   report only: no full bitstream, partial reconfiguration or JTAG flash.
@@ -263,7 +238,7 @@ These look like bugs but are **by design**:
 - **Check:** a student strategy reaches the board from the UI.
 - **Owner:** SW.
 
-### 16. Database tables not populated
+### 15. Database tables not populated
 - **Problem:** `book_snapshots`, `orders` and `order_events` in
   `sw/service/src/db.py` stay empty: `engine_sim.SimulationResult` doesn't expose
   book depth or order lifecycle events. `db.py` also opens a connection per
@@ -273,21 +248,21 @@ These look like bugs but are **by design**:
 - **Check:** a run fills all six tables.
 - **Owner:** SW.
 
-### 17. UI: depth ladder and order blotter
+### 16. UI: depth ladder and order blotter
 - **Problem:** the L2/L3 ladder (FS-18) and an order-lifecycle blotter aren't built.
 - **Fix:** sync with Nikola before starting.
 - **Check:** both show live data in an online run.
 - **Owner:** Nikola.
 
-### 18. `DatabaseL1Reader` is a stub
+### 17. `DatabaseL1Reader` is a stub
 - **Problem:** `read_ticks` in `cmd_L1_to_L3.py` is `pass`; only `CSVL1Reader` is used.
-- **Fix:** implement it or delete it (tied to item 10 if the pipeline is reworked).
+- **Fix:** implement it or delete it (tied to item 9 if the pipeline is reworked).
 - **Check:** no stub left.
 - **Owner:** SW.
 
 ## Process
 
-### 19. Most Python code has no tests
+### 18. Most Python code has no tests
 - **Problem:** only the bindings are tested (`sw/service/tests/test_bindings.py`,
   in software CI). `routes.py`, `db.py`, `compile_manager.py`,
   `stream_manager.py` and `sw/data_pipeline` have none.
@@ -295,12 +270,12 @@ These look like bugs but are **by design**:
 - **Check:** software CI runs them.
 - **Owner:** SW.
 
-### 20. Requirements table and release checklist
+### 19. Requirements table and release checklist
 - **Problem:** the design report's requirements (FS-1 to FS-23) appear only
   in scattered comments; 9 of them are cited nowhere in the repo. Nothing
   says which test proves which requirement, or what "ready to release"
   means.
-- **Fix:** a table in `sim/README.md`: requirement, the bench check that
+- **Fix:** a table in `verif/README.md`: requirement, the bench check that
   proves it, or "board only" / "not built". Under it a short release
   checklist: regression green, 20 random seeds, coverage reviewed, timing
   met, no new warnings (item 2), mutants caught (item 3).

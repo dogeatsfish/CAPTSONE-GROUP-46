@@ -22,9 +22,9 @@ set REPO [file normalize [file join [file dirname [info script]] .. ..]]
 # ("UW Programming") and read_verilog splits a path with a space into two files.
 cd $REPO
 
-# Same file list as the build: sim/filelists/synth.f, paths relative to the repo.
+# Same file list as the build: verif/filelists/synth.f, paths relative to the repo.
 set files {}
-set fh [open sim/filelists/synth.f r]
+set fh [open verif/filelists/synth.f r]
 foreach line [split [read $fh] "\n"] {
     set f [string trim $line]
     if {$f eq "" || [string index $f 0] eq "#"} { continue }

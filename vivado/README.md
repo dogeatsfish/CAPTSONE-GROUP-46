@@ -1,14 +1,14 @@
 # Building the Bitstream
 
 Synthesis → implementation → bitstream for `commontrader_top` on the AX7A200B.
-Simulation (including the Vivado GUI flow) is in [`../sim/README.md`](../sim/README.md).
+Simulation (including the Vivado GUI flow) is in [`../verif/README.md`](../verif/README.md).
 
 ```
 constraints/commontrader_pins.xdc      pin locations, I/O standards
 constraints/commontrader_timing.xdc    clocks, clock-domain crossings, RGMII pin timing, CDC waivers
 scripts/create_sim_sets.tcl            GUI simulation helpers, sourced in the open project
 scripts/run_bench.tcl                  (create_sim_sets.tcl deletes and recreates every
-                                       sim_<bench> set from sim/filelists/; re-run it when a
+                                       sim_<bench> set from verif/filelists/; re-run it when a
                                        testbench file is added)
 scripts/compile_alpha_engine.tcl       out-of-context alpha engine build (Compile API)
 scripts/run_lint.py                    RTL linter on the synthesis sources (section 4):
@@ -104,18 +104,17 @@ The same command works in Git Bash, PowerShell, cmd, Linux and WSL (`python3`
 where `python` is not found), from the repo root. It finds Vivado (on `PATH`,
 in `XILINX_VIVADO`, or in the usual install folders), takes about 2 minutes
 and prints the linter's summary table. The full report is at the end of
-`vivado/lint.log`. Run of 2026-12-09: 19
+`vivado/lint.log`. Run of 2026-12-13, after the readability pass: 10
 messages, none a bug. Every one is listed here; a message not in the table
 is new.
 
 | Rule | Where | Why it is accepted |
 |---|---|---|
-| ASSIGN-2 (critical) x6 | `portfolio_state.sv` 141, 165: realized profit | `avg_entry_price` is unsigned, so the expression is unsigned, but it is computed at the 64-bit width of `realized_pnl` and `closed_qty` is never negative there, so the result is right. Make the cast explicit (TODO "RTL and testbench readability") |
-| ASSIGN-1 | `outbound_tx_generator.sv` 183, 185: IP checksum folds | the operands' real ranges fit (at most 65,538, then at most 65,535) |
-| ASSIGN-1 | `pre_trade_risk_gateway.sv` 230: token bucket | real range -1 to 27, sized on purpose (comment there) |
-| ASSIGN-1 | `pre_trade_risk_gateway.sv` 386: token refunds | at most 10, fits 4 bits |
-| ASSIGN-1 | `alpha_engine_core.sv` 308: EMA delta plus inventory | prices are below 2^32, so the delta is below 2^32 in size and the inventory below 2^31: the sum fits 34 signed bits |
-| ASSIGN-10 | `alpha_engine_core.sv` 77: `depth_rd_data` unread | port for student engines; the default engine doesn't use depth |
+| ASSIGN-1 | `outbound_tx_generator.sv`, IP checksum folds (`ip_csum_fold1_q`, `ip_csum_pre_q`) | the operands' real ranges fit (at most 65,538, then at most 65,535) |
+| ASSIGN-1 | `pre_trade_risk_gateway.sv`, token bucket (the signed sum into the next bucket) | real range -1 to 27, sized on purpose (comment there) |
+| ASSIGN-1 | `pre_trade_risk_gateway.sv`, token refunds (`refund_q`) | at most 10, fits 4 bits |
+| ASSIGN-1 | `alpha_engine_core.sv`, EMA delta plus inventory (`s1_ema_delta_raw`) | prices are below 2^32, so the delta is below 2^32 in size and the inventory below 2^31: the sum fits 34 signed bits |
+| ASSIGN-10 | `alpha_engine_core.sv`: `depth_rd_data` unread | port for student engines; the default engine doesn't use depth |
 | ASSIGN-6 | `commontrader_top.sv`: `reduce_miss_count`, `ts_wrapped` | status for a logic analyser and the future register file (TODO "PCIe register file and OUCH ingress") |
 | ASSIGN-6 | `commontrader_top.sv`: `rx_fifo_wr_ready` | the RX MAC can't pause the PHY, so it never looks at the FIFO's ready |
-| ASSIGN-6, ASSIGN-5 | `r_valid` (top), `product[3]` (gateway), `p_trade` fields (portfolio), `clkout0` (`clk_rst_gen.sv` 240) | unused leftovers; remove in TODO "RTL and testbench readability" |
+| ASSIGN-6 | `portfolio_state.sv`: `trade_in[timestamp]` | the portfolio does not use the trade's timestamp; the field stays in the shared trade struct |

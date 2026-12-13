@@ -21,21 +21,21 @@ orders back. Students write the strategy (`rtl/alpha_engine/`).
 | Path | Contents |
 |---|---|
 | `rtl/` | SystemVerilog design, one folder per block; [`rtl/README.md`](rtl/README.md): how it works, wire format, timing |
-| `tb/` | testbenches, plus `tb/sva/` (assertions) and `tb/common/` (shared test code) |
-| `sim/` | scripts that run the testbenches ([`sim/README.md`](sim/README.md)) |
+| `verif/` | testbenches and the scripts that run them ([`verif/README.md`](verif/README.md)): `verif/tb/` (benches), `verif/tb/sva/` (assertions), `verif/tb/common/` (shared test code) |
 | `vivado/` | constraints and the bitstream build ([`vivado/README.md`](vivado/README.md)) |
 | `setup/` | network setup scripts; [`setup/README.md`](setup/README.md): running on the board |
 | `sw/` | market simulation, matching engine, FastAPI backend, React UI ([`sw/docs/`](sw/docs/README.md)) |
 | `TODO.md` | known problems and planned work |
+| `VERILOG_STYLE.md` | how RTL and testbench SystemVerilog is written |
 
 ## Quick start
 
 **Simulate the hardware** (there is no RTL CI, so run this before pushing RTL
 changes; any terminal, Vivado 2025.2 installed; `--sim verilator` is the fast
-second simulator, see [`sim/README.md`](sim/README.md)):
+second simulator, see [`verif/README.md`](verif/README.md)):
 
 ```bash
-python sim/run_tb.py
+python verif/run_tb.py
 ```
 
 **Build the bitstream:** [`vivado/README.md`](vivado/README.md).

@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 """Run the testbenches on Vivado xsim or on Verilator.
 
-    python sim/run_tb.py                          all benches, xsim, summary table
-    python sim/run_tb.py --sim verilator          same on Verilator
-    python sim/run_tb.py parser order_book        only these benches
-    python sim/run_tb.py --quick -j 2 +SEED=42    skip slow benches; 2 at once;
+    python verif/run_tb.py                          all benches, xsim, summary table
+    python verif/run_tb.py --sim verilator          same on Verilator
+    python verif/run_tb.py parser order_book        only these benches
+    python verif/run_tb.py --quick -j 2 +SEED=42    skip slow benches; 2 at once;
                                                   a +plusarg goes to every bench
-    python sim/run_tb.py -q                       no failure excerpts
-    python sim/run_tb.py parser -v                also stream the simulator output
-    python sim/run_tb.py parser --gui             xsim waveform window (xsim only)
-    python sim/run_tb.py --synth integration      xsim with the real Xilinx primitives
-    python sim/run_tb.py --seeds 1 20             seed sweep of the random benches
-    python sim/run_tb.py --clean                  delete sim/build
-    python sim/run_tb.py --list                   bench names
+    python verif/run_tb.py -q                       no failure excerpts
+    python verif/run_tb.py parser -v                also stream the simulator output
+    python verif/run_tb.py parser --gui             xsim waveform window (xsim only)
+    python verif/run_tb.py --synth integration      xsim with the real Xilinx primitives
+    python verif/run_tb.py --seeds 1 20             seed sweep of the random benches
+    python verif/run_tb.py --clean                  delete verif/build
+    python verif/run_tb.py --list                   bench names
 
 The same command works in Git Bash, PowerShell, cmd, Linux and WSL, from any
 folder (use python3 where python is not found).
 
-Everything generated goes under sim/build/ (gitignored):
+Everything generated goes under verif/build/ (gitignored):
     xsim/<bench>/            xsim work dir (one fresh dir per run)
     verilator/<bench>/       Verilator work dir (obj/ inside is kept, so a rerun
                              without source changes only relinks)
@@ -27,7 +27,7 @@ Everything generated goes under sim/build/ (gitignored):
     crv/<sim>/<bench>/       seed-sweep work dirs
 
 The benches, their top modules and the slow/random ones are listed in
-sim/benches.sh; their source lists are in sim/filelists/<bench>.f.
+verif/benches.sh; their source lists are in verif/filelists/<bench>.f.
 
 A bench passes when it prints "<name> : N checks, M failures" with M = 0 and the
 log has no "[SVA-FAIL]" and no "Assertion failed" line. No summary line is a
@@ -52,7 +52,7 @@ from concurrent.futures import ThreadPoolExecutor
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 IS_WIN = os.name == "nt"
 
-BUILD = "sim/build"
+BUILD = "verif/build"
 MAX_JOBS = 4
 MIN_VERILATOR = (5, 54)          # Verilator 5.054
 
@@ -99,18 +99,18 @@ def say(text=""):
 
 
 #------------------------------------------------------------------------------
-# Manifest (sim/benches.sh, also read by vivado/scripts/create_sim_sets.tcl)
+# Manifest (verif/benches.sh, also read by vivado/scripts/create_sim_sets.tcl)
 #------------------------------------------------------------------------------
 
 def read_manifest():
-    path = os.path.join(REPO, "sim", "benches.sh")
+    path = os.path.join(REPO, "verif", "benches.sh")
     with open(path, encoding="utf-8", errors="replace") as f:
         text = re.sub(r"#[^\n]*", "", f.read())          # drop comments
 
     def block(name):
         m = re.search(name + r"=\(([^)]*)\)", text)
         if not m:
-            sys.exit("sim/benches.sh: no %s=( ... ) block found" % name)
+            sys.exit("verif/benches.sh: no %s=( ... ) block found" % name)
         return m.group(1)
 
     top = dict(re.findall(r'\[(\w+)\]\s*=\s*"([^"]+)"', block("BENCH_TOP")))
@@ -121,12 +121,12 @@ def read_manifest():
 
 
 #------------------------------------------------------------------------------
-# Work dirs and the "sim" link inside them
+# Work dirs and the "verif" link inside them
 #------------------------------------------------------------------------------
-# Testbenches open files like "sim/board_mirror/frames.hex" relative to the
+# Testbenches open files like "verif/board_mirror/frames.hex" relative to the
 # simulator's cwd, but the simulators must run inside their own work dir (see the
-# xsim notes below). So each work dir holds a link "sim" to the real sim/.
-# Deleting a work dir must never follow that link and delete the real sim/.
+# xsim notes below). So each work dir holds a link "verif" to the real verif/.
+# Deleting a work dir must never follow that link and delete the real verif/.
 
 def remove_link(link):
     """Remove the link (junction or symlink) itself, never what it points to.
@@ -158,10 +158,10 @@ def _force_remove(func, path, exc_info):
 
 
 def remove_workdir(path):
-    """Delete a work dir: first its "sim" link, then the folder."""
+    """Delete a work dir: first its "verif" link, then the folder."""
     if not os.path.lexists(path):
         return
-    remove_link(os.path.join(path, "sim"))
+    remove_link(os.path.join(path, "verif"))
     for attempt in range(5):             # WSL can hold a folder for a moment
         try:
             shutil.rmtree(path, onerror=_force_remove)
@@ -173,8 +173,8 @@ def remove_workdir(path):
 
 
 def make_sim_link(workdir, target):
-    """Create workdir/sim pointing at the real sim/ folder."""
-    link = os.path.join(workdir, "sim")
+    """Create workdir/sim pointing at the real verif/ folder."""
+    link = os.path.join(workdir, "verif")
     if IS_WIN:
         # NTFS junction: needs no special privilege (a symlink would).
         try:
@@ -197,14 +197,14 @@ def link_is_good(link, target):
 def fresh_workdir(path):
     remove_workdir(path)
     os.makedirs(path)
-    make_sim_link(path, os.path.join(REPO, "sim"))
+    make_sim_link(path, os.path.join(REPO, "verif"))
 
 
 def keep_workdir(path):
     """Work dir that is reused between runs (Verilator, keeps obj/)."""
     os.makedirs(path, exist_ok=True)
-    link = os.path.join(path, "sim")
-    target = os.path.join(REPO, "sim")
+    link = os.path.join(path, "verif")
+    target = os.path.join(REPO, "verif")
     if os.path.lexists(link) and not link_is_good(link, target):
         remove_link(link)
     if not os.path.lexists(link):
@@ -212,17 +212,17 @@ def keep_workdir(path):
 
 
 def clean_build():
-    build = os.path.join(REPO, "sim", "build")
+    build = os.path.join(REPO, "verif", "build")
     if not os.path.lexists(build):
-        print("sim/build does not exist, nothing to clean")
+        print("verif/build does not exist, nothing to clean")
         return
-    # Every work dir loses its "sim" link first.
+    # Every work dir loses its "verif" link first.
     for pattern in ("xsim/*", "verilator/*", "crv/*/*"):
         for wd in glob.glob(os.path.join(build, *pattern.split("/"))):
             if os.path.isdir(wd):
                 remove_workdir(wd)
     shutil.rmtree(build, onerror=_force_remove)
-    print("removed sim/build")
+    print("removed verif/build")
     if not IS_WIN:
         cache = os.path.expanduser("~/.cache/commontrader-verilator")
         if os.path.isdir(cache):
@@ -294,7 +294,7 @@ def find_xilinx_tool(name):
 
 
 def read_filelist(bench):
-    path = os.path.join(REPO, "sim", "filelists", bench + ".f")
+    path = os.path.join(REPO, "verif", "filelists", bench + ".f")
     with open(path, encoding="utf-8", errors="replace") as f:
         return [ln.strip() for ln in f]
 
@@ -343,7 +343,7 @@ def read_text(path):
 
 
 def log_path(sim, bench):
-    return os.path.join(REPO, "sim", "build", "logs", sim, bench + ".log")
+    return os.path.join(REPO, "verif", "build", "logs", sim, bench + ".log")
 
 
 #------------------------------------------------------------------------------
@@ -404,7 +404,7 @@ def verilator_objdir(bench):
     # object files go to the Linux home instead.
     if re.match(r"^/mnt/[a-z]/", REPO):
         return os.path.expanduser("~/.cache/commontrader-verilator/" + bench)
-    return "sim/build/verilator/%s/obj" % bench
+    return "verif/build/verilator/%s/obj" % bench
 
 
 def verilator_build(vexe, bench, top, cc_jobs, logf, verbose=False, tag=""):
@@ -442,7 +442,7 @@ def verilator_run_cmd(exe, bench, plusargs):
 #     runs inside its own fresh work dir.
 #   * xelab takes the top as a positional argument; there is no -top flag.
 #   * "xsim --xsimdir" is ignored too, so xsim also runs inside the work dir.
-#     Testbenches open "sim/..." paths, hence the "sim" link in the work dir.
+#     Testbenches open "verif/..." paths, hence the "verif" link in the work dir.
 
 class Xsim:
     def __init__(self, synth):
@@ -524,10 +524,10 @@ def run_bench(name, ctx):
     try:
         with open(logp, "w", encoding="utf-8") as logf:
             if name == "replay":
-                os.makedirs(os.path.join(REPO, "sim", "build", "replay"), exist_ok=True)
+                os.makedirs(os.path.join(REPO, "verif", "build", "replay"), exist_ok=True)
                 p = subprocess.run(
-                    [sys.executable, "sim/csv_to_itch.py", "--events", "400",
-                     "--out", "sim/build/replay/replay"], cwd=REPO,
+                    [sys.executable, "verif/csv_to_itch.py", "--events", "400",
+                     "--out", "verif/build/replay/replay"], cwd=REPO,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     universal_newlines=True, encoding="utf-8", errors="replace")
                 pre = p.stdout.rstrip("\n")
@@ -557,7 +557,7 @@ def run_bench(name, ctx):
 def bench_xsim(name, ctx, logf, tag):
     """Returns None on a build failure, else the xsim exit code."""
     top = ctx.top[name]
-    wd = os.path.join(REPO, "sim", "build", "xsim", name)
+    wd = os.path.join(REPO, "verif", "build", "xsim", name)
     fresh_workdir(wd)
     x = ctx.xsim
     if x.compile(name, top, wd, logf, ctx.verbose, tag):
@@ -568,7 +568,7 @@ def bench_xsim(name, ctx, logf, tag):
 
 def bench_verilator(name, ctx, logf, tag):
     top = ctx.top[name]
-    wd = os.path.join(REPO, "sim", "build", "verilator", name)
+    wd = os.path.join(REPO, "verif", "build", "verilator", name)
     keep_workdir(wd)
     rc, exe = verilator_build(ctx.vexe, name, top, ctx.cc_jobs, logf, ctx.verbose, tag)
     if rc:
@@ -631,7 +631,7 @@ def make_ctx(args, top, crv):
         ctx.vexe = find_verilator()
         if not ctx.vexe:
             sys.exit("error: Verilator %d.%03d or newer not found (env VERILATOR, PATH, "
-                     "~/verilator-*/bin). See sim/README.md." % MIN_VERILATOR)
+                     "~/verilator-*/bin). See verif/README.md." % MIN_VERILATOR)
     return ctx
 
 
@@ -703,7 +703,7 @@ def regression(args, top, order, slow, crv):
     quick = ""
     if skipped:
         quick = "  -- QUICK RUN, NOT A FULL REGRESSION: skipped " + " ".join(skipped)
-    logdir = "sim/build/logs/%s/" % args.sim
+    logdir = "verif/build/logs/%s/" % args.sim
     say()
     if not failed:
         say("REGRESSION PASSED  (%d checks across %d benches, %s)%s"
@@ -760,8 +760,8 @@ def run_seeds(args, top, crv):
             say(warn)
     for b in benches:
         t = top[b]
-        wd = os.path.join(REPO, "sim", "build", "crv", args.sim, b)
-        wd_show = "sim/build/crv/%s/%s" % (args.sim, b)
+        wd = os.path.join(REPO, "verif", "build", "crv", args.sim, b)
+        wd_show = "verif/build/crv/%s/%s" % (args.sim, b)
         fresh_workdir(wd)
         say(">>> building %s (%s) ..." % (b, t))
         exe = None
@@ -817,7 +817,7 @@ def run_seeds(args, top, crv):
     say()
     say("================= CRV REGRESSION SUMMARY =================")
     say("seeds %d..%d  benches: %s  (%d runs, %s)" % (lo, hi, " ".join(benches), runs, args.sim))
-    where = "logs in sim/build/crv/%s/<bench>/run_seed<N>.log" % args.sim
+    where = "logs in verif/build/crv/%s/<bench>/run_seed<N>.log" % args.sim
     if not fails_list:
         say("ALL PASSED")
         say(where)
@@ -880,19 +880,19 @@ def wsl_cmd(distro, script_args):
     cmd = ["wsl.exe"]
     if distro:
         cmd += ["-d", distro]
-    return cmd + ["--cd", REPO, "--exec", "python3", "sim/run_tb.py"] + script_args
+    return cmd + ["--cd", REPO, "--exec", "python3", "verif/run_tb.py"] + script_args
 
 
 def run_in_wsl(argv):
     if not shutil.which("wsl.exe"):
-        sys.exit("error: Verilator runs inside WSL and wsl.exe was not found. See sim/README.md.")
+        sys.exit("error: Verilator runs inside WSL and wsl.exe was not found. See verif/README.md.")
     forced = os.environ.get("WSL_DISTRO")
     if forced:
         distro = forced
     else:
         # Probing a distro takes several seconds, so the one that worked last
-        # time is remembered in sim/build and tried first.
-        memo = os.path.join(REPO, "sim", "build", "wsl_distro.txt")
+        # time is remembered in verif/build and tried first.
+        memo = os.path.join(REPO, "verif", "build", "wsl_distro.txt")
         names = wsl_distros()
         if os.path.isfile(memo):
             last = read_text(memo).strip()
@@ -912,7 +912,7 @@ def run_in_wsl(argv):
                 f.write(distro + "\n")
         if not distro:
             sys.exit("error: no WSL distro has Verilator %d.%03d or newer with python3. "
-                     "How to install it: sim/README.md. (env WSL_DISTRO picks a distro.)"
+                     "How to install it: verif/README.md. (env WSL_DISTRO picks a distro.)"
                      % MIN_VERILATOR)
     print("verilator: re-running inside WSL distro " + distro)
     sys.stdout.flush()
@@ -956,10 +956,10 @@ def parse_args(argv):
                     help="xsim with the real Xilinx primitives (env SYNTH=1 too)")
     ap.add_argument("--seeds", nargs=2, type=int, metavar=("LO", "HI"),
                     help="seed sweep of the random benches")
-    ap.add_argument("--clean", action="store_true", help="delete sim/build")
+    ap.add_argument("--clean", action="store_true", help="delete verif/build")
     ap.add_argument("--all", action="store_true",
                     help="with --clean: accepted, changes nothing (the replay data "
-                         "is inside sim/build too)")
+                         "is inside verif/build too)")
     ap.add_argument("--list", action="store_true", help="print the bench names")
     ap.add_argument("--probe", choices=["verilator"], help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
@@ -1038,7 +1038,7 @@ def run_gui(args, top):
     """xsim waveform window, paused at time 0."""
     name = args.benches[0]
     x = Xsim(args.synth)
-    wd = os.path.join(REPO, "sim", "build", "xsim", name)
+    wd = os.path.join(REPO, "verif", "build", "xsim", name)
     fresh_workdir(wd)
     with open(os.devnull, "w") as dn:
         rc = x.compile(name, top[name], wd, dn, True, "", debug=True)

@@ -1,4 +1,4 @@
-generator       : sim/tools/itch_dump.cpp (sw/engine/network/src/protocol.cpp)
+generator       : verif/tools/itch_dump.cpp (sw/engine/network/src/protocol.cpp)
 source          : sw/data_pipeline/data/synthetic_mbo_stream.bin
 records         : 60 (skip 0)
   ITCH Add      : 31

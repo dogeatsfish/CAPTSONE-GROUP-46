@@ -1,19 +1,20 @@
 //==============================================================================
-// clk_rst_gen_sva  -  reset-ordering checks for clk_rst_gen (bound)
+// clk_rst_gen_sva
 //
-// The domain resets are asserted asynchronously, so these are immediate
-// assertions on the reset edges rather than clocked properties.
+// Checks that clk_rst_gen releases its resets in order and on a clock edge.
+// It is bound to every clk_rst_gen.
 //
-//   a_phy_after_core  phy_rst_n only releases while core_rst_n is released
-//   a_core_rel_sync   core_rst_n releases only on a core_clk rising edge
-//   a_phy_rel_sync    phy_rst_n releases only on an rgmii_rx_clk rising edge
+// The domain resets assert asynchronously, so the checks are immediate
+// assertions on the reset edges, not clocked properties.
+//   a_phy_after_core  phy_rst_n releases only while core_rst_n is released.
+//   a_core_rel_sync   core_rst_n releases only on a core_clk rising edge.
+//   a_phy_rel_sync    phy_rst_n releases only on an rgmii_rx_clk rising edge.
 //
-// "On a rising edge" means in the same simulation time step as the most
-// recent posedge of that clock (the release is a nonblocking update of the
-// output flop on that edge).
-//
-// See cdc_fifo_sva.sv for the [SVA-FAIL] / [SVA-COVER] conventions.
+// "On a rising edge" means in the same time step as the latest posedge of that
+// clock, because the release is a non-blocking update of the output flop.
+// See cdc_fifo_sva.sv for the [SVA-FAIL] and [SVA-COVER] conventions.
 //==============================================================================
+
 module clk_rst_gen_sva (
   input logic core_clk,
   input logic rgmii_rx_clk,
@@ -21,11 +22,19 @@ module clk_rst_gen_sva (
   input logic phy_rst_n
 );
 
-  realtime t_core_edge = -1.0, t_rx_edge = -1.0;
-  always @(posedge core_clk)     t_core_edge = $realtime;
-  always @(posedge rgmii_rx_clk) t_rx_edge   = $realtime;
+  realtime t_core_edge = -1.0;  // time of the last core_clk edge
+  realtime t_rx_edge   = -1.0;  // time of the last rgmii_rx_clk edge
 
-  int unsigned c_core_release = 0, c_phy_release = 0;
+  always @(posedge core_clk) begin
+    t_core_edge = $realtime;
+  end
+
+  always @(posedge rgmii_rx_clk) begin
+    t_rx_edge = $realtime;
+  end
+
+  int unsigned c_core_release = 0;  // cover, core_rst_n releases
+  int unsigned c_phy_release  = 0;  // cover, phy_rst_n releases
 
   always @(posedge core_rst_n) begin
     c_core_release++;

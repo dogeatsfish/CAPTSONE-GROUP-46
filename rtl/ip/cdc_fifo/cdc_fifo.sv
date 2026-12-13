@@ -1,35 +1,35 @@
 //==============================================================================
-// cdc_fifo  -  asynchronous (dual-clock) FIFO
+// cdc_fifo
 //
-// Replaces the vendor async FIFO IP originally planned for the RX and TX clock
-// domain crossings. Written from the standard Gray-pointer architecture
-// (C. Cummings, "Simulation and Synthesis Techniques for Asynchronous FIFO
-// Design", SNUG 2002) rather than copied from any third-party source, so the
-// group owns the result outright and inherits no licence obligations.
+// Asynchronous FIFO with a write clock and a read clock that need not be related.
 //
-// Why Gray-coded pointers: a binary pointer crossing a clock domain can be
-// sampled mid-transition and land on a value that was never written (multiple
-// bits changing at once). Gray code changes exactly ONE bit per increment, so a
-// metastable sample can only ever resolve to the old or the new value -- both
-// of which are safe, merely conservative (a stale pointer makes the FIFO look
-// slightly fuller/emptier than it is, never the reverse).
+// Gray pointer design (Cummings, SNUG 2002). Reading is first word fall through. When
+// rd_empty is low, rd_data shows the next word and rd_en moves to the one after.
+// wr_almost_full shows fewer than ALMOST_FULL_THRESH free entries, and is off when that is 0.
 //
-// The pointers are one bit WIDER than the address, so the extra MSB
-// distinguishes "wrapped once more" (full) from "same position" (empty).
+// The logic relies on three rules.
+//   A pointer has one extra top bit, which tells full (wrapped) from empty (same place).
+//   A pointer crosses domains only in Gray code (one bit per step), so a sample is the old or
+//   new value. A stale pointer looks fuller or emptier, never the reverse.
+//   A flag is registered, because the pointer step depends on it and a combinational flag
+//   would make a loop.
 //
-// Read is combinational (first-word fall-through): when rd_empty is low,
-// rd_data already presents the next word and rd_en simply advances. This maps
-// to distributed RAM (LUTRAM), which supports asynchronous read; do not expect
-// block RAM inference at these depths.
+// Names. wbin and rbin are the binary pointers that address the memory. wgray and rgray
+// cross through two flop stages (wq1_rgray, wq2_rgray, rq1_wgray, rq2_wgray). The timing
+// constraints find these and mem by name, so they stay. Memory is LUTRAM (combinational read).
+//
+// Clock is wr_clk for the write side and rd_clk for the read side. After a write to an empty
+// FIFO, rd_empty falls on the third rd_clk edge, or the fourth if the first stage misses the
+// change. wr_full and rd_empty come out of reset as 0 and 1.
+// See TODO.md, "250 MHz and leaner CDC FIFOs".
 //==============================================================================
 
 module cdc_fifo #(
-  parameter int DATA_W = 9,             // payload width
-  parameter int ADDR_W = 5,             // depth = 2**ADDR_W
-  parameter int ALMOST_FULL_THRESH = 0  // wr_almost_full asserts when fewer than
-                                        // THRESH entries are free (0 = never)
+  parameter int DATA_W             = 9,  // payload width
+  parameter int ADDR_W             = 5,  // depth is 2**ADDR_W
+  parameter int ALMOST_FULL_THRESH = 0   // free entries below this raise wr_almost_full
 )(
-  // --- write domain ---------------------------------------------------------
+  // Write side
   input  logic              wr_clk,
   input  logic              wr_rst_n,
   input  logic              wr_en,
@@ -37,7 +37,7 @@ module cdc_fifo #(
   output logic              wr_full,
   output logic              wr_almost_full,
 
-  // --- read domain ----------------------------------------------------------
+  // Read side
   input  logic              rd_clk,
   input  logic              rd_rst_n,
   input  logic              rd_en,
@@ -45,49 +45,51 @@ module cdc_fifo #(
   output logic              rd_empty
 );
 
-  localparam int DEPTH = 1 << ADDR_W;
+  localparam int DEPTH = 1 << ADDR_W;  // entries
 
-  // Storage. Simple dual-port: one write port (wr_clk), one async read port.
-  logic [DATA_W-1:0] mem [DEPTH];
+  logic [DATA_W-1:0] mem [DEPTH];  // one write port on wr_clk, one combinational read port
 
-  //--------------------------------------------------------------------------
-  // Pointers. *_bin drives the memory address, *_gray crosses the domain.
-  //--------------------------------------------------------------------------
-  logic [ADDR_W:0] wbin, wgray, wbin_nxt, wgray_nxt;
-  logic [ADDR_W:0] rbin, rgray, rbin_nxt, rgray_nxt;
+  // Write pointer, in binary and in Gray code, and the values they load next
+  logic [ADDR_W:0] wbin;
+  logic [ADDR_W:0] wgray;
+  logic [ADDR_W:0] wbin_d;
+  logic [ADDR_W:0] wgray_d;
 
-  // Synchronisers (2 flops each direction)
-  logic [ADDR_W:0] wq1_rgray, wq2_rgray;   // read pointer seen by write domain
-  logic [ADDR_W:0] rq1_wgray, rq2_wgray;   // write pointer seen by read domain
+  // Read pointer, in binary and in Gray code, and the values they load next
+  logic [ADDR_W:0] rbin;
+  logic [ADDR_W:0] rgray;
+  logic [ADDR_W:0] rbin_d;
+  logic [ADDR_W:0] rgray_d;
 
-  // Flag values are combinational, but the FLAGS THEMSELVES are registered.
-  // This is not cosmetic: the pointer increment is gated by the flag, so a
-  // purely combinational flag would close the loop
-  // full -> bin_nxt -> gray_nxt -> full. Registering breaks it, and costs
-  // nothing in correctness because both flags are conservative by construction.
-  logic wr_full_val, rd_empty_val;
+  // Read pointer seen by the write side, two flops so a metastable sample settles
+  logic [ADDR_W:0] wq1_rgray;  // first stage
+  logic [ADDR_W:0] wq2_rgray;  // second stage
 
-  //--------------------------------------------------------------------------
-  // Write domain
-  //--------------------------------------------------------------------------
-  assign wbin_nxt  = wbin + {{ADDR_W{1'b0}}, (wr_en & ~wr_full)};
-  assign wgray_nxt = (wbin_nxt >> 1) ^ wbin_nxt;
+  // Write pointer seen by the read side, two flops so a metastable sample settles
+  logic [ADDR_W:0] rq1_wgray;  // first stage
+  logic [ADDR_W:0] rq2_wgray;  // second stage
+
+  // Write side. The pointer steps on each accepted write.
+  assign wbin_d  = wbin + {{ADDR_W{1'b0}}, (wr_en & ~wr_full)};
+  assign wgray_d = (wbin_d >> 1) ^ wbin_d;  // binary to Gray
 
   always_ff @(posedge wr_clk or negedge wr_rst_n) begin
     if (!wr_rst_n) begin
       wbin  <= '0;
       wgray <= '0;
     end else begin
-      wbin  <= wbin_nxt;
-      wgray <= wgray_nxt;
+      wbin  <= wbin_d;
+      wgray <= wgray_d;
     end
   end
 
   always_ff @(posedge wr_clk) begin
-    if (wr_en && !wr_full) mem[wbin[ADDR_W-1:0]] <= wr_data;
+    if (wr_en && !wr_full) begin
+      mem[wbin[ADDR_W-1:0]] <= wr_data;
+    end
   end
 
-  // Sync the read pointer into the write domain.
+  // Read pointer into the write side
   always_ff @(posedge wr_clk or negedge wr_rst_n) begin
     if (!wr_rst_n) begin
       wq1_rgray <= '0;
@@ -98,63 +100,55 @@ module cdc_fifo #(
     end
   end
 
-  // Full: pointers at the same address but the wrap bit differs. In Gray code
-  // that means the top two bits are inverted and the rest match.
-  assign wr_full_val = (wgray_nxt == {~wq2_rgray[ADDR_W:ADDR_W-1],
-                                       wq2_rgray[ADDR_W-2:0]});
+  // Full when the pointers match except the wrap bit. In Gray code the top two bits are inverted.
+  logic wr_full_d;
+  assign wr_full_d = (wgray_d == {~wq2_rgray[ADDR_W:ADDR_W-1], wq2_rgray[ADDR_W-2:0]});
 
   always_ff @(posedge wr_clk or negedge wr_rst_n) begin
-    if (!wr_rst_n) wr_full <= 1'b0;
-    else           wr_full <= wr_full_val;
+    if (!wr_rst_n) begin
+      wr_full <= 1'b0;
+    end else begin
+      wr_full <= wr_full_d;
+    end
   end
 
-  //--------------------------------------------------------------------------
-  // Programmable almost-full (write domain).
-  //
-  // Asserts when fewer than ALMOST_FULL_THRESH entries are free -- i.e. the FIFO
-  // can no longer promise room for another THRESH writes. The TX Generator uses
-  // this (threshold = one full outbound frame) to hold off starting a packet it
-  // could not fit, which keeps the crossing lossless. Default 0 -> never asserts.
-  //
-  // Occupancy needs the read pointer as BINARY in the write domain, so the
-  // synchronised Gray read pointer is converted back. That pointer lags the true
-  // one by up to two cycles, so occupancy is OVER-estimated and the flag is
-  // conservative (asserts early), never optimistic -- exactly the safe direction.
-  // Registered like wr_full, for the same timing reasons; it does not gate the
-  // write pointer, so there is no combinational loop to worry about.
-  //--------------------------------------------------------------------------
+  // Almost full. The read pointer, turned back to binary, is up to two cycles old, so the
+  // used count is high and the flag rises early, which is safe.
   function automatic logic [ADDR_W:0] gray2bin(input logic [ADDR_W:0] g);
     logic [ADDR_W:0] b;
     b[ADDR_W] = g[ADDR_W];
-    for (int i = ADDR_W - 1; i >= 0; i--) b[i] = b[i+1] ^ g[i];
+    for (int bit_idx = ADDR_W - 1; bit_idx >= 0; bit_idx--) begin
+      b[bit_idx] = b[bit_idx+1] ^ g[bit_idx];
+    end
     return b;
   endfunction
 
-  logic [ADDR_W:0] wr_occ;      // 0..DEPTH, wrap-safe unsigned subtraction
-  assign wr_occ = wbin - gray2bin(wq2_rgray);
+  logic [ADDR_W:0] wr_occupancy;  // used entries, 0 to DEPTH, the subtraction wraps safely
+  assign wr_occupancy = wbin - gray2bin(wq2_rgray);
 
   always_ff @(posedge wr_clk or negedge wr_rst_n) begin
-    if (!wr_rst_n) wr_almost_full <= 1'b0;
-    else           wr_almost_full <= (wr_occ > (ADDR_W+1)'(DEPTH - ALMOST_FULL_THRESH));
+    if (!wr_rst_n) begin
+      wr_almost_full <= 1'b0;
+    end else begin
+      wr_almost_full <= (wr_occupancy > (ADDR_W+1)'(DEPTH - ALMOST_FULL_THRESH));
+    end
   end
 
-  //--------------------------------------------------------------------------
-  // Read domain
-  //--------------------------------------------------------------------------
-  assign rbin_nxt  = rbin + {{ADDR_W{1'b0}}, (rd_en & ~rd_empty)};
-  assign rgray_nxt = (rbin_nxt >> 1) ^ rbin_nxt;
+  // Read side. The pointer steps on each accepted read.
+  assign rbin_d  = rbin + {{ADDR_W{1'b0}}, (rd_en & ~rd_empty)};
+  assign rgray_d = (rbin_d >> 1) ^ rbin_d;  // binary to Gray
 
   always_ff @(posedge rd_clk or negedge rd_rst_n) begin
     if (!rd_rst_n) begin
       rbin  <= '0;
       rgray <= '0;
     end else begin
-      rbin  <= rbin_nxt;
-      rgray <= rgray_nxt;
+      rbin  <= rbin_d;
+      rgray <= rgray_d;
     end
   end
 
-  // Sync the write pointer into the read domain.
+  // Write pointer into the read side
   always_ff @(posedge rd_clk or negedge rd_rst_n) begin
     if (!rd_rst_n) begin
       rq1_wgray <= '0;
@@ -165,17 +159,20 @@ module cdc_fifo #(
     end
   end
 
-  // Empty: read pointer has caught the (synchronised) write pointer exactly.
-  // Resets ASSERTED -- a FIFO comes out of reset empty, and releasing reset
-  // with empty low would hand the reader a garbage word.
-  assign rd_empty_val = (rgray_nxt == rq2_wgray);
+  // Empty when the read pointer has caught the write pointer.
+  // Reset sets it so the reader never sees a word before the first write.
+  logic rd_empty_d;
+  assign rd_empty_d = (rgray_d == rq2_wgray);
 
   always_ff @(posedge rd_clk or negedge rd_rst_n) begin
-    if (!rd_rst_n) rd_empty <= 1'b1;
-    else           rd_empty <= rd_empty_val;
+    if (!rd_rst_n) begin
+      rd_empty <= 1'b1;
+    end else begin
+      rd_empty <= rd_empty_d;
+    end
   end
 
-  // First-word fall-through read.
+  // Outputs
   assign rd_data = mem[rbin[ADDR_W-1:0]];
 
 endmodule

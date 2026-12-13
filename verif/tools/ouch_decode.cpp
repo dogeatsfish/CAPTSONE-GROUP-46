@@ -3,10 +3,10 @@
 //
 //   ouch_decode <capture.txt>
 //
-// Reads the capture written by tb/top/commontrader_board_mirror_tb.sv (one
+// Reads the capture written by verif/tb/top/commontrader_board_mirror_tb.sv (one
 // frame per line: "<last ITCH frame index> <hex bytes from preamble to FCS>",
 // '#' lines are comments) and prints one line per OUCH order in the format of
-// sim/board_mirror/golden.txt.
+// verif/board_mirror/golden.txt.
 //
 // The OUCH bytes are decoded by the software's own code,
 // sw/engine/network/src/protocol.cpp (compiled in read-only), following

@@ -1,15 +1,17 @@
 //==============================================================================
-// rgmii_tx_monitor  -  captures every frame leaving the RGMII TX pins
+// rgmii_tx_monitor
 //
-// RGMII is DDR: the low nibble is on the bus while the clock is high, the high
-// nibble while it is low, and the bus changes on both edges. There is no quiet
-// edge to sample on, so this samples 2 ns into each phase (mid-phase at
-// 125 MHz). `clk` is the clock the DUT's TX path runs on (rgmii_rx_clk in the
-// system benches).
+// Captures every frame that leaves the RGMII TX pins.
 //
-// Each frame (preamble and SFD included, as the pins carry it) is pushed into
-// `frames` when TX_CTL drops. The test process pops and checks them, so this
-// module only ever writes. `n_frames` counts every frame seen.
+// RGMII is DDR. The low nibble is on the bus while the clock is high and the high
+// nibble while it is low, so the bus changes on both edges. There is no quiet edge
+// to sample on, so the monitor samples 2 ns into each phase, the middle of a phase
+// at 125 MHz. clk is the clock the DUT's TX path runs on (rgmii_rx_clk in the
+// full-chip benches).
+//
+// A frame, with preamble and SFD as the pins carry it, is pushed into frames when
+// TX_CTL drops. The test pops and checks the frames, so this module only writes.
+// n_frames counts every frame seen.
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -22,30 +24,34 @@ module rgmii_tx_monitor
   input logic       tx_ctl
 );
 
-  egress_frame frames[$];
-  int          n_frames = 0;
+  egress_frame frames[$];     // captured frames, oldest first
+  int          n_frames = 0;  // frames captured so far
 
-  logic [3:0]  lo;
-  logic        en;
-  egress_frame cur;
+  logic [3:0]  low_nibble;  // nibble sampled in the high phase
+  logic        en;          // TX_CTL sampled in the high phase
+  egress_frame cur;         // frame being captured, null between frames
 
   initial begin
-    lo  = 4'h0;
-    en  = 1'b0;
-    cur = null;
+    low_nibble = 4'h0;
+    en         = 1'b0;
+    cur        = null;
   end
 
+  // High phase. Sample the low nibble and TX_CTL.
   always @(posedge clk) begin
-    #2;                                 // mid high phase -> low nibble
-    lo = txd;
-    en = tx_ctl;
+    #2;
+    low_nibble = txd;
+    en         = tx_ctl;
   end
 
+  // Low phase. Add the byte to the frame, or end the frame when TX_CTL has dropped.
   always @(negedge clk) begin
-    #2;                                 // mid low phase -> high nibble
+    #2;
     if (en) begin
-      if (cur == null) cur = new();
-      cur.b.push_back({txd, lo});
+      if (cur == null) begin
+        cur = new();
+      end
+      cur.b.push_back({txd, low_nibble});
     end else if (cur != null) begin
       cur.t_end = $realtime;
       frames.push_back(cur);

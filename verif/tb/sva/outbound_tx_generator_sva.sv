@@ -1,18 +1,19 @@
 //==============================================================================
-// outbound_tx_generator_sva  -  assertions for outbound_tx_generator (bound)
+// outbound_tx_generator_sva
 //
-//   a_busy_tready  s_axis_trade_tready stays low from the accept until the
-//                  frame's last byte is generated (77 cycles)
-//   a_frame        an accepted trade becomes exactly one 77-byte frame: tvalid
-//                  for 77 consecutive cycles (the output register adds one
-//                  cycle), tlast on the 77th beat only
-//   a_tlast_tvalid m_axis_tlast only with m_axis_tvalid
-//   a_frame_start  every frame starts from an accepted trade
+// Assertions for outbound_tx_generator, bound to it.
 //
-// See cdc_fifo_sva.sv for the [SVA-FAIL] / [SVA-COVER] conventions.
+//   a_busy_tready   s_axis_trade_tready stays low for FRAME_BYTES cycles after an accept
+//   a_frame         an accept gives FRAME_BYTES beats of tvalid in a row, tlast on the last only
+//   a_tlast_tvalid  m_axis_tlast only with m_axis_tvalid
+//   a_frame_start   every frame starts from an accepted trade
+//
+// The first beat comes two cycles after the accept, one of them for the output register.
+// See cdc_fifo_sva.sv for the [SVA-FAIL] and [SVA-COVER] conventions.
 //==============================================================================
+
 module outbound_tx_generator_sva #(
-  parameter int FRAME_BYTES = 77     // IPv4 20 + UDP 8 + OUCH 'O' 47 + telemetry 2
+  parameter int FRAME_BYTES = 77  // IPv4 header, UDP header, Enter Order and latency trailer
 )(
   input logic core_clk,
   input logic core_rst_n,
@@ -24,7 +25,7 @@ module outbound_tx_generator_sva #(
 
   default clocking cb @(posedge core_clk); endclocking
 
-  logic accept;
+  logic accept;  // a trade is taken this cycle
   assign accept = s_axis_trade_tvalid && s_axis_trade_tready;
 
   a_busy_tready: assert property (disable iff (!core_rst_n)
@@ -44,12 +45,25 @@ module outbound_tx_generator_sva #(
       $rose(m_axis_tvalid) |-> $past(accept, 2))
     else $error("[SVA-FAIL] outbound_tx_generator.a_frame_start: frame without an accepted trade");
 
-  int unsigned c_accept = 0, c_frame = 0, c_held_off = 0;
-  always @(posedge core_clk) if (core_rst_n) begin
-    if (accept)                         c_accept++;
-    if (m_axis_tvalid && m_axis_tlast)  c_frame++;
-    if (s_axis_trade_tvalid && !s_axis_trade_tready) c_held_off++;
+  // Cover counters, printed at the end of the run
+  int unsigned c_accept   = 0;  // trades accepted
+  int unsigned c_frame    = 0;  // frames finished
+  int unsigned c_held_off = 0;  // cycles a trade waited because the generator was not ready
+
+  always @(posedge core_clk) begin
+    if (core_rst_n) begin
+      if (accept) begin
+        c_accept++;
+      end
+      if (m_axis_tvalid && m_axis_tlast) begin
+        c_frame++;
+      end
+      if (s_axis_trade_tvalid && !s_axis_trade_tready) begin
+        c_held_off++;
+      end
+    end
   end
+
   final begin
     $display("[SVA-COVER] %m c_accept %0d", c_accept);
     $display("[SVA-COVER] %m c_frame %0d", c_frame);

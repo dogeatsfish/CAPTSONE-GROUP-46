@@ -31,13 +31,13 @@
 # constraint randomization only and will NOT change these benches' seed -- pass
 # SEED=<n> as a plusarg, not -sv_seed.
 #
-# On the replay bench: commontrader_replay_tb reads sim/build/replay/replay_*.hex by a
+# On the replay bench: commontrader_replay_tb reads verif/build/replay/replay_*.hex by a
 # repo-relative path, but the project flow runs xsim from the deep run dir
 # (<proj>.sim/<simset>/behav/xsim), so that default can't resolve. run_bench
-# auto-supplies +FRAMES/+LENS/+TOB pointing back up to the repo's sim/ dir (a
+# auto-supplies +FRAMES/+LENS/+TOB pointing back up to the repo's verif/ dir (a
 # spaceless relative path -- absolute paths would break on the space in the
 # ".../UW Programming/..." project location). Generate the fixtures first with
-#   python sim/csv_to_itch.py --events 400 --out sim/build/replay/replay
+#   python verif/csv_to_itch.py --events 400 --out verif/build/replay/replay
 #==============================================================================
 
 proc run_bench {simset {plusargs {}} {runtime -all}} {
@@ -47,19 +47,19 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
   }
 
   # replay reads data files relative to cwd; from the run dir the repo is five
-  # levels up (xsim/behav/<simset>/<proj>.sim/vivado -> repo), fixtures in sim/.
+  # levels up (xsim/behav/<simset>/<proj>.sim/vivado -> repo), fixtures in verif/.
   if {[get_property top $fs] eq "commontrader_replay_tb"} {
     set has 0
     foreach pa $plusargs { if {[regexp {^\+?(FRAMES|LENS|TOB)=} $pa]} { set has 1 } }
     if {!$has} {
       set repo [file normalize "[get_property DIRECTORY [current_project]]/.."]
-      if {![file exists "$repo/sim/build/replay/replay_frames.hex"]} {
-        puts "WARNING: $repo/sim/build/replay/replay_frames.hex not found -- generate it first with:"
-        puts "         python sim/csv_to_itch.py --events 400 --out sim/build/replay/replay"
+      if {![file exists "$repo/verif/build/replay/replay_frames.hex"]} {
+        puts "WARNING: $repo/verif/build/replay/replay_frames.hex not found -- generate it first with:"
+        puts "         python verif/csv_to_itch.py --events 400 --out verif/build/replay/replay"
       }
-      lappend plusargs FRAMES=../../../../../sim/build/replay/replay_frames.hex \
-                       LENS=../../../../../sim/build/replay/replay_lens.hex \
-                       TOB=../../../../../sim/build/replay/replay_tob.hex
+      lappend plusargs FRAMES=../../../../../verif/build/replay/replay_frames.hex \
+                       LENS=../../../../../verif/build/replay/replay_lens.hex \
+                       TOB=../../../../../verif/build/replay/replay_tob.hex
     }
   }
 
@@ -85,7 +85,7 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
 }
 
 #------------------------------------------------------------------------------
-# run_all_bench ?plusargs? -- the project-flow equivalent of sim/run_tb.py:
+# run_all_bench ?plusargs? -- the project-flow equivalent of verif/run_tb.py:
 # run every sim_<bench> set to $finish, then print a pass/fail table keyed off
 # each bench's "<N> checks, <M> failures" line (parsed from its simulate.log).
 #
@@ -95,11 +95,11 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
 #
 # NOTE: this drives the full Project Manager flow (compile+elaborate+simulate)
 # for all 12 benches sequentially in the GUI -- correct, but slow and it churns
-# the simulation window. For a fast headless regression, python sim/run_tb.py
+# the simulation window. For a fast headless regression, python verif/run_tb.py
 # --sim xsim is the better tool; it exercises the same xsim on the same sources.
 #------------------------------------------------------------------------------
 proc run_all_bench {{plusargs {}}} {
-  # Unit-first / integration-last, matching sim/benches.sh BENCH_ORDER.
+  # Unit-first / integration-last, matching verif/benches.sh BENCH_ORDER.
   set order {cdc_fifo rx_mac tx_mac parser order_book order_book_crv \
              alpha_engine risk_gateway tx_gen integration replay integration_crv}
   # Append any other sim_* sets that exist but aren't listed, so none are missed.

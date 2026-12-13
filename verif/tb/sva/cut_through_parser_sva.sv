@@ -1,45 +1,43 @@
 //==============================================================================
-// cut_through_parser_sva  -  assertions for cut_through_parser (bound)
+// cut_through_parser_sva
 //
-//   a_msg_gap          at least 21 cycles between msg_done pulses (shortest
-//                      ITCH message, Delete 19 B + 2 B MoldUDP64 length). The
-//                      resolve FSM relies on it.
-//   a_resolve_idle     the resolve FSM is back in R_IDLE whenever msg_done
-//                      fires, so no completed message is skipped
-//   a_axi_hold         m_axis_tvalid stays high and m_axis_tdata stays stable
-//                      until m_axis_tready (AXI4-Stream)
-//   a_msg_done_out_free  when msg_done is high the output register is empty or
-//                      being taken this cycle, so an Add (loaded the next edge)
-//                      never overwrites an update the book has not accepted
-//   a_verdict_excl     frame_good and frame_bad are never high together
-//   a_verdict_open     a pulse only if frame_open was high the cycle before
-//   a_verdict_open_low frame_open is low in a pulse cycle
-//   a_verdict_idle     no pulse while the output register holds an update
-//   a_open_no_pending  frame_open never rises while a verdict is still pending
-//                      (the previous frame's pulse always comes first)
-//   a_csum_len_lo      csum_len_lo == (pkt_idx == 25) in every cycle
-//   a_csum_on          csum_on == (pkt_idx >= 12) in every cycle
+// Assertions for cut_through_parser, bound into it.
 //
-// See cdc_fifo_sva.sv for the [SVA-FAIL] / [SVA-COVER] conventions.
+//   a_msg_gap            msg_done pulses at least 21 cycles apart, the shortest
+//                        message (a Delete is 19 bytes plus a 2 byte length)
+//   a_resolve_idle       the resolve FSM is idle at every msg_done
+//   a_axi_hold           m_axis holds its update until m_axis_tready
+//   a_msg_done_out_free  the output register is free at msg_done, so an Add never
+//                        overwrites an update the book has not taken
+//   a_verdict_excl       frame_good and frame_bad never pulse together
+//   a_verdict_open       a verdict pulse only if frame_open was high the cycle before
+//   a_verdict_open_low   frame_open is low in a verdict cycle
+//   a_verdict_idle       no verdict pulse while the output register holds an update
+//   a_open_no_pending    frame_open never rises while the last verdict is pending
+//   a_csum_len_lo        csum_len_lo equals pkt_idx == 25 in every cycle
+//   a_csum_on            csum_on equals pkt_idx >= 12 in every cycle
+//
+// See cdc_fifo_sva.sv for the [SVA-FAIL] and [SVA-COVER] conventions.
 //==============================================================================
+
 module cut_through_parser_sva
   import ct_pkg::*;
 (
-  input logic core_clk,
-  input logic core_rst_n,
-  input logic s_axis_tvalid,
-  input logic s_axis_tlast,
-  input logic msg_done,
-  input logic res_idle,      // res_state == R_IDLE
-  input logic frame_open,
-  input logic frame_good,
-  input logic frame_bad,
-  input logic v_pend,        // verdict known, waiting for the last update
-  input logic [15:0] pkt_idx,
-  input logic csum_len_lo,   // registered pkt_idx == 25 (UDP length low byte)
-  input logic csum_on,       // registered pkt_idx >= 12 (checksum start)
-  input logic m_axis_tvalid,
-  input logic m_axis_tready,
+  input logic                     core_clk,
+  input logic                     core_rst_n,
+  input logic                     s_axis_tvalid,
+  input logic                     s_axis_tlast,
+  input logic                     msg_done,
+  input logic                     res_idle,          // res_state == R_IDLE
+  input logic                     frame_open,
+  input logic                     frame_good,
+  input logic                     frame_bad,
+  input logic                     verdict_pending,   // verdict known, waiting for the last update
+  input logic [15:0]              pkt_idx,
+  input logic                     csum_len_lo,       // pkt_idx == 25, the UDP length low byte
+  input logic                     csum_on,           // pkt_idx >= 12, the checksum start
+  input logic                     m_axis_tvalid,
+  input logic                     m_axis_tready,
   input logic [BOOK_UPDATE_W-1:0] m_axis_tdata
 );
 
@@ -73,14 +71,13 @@ module cut_through_parser_sva
       (frame_good || frame_bad) |-> !frame_open)
     else $error("[SVA-FAIL] cut_through_parser.a_verdict_open_low: frame_open high in a verdict cycle");
 
-  // The pulse is registered on the edge it is decided, so the output register
-  // must have been empty the cycle before.
+  // The pulse is registered on the edge it is decided, so the output register was empty before it.
   a_verdict_idle: assert property (disable iff (!core_rst_n)
       (frame_good || frame_bad) |-> !$past(m_axis_tvalid))
     else $error("[SVA-FAIL] cut_through_parser.a_verdict_idle: verdict pulse while an update was still in the output register");
 
   a_open_no_pending: assert property (disable iff (!core_rst_n)
-      $rose(frame_open) |-> !v_pend)
+      $rose(frame_open) |-> !verdict_pending)
     else $error("[SVA-FAIL] cut_through_parser.a_open_no_pending: frame_open rose while the previous verdict is pending");
 
   a_csum_len_lo: assert property (disable iff (!core_rst_n)
@@ -91,13 +88,29 @@ module cut_through_parser_sva
       csum_on == (pkt_idx >= 16'd12))
     else $error("[SVA-FAIL] cut_through_parser.a_csum_on: csum_on differs from pkt_idx >= 12");
 
-  int unsigned c_msg_done = 0, c_good = 0, c_bad = 0, c_update = 0;
-  always @(posedge core_clk) if (core_rst_n) begin
-    if (msg_done)      c_msg_done++;
-    if (frame_good)    c_good++;
-    if (frame_bad)     c_bad++;
-    if (m_axis_tvalid && m_axis_tready) c_update++;   // accepted updates
+  // Cover counters, printed at the end of the run
+  int unsigned c_msg_done = 0;
+  int unsigned c_good     = 0;
+  int unsigned c_bad      = 0;
+  int unsigned c_update   = 0;  // updates the book took
+
+  always @(posedge core_clk) begin
+    if (core_rst_n) begin
+      if (msg_done) begin
+        c_msg_done++;
+      end
+      if (frame_good) begin
+        c_good++;
+      end
+      if (frame_bad) begin
+        c_bad++;
+      end
+      if (m_axis_tvalid && m_axis_tready) begin
+        c_update++;
+      end
+    end
   end
+
   final begin
     $display("[SVA-COVER] %m c_msg_done %0d", c_msg_done);
     $display("[SVA-COVER] %m c_frame_good %0d", c_good);

@@ -1,10 +1,10 @@
 #==============================================================================
-# Create one Vivado simulation fileset per bench, matching sim/benches.sh.
+# Create one Vivado simulation fileset per bench, matching verif/benches.sh.
 #
 #   Vivado's Project Manager runs ONE "top module" per simulation set --
 #   that's why sim_1 (with all 12 testbenches dumped into it) only ever
 #   elaborates whichever one its top happens to point at. This script gives
-#   every bench its own set (sim_<bench>), each with just its own tb/ files
+#   every bench its own set (sim_<bench>), each with just its own verif/tb/ files
 #   and its own top, so you switch between them with the dropdown at the
 #   top of the Sources panel instead of hand-editing "Set as Top" each time.
 #
@@ -13,9 +13,9 @@
 #
 #     source {<repo>/vivado/scripts/create_sim_sets.tcl}
 #
-#   Reads sim/benches.sh and sim/filelists/*.f directly instead of hardcoding
+#   Reads verif/benches.sh and verif/filelists/*.f directly instead of hardcoding
 #   the bench -> top -> tb-file mapping a second time, so it can't drift from
-#   what the Python runner (sim/run_tb.py) already uses.
+#   what the Python runner (verif/run_tb.py) already uses.
 #
 #   Only manages filesets named sim_<bench>: each one is deleted and recreated
 #   from its file list, so re-run this whenever a testbench file is added.
@@ -42,8 +42,8 @@ proc read_lines {path} {
 }
 
 # Pull [bench]="top_module" pairs straight out of the BENCH_TOP array in
-# benches.sh -- the same associative array sim/run_tb.py also reads.
-set benches_sh [open [file join $repo_root sim benches.sh] r]
+# benches.sh -- the same associative array verif/run_tb.py also reads.
+set benches_sh [open [file join $repo_root verif benches.sh] r]
 set benches_text [read $benches_sh]
 close $benches_sh
 
@@ -59,11 +59,11 @@ set created 0
 foreach {whole bench top} [regexp -all -inline {\[(\w+)\]="([^"]+)"} $benches_text] {
   set setname "sim_$bench"
 
-  # Every tb/ line of the filelist goes into the set, in filelist order: the
-  # shared tb/common/ package and monitor, the SVA bind files in tb/sva/, and
+  # Every verif/tb/ line of the filelist goes into the set, in filelist order: the
+  # shared verif/tb/common/ package and monitor, the SVA bind files in verif/tb/sva/, and
   # the testbench itself, which is always the last line. The RTL comes from
   # sources_1 (see the header).
-  set flist [file join $repo_root sim filelists ${bench}.f]
+  set flist [file join $repo_root verif filelists ${bench}.f]
   if {![file exists $flist]} {
     puts "WARNING: no filelist for bench '$bench' at $flist -- skipping"
     continue
@@ -71,7 +71,7 @@ foreach {whole bench top} [regexp -all -inline {\[(\w+)\]="([^"]+)"} $benches_te
   set srcs [read_lines $flist]
   set tbfiles {}
   foreach src $srcs {
-    if {[string match "tb/*" $src]} {
+    if {[string match "verif/tb/*" $src]} {
       lappend tbfiles [file join $repo_root $src]
     }
   }

@@ -2,30 +2,30 @@
 #==============================================================================
 # Stimulus and golden file for the board_mirror bench.
 #
-#   ./sim/tools/board_mirror.sh stimulus [itch_dump options]
-#       Build sim/tools/itch_dump and write sim/board_mirror/{frames,lens,gaps}.hex
+#   ./verif/tools/board_mirror.sh stimulus [itch_dump options]
+#       Build verif/tools/itch_dump and write verif/board_mirror/{frames,lens,gaps}.hex
 #       and meta.txt from $BIN (default: the first 60 records of
 #       sw/data_pipeline/data/synthetic_mbo_stream.bin, SCALE 1.0, gaps capped
 #       at 50 us). Options go straight to itch_dump: --count N --skip K
 #       --scale S --max-gap-us G.
 #
-#   ./sim/tools/board_mirror.sh golden
-#       Build sim/tools/ouch_decode, decode the capture of the last bench run
+#   ./verif/tools/board_mirror.sh golden
+#       Build verif/tools/ouch_decode, decode the capture of the last bench run
 #       ($CAPTURE) with the software's from_ouch() and write
-#       sim/board_mirror/golden.txt. Refuses if any frame fails to decode.
+#       verif/board_mirror/golden.txt. Refuses if any frame fails to decode.
 #
-#   ./sim/tools/board_mirror.sh check
+#   ./verif/tools/board_mirror.sh check
 #       Decode $CAPTURE and diff it against golden.txt (exit 1 on a difference).
 #
 # Typical regeneration after an intended change (RTL behaviour, or the wire
 # protocol in sw/engine/network/src/protocol.cpp):
-#   ./sim/tools/board_mirror.sh stimulus      # only if the input side changed
-#   python sim/run_tb.py board_mirror          # M7 fails against the old golden
-#   ./sim/tools/board_mirror.sh golden
-#   python sim/run_tb.py board_mirror          # passes
+#   ./verif/tools/board_mirror.sh stimulus      # only if the input side changed
+#   python verif/run_tb.py board_mirror          # M7 fails against the old golden
+#   ./verif/tools/board_mirror.sh golden
+#   python verif/run_tb.py board_mirror          # passes
 #
 # Both tools compile sw/engine/network/src/protocol.cpp in read-only; nothing
-# is written under sw/. Binaries go to $BUILD_DIR (default sim/build/tools,
+# is written under sw/. Binaries go to $BUILD_DIR (default verif/build/tools,
 # gitignored). With g++ on PATH (Linux, macOS, WSL) it is used directly. From
 # Git Bash on Windows, which has no g++, the compile and the runs go through
 # WSL (`wsl.exe`, distro $WSL_DISTRO or the default one), which needs g++
@@ -36,10 +36,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
-BUILD_DIR="${BUILD_DIR:-sim/build/tools}"
+BUILD_DIR="${BUILD_DIR:-verif/build/tools}"
 BIN="${BIN:-sw/data_pipeline/data/synthetic_mbo_stream.bin}"
-CAPTURE="${CAPTURE:-sim/build/xsim/board_mirror/board_mirror_capture.txt}"
-OUT_DIR="sim/board_mirror"
+CAPTURE="${CAPTURE:-verif/build/xsim/board_mirror/board_mirror_capture.txt}"
+OUT_DIR="verif/board_mirror"
 GOLDEN="$OUT_DIR/golden.txt"
 
 # Run a command natively or through WSL. Paths handed to it are relative to
@@ -75,7 +75,7 @@ build() {
   mkdir -p "$BUILD_DIR"
   run g++ -std=c++17 -O2 -Wall -Wextra \
     -Isw/engine/network/include -Isw/engine/shared/include \
-    "sim/tools/$1.cpp" sw/engine/network/src/protocol.cpp -o "$BD/$1"
+    "verif/tools/$1.cpp" sw/engine/network/src/protocol.cpp -o "$BD/$1"
 }
 
 cmd="${1:-}"
@@ -101,8 +101,8 @@ case "$cmd" in
     fi
     {
       echo "# board_mirror golden: OUCH orders as the software decodes them"
-      echo "# (sim/tools/ouch_decode.cpp, protocol::from_ouch). Written by"
-      echo "# sim/tools/board_mirror.sh golden; stimulus described in meta.txt."
+      echo "# (verif/tools/ouch_decode.cpp, protocol::from_ouch). Written by"
+      echo "# verif/tools/board_mirror.sh golden; stimulus described in meta.txt."
       echo "# in=<index of the last ITCH frame sent before the order started>"
       tr -d '\r' < "$tmp"
     } > "$GOLDEN"

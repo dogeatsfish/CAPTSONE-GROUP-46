@@ -25,17 +25,17 @@ vivado/capstone_g46/*
 # Owen capstone folder
 
 # Simulation
-sim/obj*
-sim/build/
-sim/logs/
-sim/xsim_*
-sim/replay_*.hex
-sim/replay_*.txt
+verif/obj*
+verif/build/
+verif/logs/
+verif/xsim_*
+verif/replay_*.hex
+verif/replay_*.txt
 xsim.dir/
-sim/*.vcd
-sim/*.fst
-sim/*.wdb
-sim/waveform*
+verif/*.vcd
+verif/*.fst
+verif/*.wdb
+verif/waveform*
 
 # Python
 __pycache__/

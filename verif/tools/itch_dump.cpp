@@ -4,7 +4,7 @@
 //   itch_dump <mbo.bin> <out_prefix> [--count N] [--skip K] [--scale S]
 //             [--max-gap-us G]
 //
-// Builds the stimulus for the board_mirror bench (tb/top/commontrader_board_mirror_tb.sv).
+// Builds the stimulus for the board_mirror bench (verif/tb/top/commontrader_board_mirror_tb.sv).
 // The ITCH and MoldUDP64 bytes come from the software's own encoder,
 // sw/engine/network/src/protocol.cpp (compiled in read-only, never copied), and
 // the framing follows OnlineSimulation::broadcast_itch() and run() in
@@ -39,7 +39,7 @@
 // stretch a capped gap until the risk gateway's token bucket has refilled (see
 // the bench header).
 //
-// Build: sim/tools/board_mirror.sh (g++ is not in Git Bash, so on Windows the
+// Build: verif/tools/board_mirror.sh (g++ is not in Git Bash, so on Windows the
 // script compiles in WSL). It links this file with protocol.cpp, include paths
 // sw/engine/network/include and sw/engine/shared/include.
 //==============================================================================
@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
     FILE* fm = std::fopen(p_meta.c_str(), "w");
     if (!fm) { std::perror(p_meta.c_str()); return 1; }
     std::fprintf(fm,
-        "generator       : sim/tools/itch_dump.cpp (sw/engine/network/src/protocol.cpp)\n"
+        "generator       : verif/tools/itch_dump.cpp (sw/engine/network/src/protocol.cpp)\n"
         "source          : %s\n"
         "records         : %zu (skip %ld)\n"
         "  ITCH Add      : %ld\n"

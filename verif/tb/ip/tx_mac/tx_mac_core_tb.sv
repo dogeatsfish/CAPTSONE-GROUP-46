@@ -1,47 +1,52 @@
 //==============================================================================
-// tx_mac_core_tb  -  unit testbench for rtl/ip/tx_mac/tx_mac_core.sv
+// tx_mac_core_tb
 //
-// Captures the GMII byte stream and dissects the emitted frame:
+// Tests tx_mac_core, which turns an AXI-Stream payload into an Ethernet frame on RGMII.
 //
-//   [7x 0x55][0xD5][dst 6][src 6][ethertype 2][payload][pad][FCS 4]  then IFG
+// The bench captures the GMII byte stream inside the DUT and takes the frame apart.
+// It also rebuilds the bytes from the RGMII DDR pins and compares them with the GMII ones.
+// The frame is preamble (7 x 0x55), SFD (0xD5), destination, source, ethertype, payload,
+// zero padding and FCS, followed by the inter-frame gap.
 //
-// Coverage:
-//   T1 long frame (77 B payload, the TX Generator's packet size): preamble,
-//      SFD, L2 header, payload passthrough, no padding, total length
-//   T2 FCS correctness, checked two independent ways:
-//        (a) recomputed over the captured frame body and compared byte-wise
-//        (b) the RECEIVER property -- running CRC over body+FCS must land on
-//            the IEEE 802.3 residue 0xDEBB20E3
-//   T3 short frame (10 B payload) zero-padded to the 60-byte minimum, giving a
-//      64-byte frame on the wire, with the pad covered by the FCS
-//   T4 inter-frame gap of at least 12 byte times
-//   T5 tx_er never asserted on a well-fed frame
+// Tests
+//   T1  a long frame (the TX generator's size) has the right preamble, header, payload and length
+//   T2  the FCS matches a recomputed CRC, and body plus FCS gives the 802.3 residue
+//   T3  a short frame is zero padded to the minimum length and the FCS covers the pad
+//   T4  the inter-frame gap is at least 12 byte times
+//   T5  tx_er stays low, since the payload never runs dry
+//   T6  the RGMII DDR pins carry both frames, the last one byte for byte as on GMII
+//
+// Clock is the 125 MHz GMII clock. The bench sends two frames and runs about 2 us.
 //==============================================================================
 
 `timescale 1ns/1ps
 
 module tx_mac_core_tb;
 
-  // Must mirror the DUT parameter defaults.
+  import ct_tb_pkg::*;
+
+  // These mirror the DUT parameter defaults
   localparam logic [47:0] DST_MAC   = 48'h8C_51_09_20_8A_75;
   localparam logic [47:0] SRC_MAC   = 48'h00_0A_35_01_02_03;
   localparam logic [15:0] ETHERTYPE = 16'h0800;
 
-  localparam int PRE_LEN   = 8;    // preamble + SFD
-  localparam int L2_LEN    = 14;
-  localparam int MIN_FRAME = 60;
+  localparam int PRE_LEN   = 8;   // preamble and SFD
+  localparam int L2_LEN    = 14;  // destination, source and ethertype
+  localparam int MIN_FRAME = 60;  // shortest frame body, without the FCS
   localparam int FCS_LEN   = 4;
-  localparam int IFG_LEN   = 12;
+  localparam int IFG_LEN   = 12;  // byte times
 
-  //--------------------------------------------------------------------------
-  // Clock / reset / DUT
-  //--------------------------------------------------------------------------
-  logic gmii_tx_clk, rst_n;
+  // Clock, reset and DUT
+  logic gmii_tx_clk;
+  logic rst_n;
+
   initial gmii_tx_clk = 1'b0;
-  always #4 gmii_tx_clk = ~gmii_tx_clk;     // 125 MHz
+  always #4 gmii_tx_clk = ~gmii_tx_clk;  // 125 MHz
 
   logic [7:0] s_axis_tdata;
-  logic       s_axis_tvalid, s_axis_tlast, s_axis_tready;
+  logic       s_axis_tvalid;
+  logic       s_axis_tlast;
+  logic       s_axis_tready;
   logic       rgmii_txc;
   logic [3:0] rgmii_txd;
   logic       rgmii_tx_ctl;
@@ -58,210 +63,219 @@ module tx_mac_core_tb;
     .rgmii_tx_ctl  (rgmii_tx_ctl)
   );
 
-  // The MAC now ends at RGMII, so the frame is dissected from the internal GMII
-  // stage via hierarchical reference -- the same technique rx_mac_tb uses to
-  // peek at dut.crc_reg. The DDR stage below it is checked separately (T6).
+  // The MAC ends at RGMII, so the frame is taken apart from the GMII stage inside the DUT
   wire [7:0] gmii_txd   = dut.gmii_txd;
   wire       gmii_tx_en = dut.gmii_tx_en;
   wire       gmii_tx_er = dut.gmii_tx_er;
 
-  //--------------------------------------------------------------------------
-  // Scoreboard
-  //--------------------------------------------------------------------------
-  int unsigned checks = 0, errors = 0;
-
-  task automatic check_int(input string name, input int got, input int exp);
-    checks++;
-    if (got !== exp) begin
-      errors++;
-      $display("  [FAIL] %-42s got=%0d exp=%0d", name, got, exp);
-    end
-  endtask
-
-  task automatic check_hex(input string name, input logic [31:0] got,
-                           input logic [31:0] exp);
-    checks++;
-    if (got !== exp) begin
-      errors++;
-      $display("  [FAIL] %-42s got=0x%08h exp=0x%08h", name, got, exp);
-    end
-  endtask
-
-  //--------------------------------------------------------------------------
-  // CRC-32 reference (independent re-implementation of the DUT's function)
-  //--------------------------------------------------------------------------
+  // CRC-32 reference, written again here and not shared with the DUT
   function automatic logic [31:0] crc32_byte(input logic [31:0] crc_in,
                                              input logic [7:0]  data);
     logic [31:0] c;
     c = crc_in ^ {24'h0, data};
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 8; i++) begin
       c = c[0] ? ((c >> 1) ^ 32'hEDB88320) : (c >> 1);
+    end
     return c;
   endfunction
 
-  //--------------------------------------------------------------------------
-  // GMII capture: record each frame and the idle gap preceding it
-  //--------------------------------------------------------------------------
-  logic [7:0] fr [0:511];
-  int         fr_n, frame_len, frames_done;
-  int         gap_cnt, last_gap;
+  // GMII capture. Records each frame and the idle gap before it.
+  logic [7:0] frame_buf [0:511];  // bytes of the latest frame
+  int         frame_byte_count;   // bytes captured so far
+  int         frame_len;          // length of the last complete frame
+  int         frames_done;
+  int         gap_count;          // idle cycles since the last frame
+  int         last_gap;           // idle cycles before the latest frame
   logic       in_frame;
-  logic       er_seen;
+  logic       er_seen;            // tx_er was high during a frame
 
   always @(posedge gmii_tx_clk) begin
     if (!rst_n) begin
-      fr_n = 0; in_frame = 1'b0; frames_done = 0;
-      gap_cnt = 0; last_gap = 0; frame_len = 0; er_seen = 1'b0;
+      frame_byte_count = 0;
+      in_frame         = 1'b0;
+      frames_done      = 0;
+      gap_count        = 0;
+      last_gap         = 0;
+      frame_len        = 0;
+      er_seen          = 1'b0;
     end else if (gmii_tx_en) begin
       if (!in_frame) begin
-        fr_n     = 0;
-        in_frame = 1'b1;
-        last_gap = gap_cnt;
-        gap_cnt  = 0;
+        frame_byte_count = 0;
+        in_frame         = 1'b1;
+        last_gap         = gap_count;
+        gap_count        = 0;
       end
-      fr[fr_n] = gmii_txd;
-      fr_n     = fr_n + 1;
-      if (gmii_tx_er) er_seen = 1'b1;
+      frame_buf[frame_byte_count] = gmii_txd;
+      frame_byte_count            = frame_byte_count + 1;
+      if (gmii_tx_er) begin
+        er_seen = 1'b1;
+      end
     end else begin
       if (in_frame) begin
         in_frame    = 1'b0;
-        frame_len   = fr_n;
+        frame_len   = frame_byte_count;
         frames_done = frames_done + 1;
       end
-      gap_cnt = gap_cnt + 1;
+      gap_count = gap_count + 1;
     end
   end
 
-  //--------------------------------------------------------------------------
-  // RGMII DDR reassembly: sample the bus in BOTH clock phases and rebuild the
-  // byte, exactly as the PHY (and rx_mac_core's IDDR) would.
-  //   clock high -> low nibble  + TX_EN
-  //   clock low  -> high nibble + TX_EN ^ TX_ER
-  // Period is 8 ns, so +1 ns lands in the high phase and +5 ns in the low one.
-  //--------------------------------------------------------------------------
-  logic [7:0] dfr [0:511];
-  int         dfr_n, dframe_len, dframes_done;
-  logic       d_in_frame;
+  // RGMII DDR capture. Rebuilds each byte from both clock phases of the pins, like the PHY.
+  // The clock period is 8 ns, so +1 ns falls in the high phase and +5 ns in the low one.
+  logic [7:0] ddr_frame_buf [0:511];  // bytes of the latest DDR frame
+  int         ddr_byte_count;
+  int         ddr_frame_len;
+  int         ddr_frames_done;
+  logic       ddr_in_frame;
 
   always @(posedge gmii_tx_clk) begin
-    logic [3:0] lo_nib, hi_nib;
-    logic       ctl_r, ctl_f, ddr_en;
+    logic [3:0] low_nibble, high_nibble;
+    logic       ctl_rise, ctl_fall, ddr_en;
     logic [7:0] ddr_byte;
 
-    #1;  lo_nib = rgmii_txd;  ctl_r = rgmii_tx_ctl;   // high phase
-    #4;  hi_nib = rgmii_txd;  ctl_f = rgmii_tx_ctl;   // low phase
+    // High phase, the low nibble and TX_EN
+    #1;
+    low_nibble = rgmii_txd;
+    ctl_rise   = rgmii_tx_ctl;
 
-    ddr_byte = {hi_nib, lo_nib};
-    ddr_en   = ctl_r;
+    // Low phase, the high nibble and TX_EN ^ TX_ER (not checked)
+    #4;
+    high_nibble = rgmii_txd;
+    ctl_fall    = rgmii_tx_ctl;
+
+    ddr_byte = {high_nibble, low_nibble};
+    ddr_en   = ctl_rise;
 
     if (!rst_n) begin
-      dfr_n = 0; d_in_frame = 1'b0; dframes_done = 0; dframe_len = 0;
+      ddr_byte_count  = 0;
+      ddr_in_frame    = 1'b0;
+      ddr_frames_done = 0;
+      ddr_frame_len   = 0;
     end else if (ddr_en) begin
-      if (!d_in_frame) begin dfr_n = 0; d_in_frame = 1'b1; end
-      dfr[dfr_n] = ddr_byte;
-      dfr_n      = dfr_n + 1;
-    end else if (d_in_frame) begin
-      d_in_frame   = 1'b0;
-      dframe_len   = dfr_n;
-      dframes_done = dframes_done + 1;
+      if (!ddr_in_frame) begin
+        ddr_byte_count = 0;
+        ddr_in_frame   = 1'b1;
+      end
+      ddr_frame_buf[ddr_byte_count] = ddr_byte;
+      ddr_byte_count                = ddr_byte_count + 1;
+    end else if (ddr_in_frame) begin
+      ddr_in_frame    = 1'b0;
+      ddr_frame_len   = ddr_byte_count;
+      ddr_frames_done = ddr_frames_done + 1;
     end
   end
 
-  //--------------------------------------------------------------------------
-  // Payload driver (continuous AXI-Stream: tvalid held, advance on accept)
-  //--------------------------------------------------------------------------
-  logic [7:0] pay [0:255];
+  // Payload driver. Holds tvalid and moves to the next byte when the DUT accepts one.
+  logic [7:0] payload [0:255];
 
   task automatic send_payload(input int n);
     int i;
     i = 0;
     @(negedge gmii_tx_clk);
     while (i < n) begin
-      s_axis_tdata  = pay[i];
+      s_axis_tdata  = payload[i];
       s_axis_tlast  = (i == n - 1);
       s_axis_tvalid = 1'b1;
       @(posedge gmii_tx_clk);
-      if (s_axis_tready) i++;
+      if (s_axis_tready) begin
+        i++;
+      end
       @(negedge gmii_tx_clk);
     end
     s_axis_tvalid = 1'b0;
     s_axis_tlast  = 1'b0;
   endtask
 
-  //--------------------------------------------------------------------------
-  // Frame dissection, shared by both frame tests
-  //--------------------------------------------------------------------------
-  task automatic verify_frame(input string label, input int n_payload);
-    int body_len, exp_len, bad;
+  // Frame check used by T1/T2 and T3/T4. Takes the captured frame apart field by field.
+  task automatic verify_frame(input string label, input int payload_len);
+    int          body_len, exp_len, bad;
     logic [31:0] crc, residue, fcs;
 
-    body_len = (L2_LEN + n_payload < MIN_FRAME) ? MIN_FRAME : (L2_LEN + n_payload);
+    body_len = (L2_LEN + payload_len < MIN_FRAME) ? MIN_FRAME : (L2_LEN + payload_len);
     exp_len  = PRE_LEN + body_len + FCS_LEN;
 
     check_int({label, " frame length"}, frame_len, exp_len);
 
-    // ---- preamble + SFD ----
+    // Preamble and SFD
     bad = 0;
-    for (int i = 0; i < 7; i++) if (fr[i] !== 8'h55) bad++;
+    for (int i = 0; i < 7; i++) begin
+      if (frame_buf[i] !== 8'h55) begin
+        bad++;
+      end
+    end
     check_int({label, " 7x preamble 0x55"}, bad, 0);
-    check_int({label, " SFD 0xD5"}, int'(fr[7]), 8'hD5);
+    check_int({label, " SFD 0xD5"}, int'(frame_buf[7]), 8'hD5);
 
-    // ---- L2 header ----
+    // Layer 2 header
     bad = 0;
-    for (int i = 0; i < 6; i++)
-      if (fr[PRE_LEN + i] !== DST_MAC[47 - 8*i -: 8]) bad++;
+    for (int i = 0; i < 6; i++) begin
+      if (frame_buf[PRE_LEN + i] !== DST_MAC[47 - 8*i -: 8]) begin
+        bad++;
+      end
+    end
     check_int({label, " dst MAC"}, bad, 0);
 
     bad = 0;
-    for (int i = 0; i < 6; i++)
-      if (fr[PRE_LEN + 6 + i] !== SRC_MAC[47 - 8*i -: 8]) bad++;
+    for (int i = 0; i < 6; i++) begin
+      if (frame_buf[PRE_LEN + 6 + i] !== SRC_MAC[47 - 8*i -: 8]) begin
+        bad++;
+      end
+    end
     check_int({label, " src MAC"}, bad, 0);
 
-    check_int({label, " ethertype hi"}, int'(fr[PRE_LEN + 12]), int'(ETHERTYPE[15:8]));
-    check_int({label, " ethertype lo"}, int'(fr[PRE_LEN + 13]), int'(ETHERTYPE[7:0]));
+    check_int({label, " ethertype hi"}, int'(frame_buf[PRE_LEN + 12]), int'(ETHERTYPE[15:8]));
+    check_int({label, " ethertype lo"}, int'(frame_buf[PRE_LEN + 13]), int'(ETHERTYPE[7:0]));
 
-    // ---- payload passthrough ----
+    // Payload passes through unchanged
     bad = 0;
-    for (int i = 0; i < n_payload; i++)
-      if (fr[PRE_LEN + L2_LEN + i] !== pay[i]) bad++;
+    for (int i = 0; i < payload_len; i++) begin
+      if (frame_buf[PRE_LEN + L2_LEN + i] !== payload[i]) begin
+        bad++;
+      end
+    end
     check_int({label, " payload passthrough"}, bad, 0);
 
-    // ---- zero padding (if any) ----
-    if (L2_LEN + n_payload < MIN_FRAME) begin
+    // Zero padding, only when the frame is shorter than the minimum
+    if (L2_LEN + payload_len < MIN_FRAME) begin
       bad = 0;
-      for (int i = L2_LEN + n_payload; i < MIN_FRAME; i++)
-        if (fr[PRE_LEN + i] !== 8'h00) bad++;
+      for (int i = L2_LEN + payload_len; i < MIN_FRAME; i++) begin
+        if (frame_buf[PRE_LEN + i] !== 8'h00) begin
+          bad++;
+        end
+      end
       check_int({label, " zero padding"}, bad, 0);
       check_int({label, " padded to 60 B body"}, body_len, MIN_FRAME);
     end
 
-    // ---- FCS: recompute over the body and compare ----
+    // FCS recomputed over the body and compared byte by byte
     crc = 32'hFFFF_FFFF;
-    for (int i = 0; i < body_len; i++)
-      crc = crc32_byte(crc, fr[PRE_LEN + i]);
+    for (int i = 0; i < body_len; i++) begin
+      crc = crc32_byte(crc, frame_buf[PRE_LEN + i]);
+    end
     fcs = ~crc;
 
-    check_int({label, " FCS byte0"}, int'(fr[PRE_LEN + body_len + 0]), int'(fcs[7:0]));
-    check_int({label, " FCS byte1"}, int'(fr[PRE_LEN + body_len + 1]), int'(fcs[15:8]));
-    check_int({label, " FCS byte2"}, int'(fr[PRE_LEN + body_len + 2]), int'(fcs[23:16]));
-    check_int({label, " FCS byte3"}, int'(fr[PRE_LEN + body_len + 3]), int'(fcs[31:24]));
+    check_int({label, " FCS byte0"}, int'(frame_buf[PRE_LEN + body_len + 0]), int'(fcs[7:0]));
+    check_int({label, " FCS byte1"}, int'(frame_buf[PRE_LEN + body_len + 1]), int'(fcs[15:8]));
+    check_int({label, " FCS byte2"}, int'(frame_buf[PRE_LEN + body_len + 2]), int'(fcs[23:16]));
+    check_int({label, " FCS byte3"}, int'(frame_buf[PRE_LEN + body_len + 3]), int'(fcs[31:24]));
 
-    // ---- FCS: independent receiver-side residue check ----
-    // Running the CRC across body AND the transmitted FCS must land on the
-    // IEEE 802.3 magic residue. This validates the frame the way a real
-    // receiver would, without reusing the transmit-side byte ordering.
+    // Receiver check. A CRC over the body and the sent FCS must give the 802.3 residue.
+    // It does not reuse the FCS byte order assumed above.
     residue = 32'hFFFF_FFFF;
-    for (int i = 0; i < body_len + FCS_LEN; i++)
-      residue = crc32_byte(residue, fr[PRE_LEN + i]);
-    check_hex({label, " CRC residue (802.3)"}, residue, 32'hDEBB20E3);
+    for (int i = 0; i < body_len + FCS_LEN; i++) begin
+      residue = crc32_byte(residue, frame_buf[PRE_LEN + i]);
+    end
+    check_hex({label, " CRC residue (802.3)"}, 64'(residue), 64'hDEBB20E3);
   endtask
 
-  //--------------------------------------------------------------------------
   // Test sequence
-  //--------------------------------------------------------------------------
   initial begin
-    s_axis_tdata = '0; s_axis_tvalid = 1'b0; s_axis_tlast = 1'b0;
-    for (int i = 0; i < 256; i++) pay[i] = 8'(i + 1);
+    s_axis_tdata  = '0;
+    s_axis_tvalid = 1'b0;
+    s_axis_tlast  = 1'b0;
+    for (int i = 0; i < 256; i++) begin
+      payload[i] = 8'(i + 1);
+    end
 
     rst_n = 1'b0;
     repeat (8) @(posedge gmii_tx_clk);
@@ -271,8 +285,7 @@ module tx_mac_core_tb;
 
     check_int("idle: tx_en low", int'(gmii_tx_en), 0);
 
-    //------------------------------------------------------------------ T1/T2
-    // 77-byte payload = exactly what the Outbound TX Generator emits.
+    // T1/T2. A 77 byte payload, the TX generator's size, is framed with no pad and a correct FCS
     $display("\n[T1/T2] 77-byte payload: framing, passthrough, FCS");
     send_payload(77);
     wait (frames_done == 1);
@@ -280,8 +293,7 @@ module tx_mac_core_tb;
     verify_frame("T1", 77);
     check_int("T1 no padding needed", frame_len, PRE_LEN + L2_LEN + 77 + FCS_LEN);
 
-    //------------------------------------------------------------------ T3/T4
-    // 10-byte payload -> body 24 B -> must be padded up to 60 B.
+    // T3/T4. A 10 byte payload gives a 24 byte body, so it is padded up to 60 bytes
     $display("\n[T3/T4] 10-byte payload: minimum-frame zero padding");
     send_payload(10);
     wait (frames_done == 2);
@@ -289,27 +301,29 @@ module tx_mac_core_tb;
     verify_frame("T3", 10);
     check_int("T3 wire frame is 64 B", frame_len, PRE_LEN + MIN_FRAME + FCS_LEN);
 
-    // IFG measured between frame 1 and frame 2.
+    // T4. The gap between frame 1 and frame 2 is at least 12 byte times
     check_int("T4 inter-frame gap >= 12", (last_gap >= IFG_LEN) ? 1 : 0, 1);
     $display("       (observed gap = %0d byte times)", last_gap);
 
-    //------------------------------------------------------------------ T5
+    // T5. tx_er stays low, since the payload never runs dry
     check_int("T5 tx_er never asserted", int'(er_seen), 0);
 
-    //------------------------------------------------------------------ T6
-    // The RGMII DDR stage must reproduce the GMII byte stream exactly. This is
-    // what rx_mac_core's IDDR will see on the other end of the link.
+    // T6. The RGMII DDR pins carry both frames, and the last one matches GMII byte for byte
     $display("\n[T6] RGMII DDR output reassembles to the same frame");
-    check_int("T6 DDR frame count", dframes_done, 2);
-    check_int("T6 DDR frame length matches GMII", dframe_len, frame_len);
+    check_int("T6 DDR frame count", ddr_frames_done, 2);
+    check_int("T6 DDR frame length matches GMII", ddr_frame_len, frame_len);
     begin
       int bad;
       bad = 0;
-      for (int i = 0; i < frame_len; i++) if (dfr[i] !== fr[i]) bad++;
+      for (int i = 0; i < frame_len; i++) begin
+        if (ddr_frame_buf[i] !== frame_buf[i]) begin
+          bad++;
+        end
+      end
       check_int("T6 DDR bytes match GMII bytes", bad, 0);
     end
 
-    //------------------------------------------------------------------ Summary
+    // Summary
     $display("\n==================================================");
     $display("  tx_mac_core_tb : %0d checks, %0d failures", checks, errors);
     $display("==================================================");
@@ -322,6 +336,7 @@ module tx_mac_core_tb;
     end
   end
 
+  // Watchdog
   initial begin
     #500000;
     $display("  [FAIL] watchdog timeout");

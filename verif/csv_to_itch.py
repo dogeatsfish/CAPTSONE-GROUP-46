@@ -3,7 +3,7 @@
 csv_to_itch.py -- turn the software team's MBO stream into wire-format Ethernet
 frames the hardware can parse, plus a reference top-of-book to check against.
 
-    python3 sim/csv_to_itch.py --events 500 --out sim/build/replay/replay
+    python3 verif/csv_to_itch.py --events 500 --out verif/build/replay/replay
 
 Reads  : sw/data_pipeline/data/synthetic_mbo_stream.csv
 Writes : <out>_frames.hex   one byte per line, all frames concatenated
@@ -12,7 +12,7 @@ Writes : <out>_frames.hex   one byte per line, all frames concatenated
                             each frame, as one 128-bit word per line
          <out>_meta.txt     human-readable summary
 
-The .hex files are consumed by $readmemh in tb/top/commontrader_replay_tb.sv,
+The .hex files are consumed by $readmemh in verif/tb/top/commontrader_replay_tb.sv,
 which xsim reads with $readmemh.
 
 The mapping decisions encoded here are documented in rtl/README.md (Wire format).
@@ -261,7 +261,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--csv", default="sw/data_pipeline/data/synthetic_mbo_stream.csv")
-    ap.add_argument("--out", default="sim/build/replay/replay")
+    ap.add_argument("--out", default="verif/build/replay/replay")
     ap.add_argument("--events", type=int, default=500,
                     help="MBO events to convert (0 = all)")
     ap.add_argument("--per-frame", type=int, default=8,
