@@ -126,9 +126,9 @@ gives three answers.
 
 | Scope | How we know it |
 |---|---|
-| Core | simulation. On the board, the 2-byte trailer in every order (TODO 11) |
-| Pin to pin | simulation (T11). On the board, an ILA debug build (TODO 7) |
-| Wire to wire | estimate. Similar PHYs take 330 to 390 ns together, ours publishes no figure. On the board, the PHY in external loopback (TODO 7) |
+| Core | simulation. On the board, the 2-byte trailer in every order (TODO 10) |
+| Pin to pin | simulation (T11). On the board, an ILA debug build (TODO 6) |
+| Wire to wire | estimate. Similar PHYs take 330 to 390 ns together, ours publishes no figure. On the board, the PHY in external loopback (TODO 6) |
 
 Published systems, for scale. The record holders use 10 GbE straight into
 the FPGA's transceivers, with no PHY chip and 0.8 ns per byte instead of our 8 ns.
@@ -144,7 +144,7 @@ the FPGA's transceivers, with no PHY chip and 0.8 ns per byte instead of our 8 n
 To compare two alpha engines, keep everything else fixed and multiply the
 engine's cycles by the clock period the whole design closes at. A cycle saved
 that forces a slower clock slows every other stage too. The biggest savings
-left are the two CDC FIFOs (about 45 ns) and 250 MHz (about 11 ns), TODO 6.
+left are the two CDC FIFOs (about 45 ns) and 250 MHz (about 11 ns), TODO 5.
 
 ## Board facts
 

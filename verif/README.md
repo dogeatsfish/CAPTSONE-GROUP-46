@@ -39,6 +39,10 @@ Day to day, run only the Verilator suite. Once before a push, run these three:
 | 2 | `python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle` | 1 min, 3 to 4 cold |
 | 3 | `python verif/mutate.py` | 3 min cached, 11 cold |
 
+Before a release, also sweep the random benches
+(`python verif/run_tb.py --sim verilator --seeds 1 20`) and check the build
+(`python vivado/scripts/check_warnings.py`: timing met, no new warnings).
+
 ### Words used here
 
 | Word | Meaning |
@@ -285,3 +289,38 @@ source {<repo>/vivado/scripts/run_bench.tcl}         ;# once per session
 run_bench sim_order_book_crv {SEED=42}               ;# run one bench to the end
 run_all_bench                                        ;# every bench, pass/fail table
 ```
+
+## Requirements
+
+What proves each requirement of the design report (FS functional, NF
+non-functional). "SW" rows are outside `verif/`; their status comes from
+`TODO.md`.
+
+| ID | Requirement | Proved by |
+|---|---|---|
+| FS-1 | cut-through decoding, no frame buffer | `integration` T11: the book update follows the last message byte, before the FCS. The parser has no frame buffer |
+| FS-2 | fields to the book within 1 cycle | `parser` P-i to P-l (per message type). Restated as 2 cycles for an Add (`rtl/README.md`) |
+| FS-3 | 1 Gb/s line rate, no buffering delay | `rx_mac` T9 and `integration_crv` phase B, frames at the minimum gap. The RX path has no back-pressure |
+| FS-4 | data integrity error on the last cycle | `rx_mac` T2, T5, T6. `integration` T9 to T9d. `integration_crv` B1 to B4 |
+| FS-5 | timestamps of 5 ns or better | core clock tick 4.44 ns. `integration` T5, `lat_tracker` |
+| FS-6 | 5 assets, zero-wait access | `order_book` T8 and T9, `order_book_crv` |
+| FS-7 | two strategies, 4 cycles | `alpha_engine` A and B (EMA and pairs), A6 to A8. SVA `alpha_engine_core` |
+| FS-8 | sandbox interface | the `alpha_engine_core` port list is fixed. Checking a user's engine against it is not built (TODO "Compile API is synthesis-only") |
+| FS-9 | reconfigure the sandbox live | not built (TODO "Compile API is synthesis-only") |
+| FS-10 | host control, execution freeze | kill switch: `integration` T10, `risk_gateway` T7. Host control not built (TODO "PCIe register file and OUCH ingress") |
+| FS-11 | risk limits and bad-data suppression | `risk_gateway` T1 to T11, `integration` T9 |
+| FS-12 | latency in every order | `integration` T5 and T11, `lat_tracker` in `replay`, `integration_crv`, `board_mirror` |
+| FS-13 | order in a standard protocol | `tx_gen`, `integration` T3 and T4, `board_mirror` (the SW's decoder) |
+| FS-14 | market event simulator | SW |
+| FS-15 | database logging | SW, partly built (TODO "Database tables not populated") |
+| FS-16 | HDL code submission | SW, synthesis only (TODO "Compile API is synthesis-only") |
+| FS-17 | C/C++ through HLS | not built |
+| FS-18 | live order book and PnL in the UI | SW, ladder and blotter not built (TODO "UI: depth ladder and order blotter") |
+| FS-19 | latency histogram in the UI | not built (TODO "Latency trailer is ignored") |
+| FS-20 | browser code editor | SW |
+| FS-21 | HLS in the editor | not built |
+| FS-22 | OUCH ingress over PCIe | not built (TODO "PCIe register file and OUCH ingress") |
+| FS-23 | portfolio state for the engine | `portfolio_state` T1 to T12, `alpha_engine` D1 |
+| NF-2 | free Vivado edition | every build. No paid IP |
+| NF-3 | under 80 % of the device | utilization report, last build 7.9 % (`vivado/README.md`) |
+| NF-4 | timing closed | `vivado/scripts/check_warnings.py` (WNS and WHS) |
