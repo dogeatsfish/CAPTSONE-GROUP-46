@@ -7,6 +7,8 @@ files the script reads. One script runs every bench on either of two simulators,
 ## Quick start
 
 Verilator is the default while you work. Run the xsim full suite once, before a push.
+GitHub runs the Verilator suite on every pull request that touches `rtl/` or `verif/`
+(`.github/workflows/hardware-ci.yml`). A failed run keeps the logs as an artifact.
 
 ```bash
 python verif/run_tb.py --sim verilator      # all 15 benches, about 1 minute (3 the first time)

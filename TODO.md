@@ -118,23 +118,18 @@ These look like bugs but are **by design**:
 
 ### 4. Latency measurement on the board
 
-- **Problem:** the 212 ns pin-to-pin figure (`rtl/README.md`, data path) is
-  simulation only, and the PHY on each side is not in it. Similar PHYs take
-  about 330 to 390 ns together; ours publishes no figure, so the cable-to-cable
-  latency (estimated 540 to 600 ns) is unknown. The study behind these
-  numbers (STAC-T0 terms, PHY survey, published systems, how to score an
-  alpha engine) is in a document outside the repo.
+- **Problem:** the 212 ns pin-to-pin figure (`rtl/README.md`, "How fast is
+  it") is simulation only, and the PHY on each side is not in it. Our PHY
+  publishes no latency, so the cable-to-cable figure (estimated 540 to 600 ns)
+  is unknown.
 - **Fix:** after the first board test.
   - Pin to pin: bring RX data-valid and TX enable out to two header pins and
     measure them with a scope, once per build.
   - Wire to wire: measure the PHY once, with a scope on the cable side or a
     second board as a tap.
-  - Put the study's results in `rtl/README.md`: the three scopes (core, pin
-    to pin, wire to wire) and which one a number means, the measured PHY
-    figure, and the engine score (cycles × clock period).
 - **Check:** the scope's pin-to-pin figure matches `integration` T11 within
-  the FIFO clock-phase spread (a mismatch is a bug); the PHY figure is in
-  `rtl/README.md`.
+  the FIFO clock-phase spread (a mismatch is a bug). Both measured figures are
+  in `rtl/README.md`, "How fast is it".
 - **Owner:** Victor.
 
 ## Hardware features

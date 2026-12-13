@@ -103,6 +103,40 @@ The parser's 2 cycles are for an Add. A message that names an order takes
 longer (`D` 4 cycles, `X` and `E` 5). An unknown order emits nothing. The TX
 generator builds one frame at a time (77 bytes).
 
+### How fast is it
+
+A latency number means nothing without its two end points. The same design
+gives three answers.
+
+```
+ cable --> [ PHY ] --pins--> [ RX MAC | FIFO | parser  book  alpha  risk  TX gen | FIFO | TX MAC ] --pins--> [ PHY ] --> cable
+                                              |<------------ core: 107 ns ------------>|
+                             |<-------------------- pin to pin: 212 ns -------------------->|
+       |<---------------------------- wire to wire: about 540 to 600 ns (estimate) ---------------------------->|
+```
+
+| Scope | How we know it |
+|---|---|
+| Core | simulation. On the board, the 2-byte trailer in every order (TODO 11) |
+| Pin to pin | simulation (T11). On the board, two debug pins and a scope (TODO 4) |
+| Wire to wire | estimate. Similar PHYs take 330 to 390 ns together, ours publishes no figure (TODO 4) |
+
+Published systems, for scale. The record holders use 10 GbE straight into
+the FPGA's transceivers, with no PHY chip and 0.8 ns per byte instead of our 8 ns.
+
+| System | Link | Latency |
+|---|---|---|
+| AMD Alveo UL3524 + Exegy, STAC-T0 record, 2024 | 10 GbE | 13.9 ns |
+| Exablaze ExaNIC V5P, STAC-T0, 2019 | 10 GbE | 31 to 44 ns |
+| He, Luk et al., FPL 2017 (order book update only) | 10 GbE | 132 to 288 ns |
+| **CommonTrader, pin to pin** | 1 GbE | **212 ns** |
+| Leber et al., FPL 2011 (includes a host computer) | 1 GbE | 2.6 us |
+
+To compare two alpha engines, keep everything else fixed and multiply the
+engine's cycles by the clock period the whole design closes at. A cycle saved
+that forces a slower clock slows every other stage too. The biggest savings
+left are the two CDC FIFOs (about 45 ns) and 250 MHz (about 11 ns), TODO 7.
+
 ## Board facts
 
 | Item | Value |
