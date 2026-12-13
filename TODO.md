@@ -12,27 +12,27 @@ When you finish an item, delete it. Code comments refer to items by **title**,
 not number, so renumbering is safe; if you rename an item, grep for the old
 title.
 
-| # | Item | Area | Owner |
-|---|---|---|---|
-| 1 | [RGMII timing margin](#1-rgmii-timing-margin) | HW timing | Victor |
-| 2 | [Code coverage and tool warnings](#2-code-coverage-and-tool-warnings) | HW test | Victor |
-| 3 | [Mutation testing](#3-mutation-testing) | HW test | Victor |
-| 4 | [Latency measurement on the board](#4-latency-measurement-on-the-board) | HW test | Victor |
-| 5 | [Bigger order book and engine](#5-bigger-order-book-and-engine) | HW feature | Victor |
-| 6 | [Configurable markets and strategy](#6-configurable-markets-and-strategy) | HW feature | Collins |
-| 7 | [250 MHz and leaner CDC FIFOs](#7-250-mhz-and-leaner-cdc-fifos) | HW timing | Victor |
-| 8 | [PCIe register file and OUCH ingress](#8-pcie-register-file-and-ouch-ingress) | HW feature | Owen |
-| 9 | [Symbol identity](#9-symbol-identity) | HW ↔ SW | SW + HW |
-| 10 | [Price range](#10-price-range) | HW ↔ SW | both |
-| 11 | [Latency trailer is ignored](#11-latency-trailer-is-ignored) | HW ↔ SW | SW |
-| 12 | [Order acknowledgements](#12-order-acknowledgements) | HW ↔ SW | team |
-| 13 | [Online mode on native Windows](#13-online-mode-on-native-windows) | SW | SW |
-| 14 | [Compile API is synthesis-only](#14-compile-api-is-synthesis-only) | SW | SW |
-| 15 | [Database tables not populated](#15-database-tables-not-populated) | SW | SW |
-| 16 | [UI: depth ladder and order blotter](#16-ui-depth-ladder-and-order-blotter) | SW | Nikola |
-| 17 | [`DatabaseL1Reader` is a stub](#17-databasel1reader-is-a-stub) | SW | SW |
-| 18 | [Most Python code has no tests](#18-most-python-code-has-no-tests) | process | SW |
-| 19 | [Requirements table and release checklist](#19-requirements-table-and-release-checklist) | process | HW |
+| #  | Item                                                                                    | Area       | Owner   |
+| -- | --------------------------------------------------------------------------------------- | ---------- | ------- |
+| 1  | [RGMII timing margin](#1-rgmii-timing-margin)                                            | HW timing  | Victor  |
+| 2  | [Code coverage and tool warnings](#2-code-coverage-and-tool-warnings)                    | HW test    | Victor  |
+| 3  | [Mutation testing](#3-mutation-testing)                                                  | HW test    | Victor  |
+| 4  | [Latency measurement on the board](#4-latency-measurement-on-the-board)                  | HW test    | Victor  |
+| 5  | [Bigger order book and engine](#5-bigger-order-book-and-engine)                          | HW feature | Victor  |
+| 6  | [Configurable markets and strategy](#6-configurable-markets-and-strategy)                | HW feature | Collins |
+| 7  | [250 MHz and leaner CDC FIFOs](#7-250-mhz-and-leaner-cdc-fifos)                          | HW timing  | Victor  |
+| 8  | [PCIe register file and OUCH ingress](#8-pcie-register-file-and-ouch-ingress)            | HW feature | Owen    |
+| 9  | [Symbol identity](#9-symbol-identity)                                                    | HW ↔ SW   | SW + HW |
+| 10 | [Price range](#10-price-range)                                                           | HW ↔ SW   | both    |
+| 11 | [Latency trailer is ignored](#11-latency-trailer-is-ignored)                             | HW ↔ SW   | SW      |
+| 12 | [Order acknowledgements](#12-order-acknowledgements)                                     | HW ↔ SW   | team    |
+| 13 | [Online mode on native Windows](#13-online-mode-on-native-windows)                       | SW         | SW      |
+| 14 | [Compile API is synthesis-only](#14-compile-api-is-synthesis-only)                       | SW         | SW      |
+| 15 | [Database tables not populated](#15-database-tables-not-populated)                       | SW         | SW      |
+| 16 | [UI: depth ladder and order blotter](#16-ui-depth-ladder-and-order-blotter)              | SW         | Nikola  |
+| 17 | [`DatabaseL1Reader` is a stub](#17-databasel1reader-is-a-stub)                         | SW         | SW      |
+| 18 | [Most Python code has no tests](#18-most-python-code-has-no-tests)                       | process    | SW      |
+| 19 | [Requirements table and release checklist](#19-requirements-table-and-release-checklist) | process    | HW      |
 
 These look like bugs but are **by design**:
 
@@ -54,6 +54,7 @@ These look like bugs but are **by design**:
 ## Hardware testing and timing
 
 ### 1. RGMII timing margin
+
 - **Problem:** the Ethernet pin timing has never been on a board. What is
   known from documents:
   - The constraint numbers match the RGMII v2.0 specification and the
@@ -78,6 +79,7 @@ These look like bugs but are **by design**:
 - **Owner:** Victor.
 
 ### 2. Code coverage and tool warnings
+
 - **Problem:** two checks the tools can already do are not being used.
   - Code coverage: the benches report which scenarios ran, not which RTL
     lines and branches were never executed.
@@ -99,6 +101,7 @@ These look like bugs but are **by design**:
 - **Owner:** Victor.
 
 ### 3. Mutation testing
+
 - **Problem:** each directed check was proven once with a mutant: one RTL
   line broken on a copy, and the bench must fail. The script and the mutants
   are not in the repo, so nobody can re-run them, and a check can stop
@@ -114,6 +117,7 @@ These look like bugs but are **by design**:
 - **Owner:** Victor.
 
 ### 4. Latency measurement on the board
+
 - **Problem:** the 212 ns pin-to-pin figure (`rtl/README.md`, data path) is
   simulation only, and the PHY on each side is not in it. Similar PHYs take
   about 330 to 390 ns together; ours publishes no figure, so the cable-to-cable
@@ -136,6 +140,7 @@ These look like bugs but are **by design**:
 ## Hardware features
 
 ### 5. Bigger order book and engine
+
 - **Problem:** 5 assets × 16 levels, 1024 tracked orders (`NUM_ASSETS`,
   `NUM_LEVELS` and `NUM_LIVE_ORDERS` in `ct_pkg.sv`).
   The book is ~10k flip-flops and the slowest stage of the data path (10
@@ -148,6 +153,7 @@ These look like bugs but are **by design**:
 - **Owner:** Victor.
 
 ### 6. Configurable markets and strategy
+
 - **Problem:** tickers are hardcoded in two places
   (`asset_of` in `portfolio_state.sv`, `ticker_of` in `alpha_engine_core.sv`), and the pair
   strategy trades assets 0/1 (`PAIR_A`, `PAIR_B`).
@@ -156,6 +162,7 @@ These look like bugs but are **by design**:
 - **Owner:** Collins.
 
 ### 7. 250 MHz and leaner CDC FIFOs
+
 - **Problem:** two limits on speed. Do this item last: it changes clocking
   and reset sequencing, and every latency number measured before it.
   - Clock: the spec asked for 250 MHz; the design runs at 225.
@@ -175,11 +182,13 @@ These look like bugs but are **by design**:
     core clock is free-running.
     The link watchdog must still work: the RX clock stops when the cable is
     pulled. Changes reset sequencing in `clk_rst_gen.sv`.
+  - Maybe use 200Mhz board clock instead?
 - **Check:** WNS ≥ 0 at 250 MHz; same benches pass; `integration` T11
   (`[LAT]` lines) before and after.
 - **Owner:** Victor.
 
 ### 8. PCIe register file and OUCH ingress
+
 - **Problem:** risk limits and the kill switch can't be changed from the host
   (FS-10), and the board can't receive OUCH acknowledgements (FS-22/23).
 - **Fix:** Owen's design. The limits are already gateway parameters, and the
@@ -191,6 +200,7 @@ These look like bugs but are **by design**:
 ## HW ↔ SW
 
 ### 9. Symbol identity
+
 - **Problem:** the SW sends every message with Stock Locate 1, so only the MSFT
   book is used and the pair strategy (assets 0/1) never sees asset 0. The
   market-data CSV has no symbol column.
@@ -200,6 +210,7 @@ These look like bugs but are **by design**:
 - **Owner:** SW pipeline + HW.
 
 ### 10. Price range
+
 - **Problem:** prices travel as uint32 × 10⁴, so the maximum is $429,496. The
   data peaks at $301,000; a higher price wraps silently.
 - **Fix:** bound the feed, or change the scale (`PRICE_W` is shared by every block).
@@ -207,6 +218,7 @@ These look like bugs but are **by design**:
 - **Owner:** both.
 
 ### 11. Latency trailer is ignored
+
 - **Problem:** every board order carries 2 bytes of latency after the OUCH
   message (FS-12); the SW decodes the 47-byte message and drops them.
 - **Fix:** read the trailer in `OnlineSimulation` and show it in the UI.
@@ -214,6 +226,7 @@ These look like bugs but are **by design**:
 - **Owner:** SW.
 
 ### 12. Order acknowledgements
+
 - **Problem:** the SW sends a reply for every order; the board drops it at its
   port filter. Nothing reconciles `UserRefNum`.
 - **Fix:** decide whether acks are in scope; the RTL side is item 8.
@@ -223,6 +236,7 @@ These look like bugs but are **by design**:
 ## Software
 
 ### 13. Online mode on native Windows
+
 - **Problem:** the `pymodule` Windows build excludes `online_simulation.cpp`
   (`CT_NO_ONLINE_SIM`), so Windows users need WSL2. `socket_compat.h` now wraps
   Winsock, so the exclusion may no longer be needed.
@@ -231,6 +245,7 @@ These look like bugs but are **by design**:
 - **Owner:** SW.
 
 ### 14. Compile API is synthesis-only
+
 - **Problem:** `sw/service/src/compile_manager.py` /
   `vivado/scripts/compile_alpha_engine.tcl` do out-of-context synthesis and a
   report only: no full bitstream, partial reconfiguration or JTAG flash.
@@ -239,6 +254,7 @@ These look like bugs but are **by design**:
 - **Owner:** SW.
 
 ### 15. Database tables not populated
+
 - **Problem:** `book_snapshots`, `orders` and `order_events` in
   `sw/service/src/db.py` stay empty: `engine_sim.SimulationResult` doesn't expose
   book depth or order lifecycle events. `db.py` also opens a connection per
@@ -249,12 +265,14 @@ These look like bugs but are **by design**:
 - **Owner:** SW.
 
 ### 16. UI: depth ladder and order blotter
+
 - **Problem:** the L2/L3 ladder (FS-18) and an order-lifecycle blotter aren't built.
 - **Fix:** sync with Nikola before starting.
 - **Check:** both show live data in an online run.
 - **Owner:** Nikola.
 
 ### 17. `DatabaseL1Reader` is a stub
+
 - **Problem:** `read_ticks` in `cmd_L1_to_L3.py` is `pass`; only `CSVL1Reader` is used.
 - **Fix:** implement it or delete it (tied to item 9 if the pipeline is reworked).
 - **Check:** no stub left.
@@ -263,6 +281,7 @@ These look like bugs but are **by design**:
 ## Process
 
 ### 18. Most Python code has no tests
+
 - **Problem:** only the bindings are tested (`sw/service/tests/test_bindings.py`,
   in software CI). `routes.py`, `db.py`, `compile_manager.py`,
   `stream_manager.py` and `sw/data_pipeline` have none.
@@ -271,6 +290,7 @@ These look like bugs but are **by design**:
 - **Owner:** SW.
 
 ### 19. Requirements table and release checklist
+
 - **Problem:** the design report's requirements (FS-1 to FS-23) appear only
   in scattered comments; 9 of them are cited nowhere in the repo. Nothing
   says which test proves which requirement, or what "ready to release"
