@@ -6,10 +6,9 @@
 # back to the caller via a machine-readable result.json.
 #
 # This is NOT the full DFX/board-flash flow described in the design doc's
-# Compiler Subsystem section -- that depends on rtl/top/commontrader_top.sv's
-# outstanding TODOs (MMCM, CDC FIFOs, TX MAC) and committed board XDC
-# constraints, neither of which exist yet. This script only answers: "does the
-# user's module synthesize, and how big/fast is it?"
+# Compiler Subsystem section: the pblock, partial bitstream and board flash
+# are not built yet (TODO.md, "Compile API is synthesis-only"). This script
+# only answers: "does the user's module synthesize, and how big/fast is it?"
 #
 # Usage (non-interactive batch mode):
 #   vivado -mode batch -source compile_alpha_engine.tcl \

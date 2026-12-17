@@ -1,0 +1,1491 @@
+//==============================================================================
+// commontrader_crv_tb
+//
+// Constrained-random test of the whole chip, from the RGMII RX pins to the RGMII TX pins.
+// It randomises the traffic and checks rules that hold whatever the strategy decides.
+// There is no whole-chip golden model. Only the parser's order table and the order books
+// (ct_tb_pkg ref_book) are modelled and the rest is checked as invariants.
+// Dist variables sit alone in the *_kind classes, since on xsim 2025.2 a dist variable in
+// another constraint loses its weights. +SEED makes a run reproducible.
+// Other plusargs are +SHARED_PCT, +STALE_REFS, +REPLACE_PCT and +ERR_PCT.
+//
+// Phases
+//   A  mixed random traffic, gaps and error frames, then a top-up of empty bins
+//   B  minimum inter-frame gap, packets of 19-byte Deletes
+//   C  one asset's best bid flips on every message, so the engine fires on most updates
+//      (ENGINE_RATE_LIMIT is 0 and the risk refill is fast, to make a real order burst)
+//
+// Checks (each compare adds to the check count)
+//   P1 top of book, F1 to F7 egress frames, I1 to I4 per-cycle rules, C1 to C6 overflow and
+//   coverage, B1 to B4 bad frames. The check messages say what each one tests.
+//
+// The driver, I1 and the TX monitor run on the 125 MHz RX clock, the rest on core_clk.
+// Runs to the end of phase C plus a drain. Watchdog at 200 ms.
+// See TODO.md, "Bigger order book and engine".
+//==============================================================================
+
+`timescale 1ns/1ps
+
+module commontrader_crv_tb
+  import ct_pkg::*;
+  import ct_tb_pkg::*;
+;
+
+  // Knobs, each can be set with a plusarg
+  int unsigned SEED        = 32'hBEEF0001;
+  int unsigned N_PKT_A     = 80;  // phase A packets
+  int unsigned N_PKT_B     = 20;  // phase B packets
+  int unsigned N_PKT_C     = 30;  // phase C packets
+  int unsigned ERR_PCT     = 20;  // percent of phase A packets that are error frames
+  int unsigned REPLACE_PCT = 10;  // weight of Replace among the message types
+  int unsigned STALE_REFS  = 1;   // 1 targets orders evicted from the book
+  int unsigned SHARED_PCT  = 20;  // percent of Adds that join a live order's price
+
+  localparam int      REF_POOL    = 1024;   // references 1 to REF_POOL-1, the parser table's depth
+  localparam int      PRICE_TICKS = 20;     // more than NUM_LEVELS, so books can fill and evict
+  localparam int      PRICE_BASE  = 2000;   // lowest price of the pool
+  localparam int      PRICE_STEP  = 350;    // distance between pool prices
+  localparam int      MIN_IFG     = 12;     // Ethernet minimum gap, in RGMII byte times
+  localparam realtime SETTLE_NS   = 320.0;  // last byte until the book is committed
+
+  // Transaction types
+  typedef enum int { M_ADD, M_DELETE, M_EXEC, M_CANCEL, M_REPLACE } itch_e;
+  typedef enum int { R_PARTIAL, R_EXACT, R_OVER } reduce_e;  // how much an Execute or Cancel takes
+  // Error frames of phase A (+ERR_PCT percent of packets). A filtered frame is not
+  // applied to the model, so a leaking filter fails P1.
+  typedef enum int {
+    E_NONE,       // good frame
+    E_FCS,        // bad FCS, messages reach the book and frame_bad drops the orders
+    E_UDP_CSUM,   // bad UDP checksum, handled like E_FCS
+    E_PORT,       // UDP destination port 50002, dropped by the parser filter
+    E_ETHERTYPE,  // EtherType 0x86DD, dropped by the RX MAC filter
+    E_PROTO       // IPv4 protocol 6, dropped by the parser filter
+  } err_e;
+  typedef enum int { IFG_MIN, IFG_SHORT, IFG_LONG } ifg_e;
+  typedef enum int { PH_A, PH_B, PH_C } phase_e;
+
+  // Type, reduce size, side and asset of one message
+  class msg_kind;
+    int unsigned      w_replace = 0;  // weight of Replace, set before randomize()
+    rand itch_e       t;
+    rand reduce_e     how;
+    rand bit          side;
+    rand int unsigned asset;
+    rand bit          worst;          // on a full book, add below the last level
+    constraint c_t   { t dist { M_ADD := 55, M_DELETE := 15, M_EXEC := 15,
+                                M_CANCEL := 10, M_REPLACE := w_replace }; }
+    constraint c_how { how dist { R_PARTIAL := 60, R_EXACT := 30, R_OVER := 10 }; }
+    constraint c_w   { worst dist { 1 := 10, 0 := 90 }; }
+
+    // Asset 0 gets 40 percent of the Adds so its books fill up and evict
+    constraint c_a   { asset dist { 0 := 40, [1:NUM_ASSETS-1] :/ 60 }; }
+  endclass
+
+  // New price shared with a live order, or a fresh one
+  class shared_kind;
+    int unsigned pct = 20;  // set before randomize()
+    rand bit     shared;
+    constraint c_sh { shared dist { 1 := pct, 0 := 100 - pct }; }
+  endclass
+
+  // Which live order or price, and the share count of an Add
+  class pick_body;
+    int                    n_pick;  // candidates, set before randomize()
+    rand int unsigned      pick;
+    rand logic [QTY_W-1:0] shares;
+    constraint c_pick { (n_pick >  0) -> pick < n_pick;
+                        (n_pick == 0) -> pick == 0; }
+    constraint c_sh   { shares inside {[20:400]}; }
+  endclass
+
+  // Share count of an Execute or Cancel, given the order's shares
+  class reduce_amt;
+    reduce_e               how;
+    logic [QTY_W-1:0]      cur;  // the order's shares, set before randomize()
+    rand logic [QTY_W-1:0] taken;
+    constraint c_taken {
+      (how == R_PARTIAL && cur > 1)  -> taken inside {[1:cur-1]};
+      (how == R_EXACT || cur <= 1)   -> taken == cur;
+      (how == R_OVER  && cur > 1)    -> taken inside {[cur+1:cur+200]};
+    }
+  endclass
+
+  // Whether a packet is an error frame, and its gap class
+  class pkt_kind;
+    int unsigned err_pct = 20;  // set before randomize()
+    rand bit     is_err;
+    rand ifg_e   ifg_kind;
+    constraint c_err { is_err dist { 1 := err_pct, 0 := 100 - err_pct }; }
+    constraint c_ifg { ifg_kind dist { IFG_MIN := 40, IFG_SHORT := 30, IFG_LONG := 30 }; }
+  endclass
+
+  // Which error, randomised only for error frames. randc walks every type
+  // before repeating one, so five error frames cover all five.
+  class err_pick;
+    randc err_e err;
+    constraint c_err { err != E_NONE; }
+  endclass
+
+  // Message count and exact gap of a packet, given its gap class
+  class pkt_body;
+    ifg_e             ifg_kind;          // set before randomize()
+    int               nmsg_lo, nmsg_hi;  // set before randomize()
+    rand int unsigned ifg;
+    rand int unsigned nmsg;
+    constraint c_ifg  { (ifg_kind == IFG_MIN)   -> ifg == MIN_IFG;
+                        (ifg_kind == IFG_SHORT) -> ifg inside {[MIN_IFG+1:40]};
+                        (ifg_kind == IFG_LONG)  -> ifg inside {[41:200]}; }
+    constraint c_nmsg { nmsg inside {[nmsg_lo:nmsg_hi]}; }
+  endclass
+
+  // Clocks and reset
+  logic sys_clk_p;
+  logic sys_clk_n;
+  logic sys_rst_n;
+  logic rgmii_rx_clk;
+
+  initial sys_clk_p = 1'b0;
+  always #2.5 sys_clk_p = ~sys_clk_p;  // 200 MHz differential clock
+  assign sys_clk_n = ~sys_clk_p;
+
+  initial rgmii_rx_clk = 1'b0;
+  always #4 rgmii_rx_clk = ~rgmii_rx_clk;  // 125 MHz
+
+  // DUT and the signals around it
+  logic [3:0]  rgmii_rxd;
+  logic        rgmii_rx_ctl;
+  logic        rgmii_tx_clk;
+  logic [3:0]  rgmii_txd;
+  logic        rgmii_tx_ctl;
+  logic        hw_kill_switch_n;  // active low, the board key idles high
+  logic [15:0] order_drop_count;
+  logic        tx_fifo_overflow;
+  logic        ts_wrapped;
+
+  logic eth_phy_rst_n;
+  logic led_heartbeat_n;
+  logic led_kill_n;
+  logic led_drop_n;
+  logic led_overflow_n;
+
+  commontrader_top #(
+    .ENGINE_RATE_LIMIT(0),
+    .RISK_RATE_PERIOD(64),  // fast refill, so phase C makes an order burst
+    .SIM_FAST_TIMERS(1'b1)  // us-scale reset timers, clk_rst_gen_tb covers the real ones
+  ) dut (
+    .sys_clk_p        (sys_clk_p),
+    .sys_clk_n        (sys_clk_n),
+    .sys_rst_n        (sys_rst_n),
+    .rgmii_rx_clk     (rgmii_rx_clk),
+    .rgmii_rxd        (rgmii_rxd),
+    .rgmii_rx_ctl     (rgmii_rx_ctl),
+    .rgmii_tx_clk     (rgmii_tx_clk),
+    .rgmii_txd        (rgmii_txd),
+    .rgmii_tx_ctl     (rgmii_tx_ctl),
+    .hw_kill_switch_n (hw_kill_switch_n),
+    .eth_phy_rst_n    (eth_phy_rst_n),
+    .led_heartbeat_n  (led_heartbeat_n),
+    .led_kill_n       (led_kill_n),
+    .led_drop_n       (led_drop_n),
+    .led_overflow_n   (led_overflow_n)
+  );
+
+  assign order_drop_count = dut.order_drop_count;
+  assign tx_fifo_overflow = dut.tx_fifo_overflow;
+  assign ts_wrapped       = dut.ts_wrapped;
+
+  // Continuous invariant monitors. They only count, and the main process reads the counts.
+  int inv_rx_stall   = 0;  // I1 cycles the RX CDC FIFO back-pressured the RX MAC
+  int inv_book_stall = 0;  // I2 cycles beyond 9 that upd_tvalid waited
+  int stall_run      = 0;  // current run of cycles upd_tvalid waits
+  int stall_max      = 0;  // longest run
+  int inv_upd_busy   = 0;  // I3 tob_updated while the book is busy
+  int inv_x_seen     = 0;  // I4 X on the telemetry or top-of-book buses
+
+  always @(negedge rgmii_rx_clk) begin
+    if (sys_rst_n && dut.mac_tvalid && !dut.rx_fifo_wr_ready) begin
+      inv_rx_stall++;
+    end
+  end
+
+  always @(negedge dut.core_clk) begin
+    if (dut.core_rst_n) begin
+      if (dut.upd_tvalid && !dut.upd_tready) begin
+        stall_run++;
+        if (stall_run > stall_max) begin
+          stall_max = stall_run;
+        end
+        if (stall_run > 9) begin
+          inv_book_stall++;
+        end
+      end else begin
+        stall_run = 0;
+      end
+
+      // A top-of-book strobe while that book is mid-update would let the engine sample a torn top
+      for (int a = 0; a < NUM_ASSETS; a++) begin
+        if (dut.tob_updated[a] && dut.book_busy[a]) begin
+          inv_upd_busy++;
+        end
+      end
+
+      if ((^order_drop_count === 1'bx) || (^{tx_fifo_overflow, ts_wrapped} === 1'bx)) begin
+        inv_x_seen++;
+      end
+      for (int a = 0; a < NUM_ASSETS; a++) begin
+        if ((^dut.tob_bid_price[a] === 1'bx) || (^dut.tob_ask_price[a] === 1'bx)) begin
+          inv_x_seen++;
+        end
+      end
+    end
+  end
+
+  // B1 to B3. Bad-frame monitor, independent of the gateway's drop logic. An order at the
+  // TX Generator carrying the stamp of an update from a bad frame fails B1.
+  localparam int BAD_STAMP_AGE = 20_000;  // cycles a bad stamp counts, because timestamps wrap
+
+  int pend_stamp [$];         // stamps of updates since the last verdict pulse
+  int bad_stamp  [$];         // stamps from bad frames
+  int bad_cycle  [$];         // cycle number each bad stamp was recorded
+  int mon_cycle         = 0;
+  int n_frame_bad_seen  = 0;
+  int n_frame_good_seen = 0;
+  int n_bad_leak        = 0;  // orders at the TX Generator from a bad frame
+
+  always @(negedge dut.core_clk) begin
+    if (dut.core_rst_n) begin
+      book_update_t bu;
+      trade_t       tr;
+      mon_cycle++;
+      if (dut.upd_tvalid && dut.upd_tready) begin
+        bu = dut.upd_tdata;
+        pend_stamp.push_back(int'(bu.timestamp));
+      end
+      if (dut.frame_bad) begin
+        n_frame_bad_seen++;
+        foreach (pend_stamp[i]) begin
+          bad_stamp.push_back(pend_stamp[i]);
+          bad_cycle.push_back(mon_cycle);
+        end
+        pend_stamp = {};
+      end else if (dut.frame_good) begin
+        n_frame_good_seen++;
+        pend_stamp = {};
+      end
+      while (bad_cycle.size() > 0 && mon_cycle - bad_cycle[0] > BAD_STAMP_AGE) begin
+        void'(bad_stamp.pop_front());
+        void'(bad_cycle.pop_front());
+      end
+      if (dut.tx_tvalid && dut.trade_tready) begin
+        tr = dut.tx_tdata;
+        foreach (bad_stamp[i]) begin
+          if (bad_stamp[i] == int'(tr.timestamp)) begin
+            n_bad_leak++;
+            $display("  [FAIL] B1 order with timestamp %0d reached the TX Generator, from a bad frame (%0d cycles ago)",
+                     tr.timestamp, mon_cycle - bad_cycle[i]);
+            break;
+          end
+        end
+      end
+    end
+  end
+
+  // Reference model of the parser's order table, one entry per order reference
+  bit                 order_live   [REF_POOL];
+  int                 order_asset  [REF_POOL];
+  bit                 order_side   [REF_POOL];
+  logic [PRICE_W-1:0] order_price  [REF_POOL];
+  logic [QTY_W-1:0]   order_shares [REF_POOL];
+
+  int free_refs [$];  // dead references, oldest first
+  int live_refs [$];  // live references, unordered
+
+  ref_book ref_books [NUM_ASSETS][2];  // price-level book of each asset and side
+
+  // Counters for the C5 and C6 checks
+  int unsigned n_miss = 0;  // reduces for a price not in the book
+  int unsigned n_kept = 0;  // order died and its shared level stayed
+  int unsigned n_over = 0;  // Execute or Cancel of more than the remaining shares
+  int unsigned n_agg  = 0;  // Adds that joined an existing level
+
+  // Next dead reference, 0 if there is none
+  function automatic int alloc_ref();
+    if (free_refs.size() == 0) begin
+      return 0;
+    end
+    return free_refs.pop_front();
+  endfunction
+
+  function automatic void ref_born(int r, int a, bit s,
+                                   logic [PRICE_W-1:0] tick_price, logic [QTY_W-1:0] sh);
+    order_live[r]   = 1'b1;
+    order_asset[r]  = a;
+    order_side[r]   = s;
+    order_price[r]  = tick_price;
+    order_shares[r] = sh;
+    live_refs.push_back(r);
+  endfunction
+
+  function automatic void ref_died(int r);
+    order_live[r] = 1'b0;
+    for (int i = 0; i < live_refs.size(); i++) begin
+      if (live_refs[i] == r) begin
+        live_refs[i] = live_refs[live_refs.size()-1];
+        void'(live_refs.pop_back());
+        break;
+      end
+    end
+    free_refs.push_back(r);
+  endfunction
+
+  // Reduce a live order by min(n, its remaining shares) at its price and update the order
+  // table. The book subtracts by price, whatever order created the level.
+  function automatic book_out_e reduce_order(int r, logic [QTY_W-1:0] n);
+    logic [QTY_W-1:0] q;
+    int               idx;
+    book_out_e        b;
+    q = (n > order_shares[r]) ? order_shares[r] : n;
+    b = ref_books[order_asset[r]][order_side[r]].reduce(order_price[r], q, idx);
+    if (n > order_shares[r]) begin
+      n_over++;
+    end
+    if (b == OP_MISS) begin
+      n_miss++;
+    end
+    if (q == order_shares[r]) begin
+      if (b == MOD_HIT) begin
+        n_kept++;
+      end
+      ref_died(r);
+    end else begin
+      order_shares[r] = order_shares[r] - q;
+    end
+    return b;
+  endfunction
+
+  // Prices of live orders on asset a and side s whose level is still in the book
+  function automatic void shared_prices(int a, bit s, output logic [PRICE_W-1:0] p[$]);
+    p = {};
+    foreach (live_refs[i]) begin
+      if (order_asset[live_refs[i]] == a && order_side[live_refs[i]] == s &&
+          ref_books[a][s].has(order_price[live_refs[i]])) begin
+        p.push_back(order_price[live_refs[i]]);
+      end
+    end
+  endfunction
+
+  // Live orders that may be targeted. With STALE_REFS off, only those whose level is in the book.
+  function automatic void targets(output int t[$]);
+    t = {};
+    foreach (live_refs[i]) begin
+      int r;
+      r = live_refs[i];
+      if (STALE_REFS != 0 || ref_books[order_asset[r]][order_side[r]].has(order_price[r])) begin
+        t.push_back(r);
+      end
+    end
+  endfunction
+
+  // Prices from the pool with no level in the book on asset a and side s. A stale order
+  // may still hold one of them, and a new Add re-creates the level.
+  function automatic void free_prices(int a, bit s, output logic [PRICE_W-1:0] p[$]);
+    p = {};
+    for (int i = 0; i < PRICE_TICKS; i++) begin
+      logic [PRICE_W-1:0] tick_price;
+      tick_price = PRICE_W'(PRICE_BASE + PRICE_STEP * i);
+      if (!ref_books[a][s].has(tick_price)) begin
+        p.push_back(tick_price);
+      end
+    end
+  endfunction
+
+  // Coverage of the random messages applied to the model, and of the packets sent
+  covergroup cg_msg with function sample(itch_e t, reduce_e how, bit side, int asset,
+                                         int depth, book_out_e out);
+    option.per_instance = 1;
+    cp_type   : coverpoint t {
+      bins add    = {M_ADD};
+      bins del    = {M_DELETE};
+      bins exec   = {M_EXEC};
+      bins cancel = {M_CANCEL};
+    }
+    cp_repl   : coverpoint t {
+      bins replace = {M_REPLACE};
+    }
+    cp_reduce : coverpoint how iff (t == M_EXEC || t == M_CANCEL);
+    cp_side   : coverpoint side {
+      bins bid = {SIDE_BID};
+      bins ask = {SIDE_ASK};
+    }
+    cp_asset  : coverpoint asset {
+      bins a[] = {[0:NUM_ASSETS-1]};
+    }
+
+    // Depth of the target book before the message
+    cp_depth  : coverpoint depth {
+      bins empty   = {0};
+      bins shallow = {[1:7]};
+      bins deep    = {[8:NUM_LEVELS-1]};
+      bins full    = {NUM_LEVELS};
+    }
+
+    // What the book did. The REDUCE beat of a Replace is not sampled here.
+    cp_out    : coverpoint out {
+      bins add_new   = {ADD_NEW};
+      bins add_evict = {ADD_EVICT};
+      bins add_drop  = {ADD_DROP};
+      bins modify    = {MOD_HIT};
+      bins remove    = {DEL_HIT};
+    }
+
+    // Weight 0 keeps them out of the total, and C4 checks them only when their knob is on
+    cp_agg    : coverpoint out {
+      option.weight = 0;
+      bins add_agg = {ADD_AGG};
+    }
+    cp_miss   : coverpoint out {
+      option.weight = 0;
+      bins miss = {OP_MISS};
+    }
+    x_type_depth : cross cp_type, cp_depth {
+      // Only a stale order can target an empty book, so the bin is not required
+      ignore_bins no_target = binsof(cp_type) intersect {M_DELETE, M_EXEC, M_CANCEL} &&
+                              binsof(cp_depth.empty);
+    }
+    x_reduce_side : cross cp_reduce, cp_side;
+  endgroup
+
+  covergroup cg_pkt with function sample(phase_e ph, err_e err, int nmsg, int ifg);
+    option.per_instance = 1;
+    cp_phase : coverpoint ph;
+    cp_err   : coverpoint err;
+    cp_nmsg  : coverpoint nmsg {
+      bins one   = {1};
+      bins few   = {[2:4]};
+      bins many  = {[5:8]};
+      bins dense = {[9:16]};
+    }
+    cp_ifg   : coverpoint ifg {
+      bins minimum   = {MIN_IFG};
+      bins short_gap = {[MIN_IFG+1:40]};
+      bins long_gap  = {[41:200]};
+    }
+    x_phase_ifg : cross cp_phase, cp_ifg {
+      // Phases B and C always run at the minimum gap
+      ignore_bins fixed_gap = binsof(cp_phase) intersect {PH_B, PH_C} &&
+                              !binsof(cp_ifg.minimum);
+    }
+  endgroup
+
+  cg_msg cov_msg = new();
+  cg_pkt cov_pkt = new();
+
+  // Hits per bin of x_type_depth (type add, delete, exec, cancel by depth empty, shallow,
+  // deep, full), so the generator can aim at the bins still empty
+  int x_hit [4][4];
+
+  // Directed top-up. While topup_type >= 0, gen_message builds only that message type.
+  int topup_type  = -1;    // itch_e to build, -1 when off
+  int topup_asset = -1;    // asset of the target book, -1 for any
+  int topup_bin   = -1;    // depth bin of the target book, -1 for any
+  bit topup_side  = 1'b0;  // side of the target book
+
+  function automatic int depth_bin(int depth);
+    return (depth == 0) ? 0 : (depth < 8) ? 1 : (depth < NUM_LEVELS) ? 2 : 3;
+  endfunction
+
+  int out_hit [book_out_e];  // hits per book outcome of an Add
+  bit topup_worst = 1'b0;    // top-up Add below the last level of a full book
+
+  function automatic void x_note(itch_e t, int depth, book_out_e bo);
+    if (t != M_REPLACE) begin
+      x_hit[int'(t)][depth_bin(depth)]++;
+    end
+    if (t == M_ADD) begin
+      out_hit[bo]++;
+    end
+  endfunction
+
+  // Packet builder. Host 192.168.0.2 to FPGA 192.168.0.1, UDP port 50001 (parser packet filter).
+  localparam logic [31:0] SRC_IP   = HOST_IP;
+  localparam logic [31:0] DST_IP   = FPGA_IP;
+  localparam logic [15:0] SRC_PORT = 16'd1234;
+  localparam logic [15:0] DST_PORT = 16'd50001;
+
+  logic [7:0] pkt [0:2047];  // IP packet under construction, from the IPv4 header
+  int         pkt_len;       // bytes in pkt
+
+  task automatic put8(input logic [7:0] v);
+    pkt[pkt_len] = v;
+    pkt_len++;
+  endtask
+
+  task automatic put16(input logic [15:0] v);
+    put8(v[15:8]);
+    put8(v[7:0]);
+  endtask
+
+  task automatic put32(input logic [31:0] v);
+    put16(v[31:16]);
+    put16(v[15:0]);
+  endtask
+
+  task automatic put48(input logic [47:0] v);
+    put16(v[47:32]);
+    put32(v[31:0]);
+  endtask
+
+  task automatic put64(input logic [63:0] v);
+    put32(v[63:32]);
+    put32(v[31:0]);
+  endtask
+
+  // IPv4 and UDP headers and the packet header, with the lengths and counts left for finalize_packet
+  task automatic build_encap();
+    pkt_len = 0;
+    put8(8'h45);      // IPv4, 20-byte header
+    put8(8'h00);      // type of service
+    put16(16'd0);     // total length, patched by finalize_packet
+    put16(16'd0);     // identification
+    put16(16'h4000);  // flags, don't fragment
+    put8(8'd64);      // TTL
+    put8(8'd17);      // protocol, UDP
+    put16(16'd0);     // header checksum
+    put32(SRC_IP);
+    put32(DST_IP);
+    put16(SRC_PORT);
+    put16(DST_PORT);
+    put16(16'd0);     // UDP length, patched by finalize_packet
+    put16(16'd0);     // UDP checksum, patched by finalize_packet
+    for (int i = 0; i < 10; i++) begin
+      put8(8'h20);    // session
+    end
+    put64(64'd1);     // sequence number
+    put16(16'd0);     // message count, patched by finalize_packet
+  endtask
+
+  task automatic itch_add(input int locate, input int rf, input bit side,
+                          input logic [31:0] shares, input logic [31:0] price);
+    put16(16'd36);  // message length
+    put8("A");
+    put16(16'(locate));
+    put16(16'd0);
+    put48(48'd0);
+    put64(64'(rf));
+    put8(side == SIDE_BID ? "B" : "S");
+    put32(shares);
+    put64(64'h4141414120202020);
+    put32(price);
+  endtask
+
+  task automatic itch_delete(input int locate, input int rf);
+    put16(16'd19);  // message length
+    put8("D");
+    put16(16'(locate));
+    put16(16'd0);
+    put48(48'd0);
+    put64(64'(rf));
+  endtask
+
+  task automatic itch_exec(input int locate, input int rf, input logic [31:0] sh);
+    put16(16'd31);  // message length
+    put8("E");
+    put16(16'(locate));
+    put16(16'd0);
+    put48(48'd0);
+    put64(64'(rf));
+    put32(sh);
+    put64(64'd0);
+  endtask
+
+  task automatic itch_cancel(input int locate, input int rf, input logic [31:0] sh);
+    put16(16'd23);  // message length
+    put8("X");
+    put16(16'(locate));
+    put16(16'd0);
+    put48(48'd0);
+    put64(64'(rf));
+    put32(sh);
+  endtask
+
+  task automatic itch_replace(input int locate, input int orf, input int nrf,
+                              input logic [31:0] sh, input logic [31:0] tick_price);
+    put16(16'd35);  // message length
+    put8("U");
+    put16(16'(locate));
+    put16(16'd0);
+    put48(48'd0);
+    put64(64'(orf));
+    put64(64'(nrf));
+    put32(sh);
+    put32(tick_price);
+  endtask
+
+  // Patch the lengths, the message count and the UDP checksum, and apply the IP and UDP errors
+  task automatic finalize_packet(input int nmsg, input err_e err);
+    int unsigned sum;
+    int          udp_l;
+    logic [15:0] csum;
+    logic [7:0]  hi, lo;
+
+    pkt[46] = 8'(nmsg >> 8);
+    pkt[47] = 8'(nmsg);
+    pkt[2]  = 8'(pkt_len >> 8);
+    pkt[3]  = 8'(pkt_len);
+    udp_l   = pkt_len - 20;
+    pkt[24] = 8'(udp_l >> 8);
+    pkt[25] = 8'(udp_l);
+    pkt[26] = 8'h00;
+    pkt[27] = 8'h00;
+    if (err == E_PORT) begin
+      pkt[22] = 8'(16'(DST_PORT + 1) >> 8);
+      pkt[23] = 8'(DST_PORT + 1);
+    end
+
+    // UDP checksum over the pseudo header, the UDP header and the payload
+    sum  = 0;
+    sum += 32'(SRC_IP[31:16]);
+    sum += 32'(SRC_IP[15:0]);
+    sum += 32'(DST_IP[31:16]);
+    sum += 32'(DST_IP[15:0]);
+    sum += 32'h0000_0011;
+    sum += 32'(udp_l);
+    for (int i = 20; i < pkt_len; i += 2) begin
+      hi   = pkt[i];
+      lo   = (i + 1 < pkt_len) ? pkt[i+1] : 8'h00;
+      sum += 32'({hi, lo});
+    end
+    sum  = (sum & 32'h0000_FFFF) + (sum >> 16);
+    sum  = (sum & 32'h0000_FFFF) + (sum >> 16);
+    csum = ~sum[15:0];
+    if (csum == 16'h0000) begin
+      csum = 16'hFFFF;
+    end
+    if (err == E_UDP_CSUM) begin
+      csum = csum ^ 16'h0101;  // still non-zero, because 0 would mean no checksum
+      if (csum == 16'h0000) begin
+        csum = 16'h0202;
+      end
+    end
+    pkt[26] = csum[15:8];
+    pkt[27] = csum[7:0];
+    if (err == E_PROTO) begin
+      pkt[9] = 8'd6;  // IPv4 protocol 6, TCP
+    end
+  endtask
+
+  // RGMII driver. Nibbles change mid-phase, never on the clock edge.
+  task automatic send_byte(input logic [7:0] data);
+    @(negedge rgmii_rx_clk);
+    #2;
+    rgmii_rxd    = data[3:0];
+    rgmii_rx_ctl = 1'b1;
+    @(posedge rgmii_rx_clk);
+    #2;
+    rgmii_rxd    = data[7:4];
+    rgmii_rx_ctl = 1'b1;
+  endtask
+
+  realtime    t_last_byte;
+  int         max_frame_bytes = 0;      // longest frame sent on the wire, for the F6 bound
+  lat_tracker lat             = new();  // F7 latency bound from each order's own frame
+  realtime    t_first_byte;
+
+  // F7. Feeds lat_tracker the gateway handshake every core clock
+  always @(negedge dut.core_clk) begin
+    if (dut.core_rst_n) begin
+      lat.clk(dut.tx_tvalid, dut.trade_tready, $realtime);
+    end
+  end
+
+  // Send one frame with a gap after it. The frame carries pkt, with the faults of err.
+  task automatic send_packet(input int ifg_cycles, input err_e err);
+    logic [7:0]  frame [0:2047];
+    int          frame_len;
+    logic [31:0] crc;
+
+    for (int i = 0; i < 6; i++) begin
+      frame[i] = 8'hAA;  // destination MAC
+    end
+    for (int i = 6; i < 12; i++) begin
+      frame[i] = 8'hBB;  // source MAC
+    end
+    if (err == E_ETHERTYPE) begin
+      frame[12] = 8'h86;
+      frame[13] = 8'hDD;
+    end else begin
+      frame[12] = 8'h08;
+      frame[13] = 8'h00;
+    end
+    for (int i = 0; i < pkt_len; i++) begin
+      frame[14 + i] = pkt[i];
+    end
+    frame_len = 14 + pkt_len;
+    if (frame_len + 12 > max_frame_bytes) begin
+      max_frame_bytes = frame_len + 12;  // plus preamble, SFD and FCS
+    end
+
+    crc = 32'hFFFF_FFFF;
+    for (int i = 0; i < frame_len; i++) begin
+      crc = crc32_byte(crc, frame[i]);
+    end
+    crc = ~crc;
+    if (err == E_FCS) begin
+      crc = crc ^ 32'h0000_0100;
+    end
+
+    t_first_byte = $realtime;
+    for (int i = 0; i < 7; i++) begin
+      send_byte(8'h55);
+    end
+    send_byte(8'hD5);
+    for (int i = 0; i < frame_len; i++) begin
+      send_byte(frame[i]);
+    end
+    send_byte(crc[7:0]);
+    send_byte(crc[15:8]);
+    send_byte(crc[23:16]);
+    send_byte(crc[31:24]);
+
+    @(negedge rgmii_rx_clk);
+    #2;
+    rgmii_rx_ctl = 1'b0;
+    rgmii_rxd    = 4'h0;
+    t_last_byte  = $realtime;
+    lat.frame(t_first_byte, t_last_byte);
+    repeat (ifg_cycles) @(posedge rgmii_rx_clk);
+  endtask
+
+  // P1. Top-of-book checks, deferred so the next packet can go out at the minimum gap. Each
+  // compares the model's top SETTLE_NS after the packet, before the next packet can change it.
+  class tob_snap;
+    realtime due;  // time to compare
+    string   tag;  // names the packet in a failure
+    lvl_t    bid [NUM_ASSETS];
+    lvl_t    ask [NUM_ASSETS];
+  endclass
+
+  tob_snap tob_q [$];
+  int      tob_mismatches = 0;
+
+  function automatic void queue_tob_check(string tag);
+    tob_snap s;
+    s     = new();
+    s.due = t_last_byte + SETTLE_NS;
+    s.tag = tag;
+    for (int a = 0; a < NUM_ASSETS; a++) begin
+      s.bid[a] = ref_books[a][SIDE_BID].level(0);
+      s.ask[a] = ref_books[a][SIDE_ASK].level(0);
+    end
+    tob_q.push_back(s);
+  endfunction
+
+  initial begin : tob_checker
+    tob_snap s;
+    forever begin
+      wait (tob_q.size() > 0);
+      s = tob_q.pop_front();
+      if ($realtime < s.due) begin
+        #(s.due - $realtime);
+      end
+      for (int a = 0; a < NUM_ASSETS; a++) begin
+        checks++;
+        if (dut.tob_bid_price[a] !== s.bid[a].level_price || dut.tob_bid_qty[a] !== s.bid[a].qty ||
+            dut.tob_ask_price[a] !== s.ask[a].level_price || dut.tob_ask_qty[a] !== s.ask[a].qty) begin
+          tob_mismatches++;
+          errors++;
+          $display("  [FAIL] P1 %s asset %0d ToB: got {%0d,%0d / %0d,%0d} expected {%0d,%0d / %0d,%0d}",
+                   s.tag, a,
+                   dut.tob_bid_price[a], dut.tob_bid_qty[a],
+                   dut.tob_ask_price[a], dut.tob_ask_qty[a],
+                   s.bid[a].level_price, s.bid[a].qty, s.ask[a].level_price, s.ask[a].qty);
+        end
+      end
+    end
+  end
+
+  // F1 to F7. Egress frames, checked as the monitor delivers them.
+  rgmii_tx_monitor u_txmon (
+    .clk    (rgmii_rx_clk),
+    .txd    (rgmii_txd),
+    .tx_ctl (rgmii_tx_ctl)
+  );
+
+  int unsigned frames_checked = 0;
+  int unsigned frame_defects  = 0;
+  int unsigned last_userref   = 0;
+  int unsigned frames_in [phase_e];  // frames checked per phase
+  int unsigned lat_min        = 32'hFFFF_FFFF;
+  int unsigned lat_max        = 0;
+  int unsigned n_side_buy     = 0;
+  int unsigned n_side_sell    = 0;
+  phase_e      cur_phase      = PH_A;
+
+  // F6 upper bound. An order waits for its frame's verdict, then for the TX Generator, so the
+  // bound adds the wire time of the longest frame and the drain of a full order queue to LAT_MAX.
+  localparam int LAT_QUEUE_TICKS = 8 * 207;  // a full order queue, one 920 ns OUCH frame each
+
+  initial begin : egress_checker
+    egress_frame fr;
+    ouch_enter_t o;
+    string       errs[$];
+    int          lat_hi;
+    string       lat_msg;
+    forever begin
+      wait (u_txmon.frames.size() > 0);
+      fr = u_txmon.frames.pop_front();
+      checks += check_egress_frame(fr, dut.DST_MAC, o, errs);
+      if (errs.size() == 0) begin
+        checks++;
+        if (o.qty > LOT_SIZE) begin
+          errs.push_back($sformatf("quantity %0d above LOT_SIZE %0d", o.qty, LOT_SIZE));
+        end
+        checks++;
+        if (o.userref <= last_userref) begin
+          errs.push_back($sformatf("UserRefNum %0d did not advance past %0d",
+                                   o.userref, last_userref));
+        end
+        last_userref = o.userref;
+        checks++;
+        lat_hi = LAT_MAX + int'(real'(max_frame_bytes) * 8.0 / CORE_PERIOD_NS) + 1
+                 + LAT_QUEUE_TICKS;
+        if (o.latency < LAT_MIN || o.latency > lat_hi) begin
+          errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
+                                   o.latency, LAT_MIN, lat_hi));
+        end
+        checks++;
+        lat_msg = lat.check(int'(o.latency));
+        if (lat_msg != "") begin
+          errs.push_back(lat_msg);
+        end
+        if (o.latency < lat_min) begin
+          lat_min = o.latency;
+        end
+        if (o.latency > lat_max) begin
+          lat_max = o.latency;
+        end
+        if (o.side == 8'h42) begin
+          n_side_buy++;
+        end else begin
+          n_side_sell++;
+        end
+      end
+      if (errs.size() != 0) begin
+        errors++;
+        frame_defects++;
+        foreach (errs[i]) begin
+          $display("  [FAIL] egress frame %0d: %s", frames_checked, errs[i]);
+        end
+      end
+      frames_in[cur_phase]++;
+      frames_checked++;
+    end
+  end
+
+  // Stimulus generators, one object per class
+  msg_kind    msg_gen;
+  shared_kind shared_gen;
+  pick_body   pick_gen;
+  reduce_amt  reduce_gen;
+  pkt_kind    pkt_kind_gen;
+  err_pick    err_gen;
+  pkt_body    pkt_body_gen;
+
+  int unsigned n_type [itch_e];  // messages applied to the model, per type
+  int unsigned n_err  [err_e];   // packets sent per error type
+
+  // How gen_message picks the message type
+  typedef enum int {
+    MODE_MIX,  // a random type
+    MODE_DEL,  // Deletes only
+    MODE_ADD   // Adds only
+  } mode_e;
+
+  // Adds one message to the packet under construction. With apply 0, for a filtered frame,
+  // the model is left as it is. emitted is 0 if no message could be built.
+  task automatic gen_message(input bit apply, input mode_e mode, output bit emitted);
+    itch_e              t;
+    int                 a, r, nr, idx, depth;
+    bit                 s;
+    int                 target_refs[$];
+    logic [PRICE_W-1:0] fp[$], shared_list[$];
+    logic [PRICE_W-1:0] tick_price;
+    logic [QTY_W-1:0]   sh;
+    book_out_e          bo;
+    bit                 use_shared;
+
+    emitted = 1'b0;
+    if (!msg_gen.randomize()) begin
+      $fatal(1, "msg_kind randomize() failed");
+    end
+    t = (mode == MODE_DEL) ? M_DELETE : (mode == MODE_ADD) ? M_ADD : msg_gen.t;
+    targets(target_refs);
+
+    // Fill the books first, and with nothing to target make an Add
+    if (mode == MODE_MIX && (live_refs.size() < 8 || target_refs.size() == 0)) begin
+      t = M_ADD;
+    end
+    if (mode == MODE_DEL && target_refs.size() == 0) begin
+      return;
+    end
+
+    // Directed top-up (see topup). It fixes the type, the book and the depth bin.
+    if (topup_type >= 0) begin
+      int sel[$];
+      sel = {};
+      t = itch_e'(topup_type);
+      if (t != M_ADD) begin
+        foreach (target_refs[i]) begin
+          if ((topup_asset < 0 || (order_asset[target_refs[i]] == topup_asset &&
+                                   order_side[target_refs[i]] == topup_side)) &&
+              (topup_bin < 0 ||
+               depth_bin(ref_books[order_asset[target_refs[i]]]
+                                  [order_side[target_refs[i]]].depth()) == topup_bin)) begin
+            sel.push_back(target_refs[i]);
+          end
+        end
+        target_refs = sel;
+        if (target_refs.size() == 0) begin
+          return;
+        end
+      end
+    end
+
+    if (t == M_ADD) begin
+      a = int'(msg_gen.asset);
+      s = msg_gen.side;
+
+      // With msg_gen.worst, move this Add to a full book if there is one and keep only prices
+      // worse than its last level, so the book's drop path (ADD_DROP) is reached on every seed.
+      if (msg_gen.worst && ref_books[a][s].depth() != NUM_LEVELS) begin
+        for (int aa = 0; aa < NUM_ASSETS; aa++) begin
+          for (int ss = 0; ss < 2; ss++) begin
+            if (ref_books[aa][ss].depth() == NUM_LEVELS) begin
+              a = aa;
+              s = ss;
+            end
+          end
+        end
+      end
+      if (topup_type >= 0 && topup_asset >= 0) begin
+        a = topup_asset;
+        s = topup_side;
+      end
+      if (topup_worst) begin
+        msg_gen.worst = 1'b1;
+      end
+      free_prices(a, s, fp);
+      shared_prices(a, s, shared_list);
+      if (!shared_gen.randomize()) begin
+        $fatal(1, "shared_kind randomize() failed");
+      end
+      use_shared = shared_gen.shared && shared_list.size() > 0 && !msg_gen.worst && topup_type < 0;
+
+      // Use four ticks outside the pool on the worse side. A bid goes below the pool and an
+      // ask above the phase C prices.
+      if (msg_gen.worst && ref_books[a][s].depth() == NUM_LEVELS) begin
+        logic [PRICE_W-1:0] w[$];
+        for (int k = 1; k <= 4; k++) begin
+          logic [PRICE_W-1:0] outside_price;
+          outside_price = (s == SIDE_BID) ? PRICE_W'(PRICE_BASE - PRICE_STEP * k)
+                                          : PRICE_W'(PRICE_BASE + PRICE_STEP * (PRICE_TICKS + 1 + k));
+          if (!ref_books[a][s].has(outside_price)) begin
+            w.push_back(outside_price);
+          end
+        end
+        if (w.size() > 0) begin
+          fp = w;
+        end
+      end
+      if (use_shared) begin
+        fp = shared_list;
+      end
+      r = apply ? alloc_ref() : (free_refs.size() > 0 ? free_refs[0] : 0);
+      if (fp.size() == 0 || r == 0) begin
+        return;
+      end
+      pick_gen.n_pick = fp.size();
+      if (!pick_gen.randomize()) begin
+        $fatal(1, "pick_body randomize() failed");
+      end
+      tick_price = fp[pick_gen.pick];
+      itch_add(a, r, s, pick_gen.shares, tick_price);
+      emitted = 1'b1;
+      if (!apply) begin
+        return;
+      end
+      depth = ref_books[a][s].depth();
+      bo    = ref_books[a][s].add(tick_price, pick_gen.shares, idx);
+      if (bo == ADD_AGG) begin
+        n_agg++;
+      end
+      ref_born(r, a, s, tick_price, pick_gen.shares);
+      n_type[M_ADD]++;
+      x_note(M_ADD, depth, bo);
+      cov_msg.sample(M_ADD, msg_gen.how, s, a, depth, bo);
+      return;
+    end
+
+    pick_gen.n_pick = target_refs.size();
+    if (!pick_gen.randomize()) begin
+      $fatal(1, "pick_body randomize() failed");
+    end
+    r     = target_refs[pick_gen.pick];
+    a     = order_asset[r];
+    s     = order_side[r];
+    depth = ref_books[a][s].depth();
+
+    case (t)
+      M_DELETE: begin
+        itch_delete(a, r);
+        emitted = 1'b1;
+        if (!apply) begin
+          return;
+        end
+        bo = reduce_order(r, order_shares[r]);
+      end
+
+      M_EXEC, M_CANCEL: begin
+        reduce_gen.how = msg_gen.how;
+        reduce_gen.cur = order_shares[r];
+        if (!reduce_gen.randomize()) begin
+          $fatal(1, "reduce_amt randomize() failed");
+        end
+        if (t == M_EXEC) begin
+          itch_exec(a, r, reduce_gen.taken);
+        end else begin
+          itch_cancel(a, r, reduce_gen.taken);
+        end
+        emitted = 1'b1;
+        if (!apply) begin
+          return;
+        end
+        bo = reduce_order(r, reduce_gen.taken);
+      end
+
+      default: begin  // M_REPLACE
+        free_prices(a, s, fp);
+        shared_prices(a, s, shared_list);
+        if (!shared_gen.randomize()) begin
+          $fatal(1, "shared_kind randomize() failed");
+        end
+        if (shared_gen.shared && shared_list.size() > 0) begin
+          fp = shared_list;
+        end
+        nr = apply ? alloc_ref() : (free_refs.size() > 0 ? free_refs[0] : 0);
+        if (fp.size() == 0 || nr == 0) begin
+          return;
+        end
+        pick_gen.n_pick = fp.size();
+        if (!pick_gen.randomize()) begin
+          $fatal(1, "pick_body randomize() failed");
+        end
+        tick_price = fp[pick_gen.pick];
+        sh         = pick_gen.shares;
+        itch_replace(a, r, nr, sh, tick_price);
+        emitted = 1'b1;
+        if (!apply) begin
+          return;
+        end
+        void'(reduce_order(r, order_shares[r]));
+        depth = ref_books[a][s].depth();
+        bo    = ref_books[a][s].add(tick_price, sh, idx);
+        if (bo == ADD_AGG) begin
+          n_agg++;
+        end
+        ref_born(nr, a, s, tick_price, sh);
+      end
+    endcase
+
+    n_type[t]++;
+    x_note(t, depth, bo);
+    cov_msg.sample(t, msg_gen.how, s, a, depth, bo);
+  endtask
+
+  // Build and send one random packet of up to nmsg messages, or nothing if none can be built
+  task automatic run_packet(input phase_e ph, input int nmsg, input int ifg,
+                            input err_e err, input mode_e mode, input string tag);
+    int built;
+    bit ok, apply;
+    apply = (err == E_NONE || err == E_FCS || err == E_UDP_CSUM);
+    built = 0;
+    build_encap();
+    for (int m = 0; m < nmsg; m++) begin
+      gen_message(apply, mode, ok);
+      if (ok) begin
+        built++;
+      end
+    end
+    if (built == 0) begin
+      return;
+    end
+    finalize_packet(built, err);
+    send_packet(ifg, err);
+    queue_tob_check(tag);
+    n_err[err]++;
+    cov_pkt.sample(ph, err, built, ifg);
+  endtask
+
+  // Deepest book (book_asset, book_side) whose depth is at most hi. book_depth is -1 if none.
+  function automatic void pick_book(input int hi, output int book_asset, output int book_side,
+                                    output int book_depth);
+    int d;
+    book_asset = 0;
+    book_side  = 0;
+    book_depth = -1;
+    for (int aa = 0; aa < NUM_ASSETS; aa++) begin
+      for (int ss = 0; ss < 2; ss++) begin
+        d = ref_books[aa][ss].depth();
+        if (d <= hi && d > book_depth) begin
+          book_asset = aa;
+          book_side  = ss;
+          book_depth = d;
+        end
+      end
+    end
+  endfunction
+
+  // Add to a book until its depth is lo. It stops early if x_hit[type_idx][bin_idx] is hit on
+  // the way or an Add makes no progress.
+  task automatic fill_book(input int book_asset, input int book_side, input int lo,
+                           input int type_idx, input int bin_idx);
+    int book_depth;
+    book_depth  = ref_books[book_asset][book_side].depth();
+    topup_asset = book_asset;
+    topup_side  = bit'(book_side);
+    while (book_depth < lo && (type_idx < 0 || x_hit[type_idx][bin_idx] == 0)) begin
+      topup_type = int'(M_ADD);
+      run_packet(PH_A, (lo - book_depth > 12) ? 12 : lo - book_depth, 40, E_NONE, MODE_ADD,
+                 $sformatf("top-up fill %0d/%0d", type_idx, bin_idx));
+      if (ref_books[book_asset][book_side].depth() == book_depth) begin
+        break;  // no progress
+      end
+      book_depth = ref_books[book_asset][book_side].depth();
+    end
+    topup_type  = -1;
+    topup_asset = -1;
+  endtask
+
+  // Top-up after phase A. For each x_type_depth bin random traffic left empty, it fills a book
+  // to that depth and sends one message of the missing type, so no bin depends on the seed.
+  task automatic topup();
+    for (int type_idx = int'(M_ADD); type_idx <= int'(M_CANCEL); type_idx++) begin
+      for (int bin_idx = 1; bin_idx <= 3; bin_idx++) begin
+        for (int tries = 0; x_hit[type_idx][bin_idx] == 0 && tries < 4; tries++) begin
+          int lo, hi, book_asset, book_side, book_depth;
+          lo = (bin_idx == 1) ? 1 : (bin_idx == 2) ? 8 : NUM_LEVELS;
+          hi = (bin_idx == 1) ? 7 : (bin_idx == 2) ? NUM_LEVELS - 1 : NUM_LEVELS;
+          pick_book(hi, book_asset, book_side, book_depth);
+          if (book_depth < 0) begin
+            break;
+          end
+          fill_book(book_asset, book_side, lo, type_idx, bin_idx);
+          if (x_hit[type_idx][bin_idx] == 0) begin
+            topup_type  = type_idx;
+            topup_bin   = bin_idx;
+            topup_asset = book_asset;
+            topup_side  = bit'(book_side);
+            run_packet(PH_A, 1, 40, E_NONE, MODE_MIX, $sformatf("top-up %0d/%0d", type_idx, bin_idx));
+            topup_type  = -1;
+            topup_asset = -1;
+            topup_bin   = -1;
+          end
+        end
+      end
+    end
+
+    // Adds into a full book, to evict the last level or drop below it
+    for (int k = 0; k < 2; k++) begin
+      book_out_e want;
+      want = (k == 0) ? ADD_EVICT : ADD_DROP;
+      for (int tries = 0; out_hit[want] == 0 && tries < 8; tries++) begin
+        int book_asset, book_side, book_depth;
+        pick_book(NUM_LEVELS, book_asset, book_side, book_depth);
+        fill_book(book_asset, book_side, NUM_LEVELS, -1, 0);
+        topup_type  = int'(M_ADD);
+        topup_asset = book_asset;
+        topup_side  = bit'(book_side);
+        topup_worst = (want == ADD_DROP);
+        run_packet(PH_A, 1, 40, E_NONE, MODE_ADD, $sformatf("top-up out %0d", k));
+        topup_type  = -1;
+        topup_asset = -1;
+        topup_worst = 1'b0;
+      end
+    end
+  endtask
+
+  // Coverage report, one C4 check per coverpoint and cross. The (covered, total) form of
+  // get_inst_coverage() crashes the xsim 2025.2 kernel (see order_book_crv_tb).
+  task automatic cov_line(input string name, input real pct);
+    checks++;
+    if (pct < 100.0) begin
+      errors++;
+      $display("  [FAIL] C4 coverage %-14s %5.1f%%", name, pct);
+    end else begin
+      $display("  [ ok ] C4 coverage %-14s %5.1f%%", name, pct);
+    end
+  endtask
+
+  task automatic report_coverage();
+    cov_line("cg_msg.type",    cov_msg.cp_type.get_inst_coverage());
+    cov_line("cg_msg.replace", cov_msg.cp_repl.get_inst_coverage());
+    cov_line("cg_msg.reduce",  cov_msg.cp_reduce.get_inst_coverage());
+    if (SHARED_PCT != 0) begin
+      cov_line("cg_msg.add_agg", cov_msg.cp_agg.get_inst_coverage());
+    end
+    if (STALE_REFS != 0) begin
+      cov_line("cg_msg.miss",    cov_msg.cp_miss.get_inst_coverage());
+    end
+    cov_line("cg_msg.side",    cov_msg.cp_side.get_inst_coverage());
+    cov_line("cg_msg.asset",   cov_msg.cp_asset.get_inst_coverage());
+    cov_line("cg_msg.depth",   cov_msg.cp_depth.get_inst_coverage());
+    cov_line("cg_msg.out",     cov_msg.cp_out.get_inst_coverage());
+    cov_line("cg_msg.x_depth", cov_msg.x_type_depth.get_inst_coverage());
+    cov_line("cg_msg.x_red",   cov_msg.x_reduce_side.get_inst_coverage());
+    cov_line("cg_pkt.phase",   cov_pkt.cp_phase.get_inst_coverage());
+    cov_line("cg_pkt.err",     cov_pkt.cp_err.get_inst_coverage());
+    cov_line("cg_pkt.nmsg",    cov_pkt.cp_nmsg.get_inst_coverage());
+    cov_line("cg_pkt.ifg",     cov_pkt.cp_ifg.get_inst_coverage());
+    cov_line("cg_pkt.x_ifg",   cov_pkt.x_phase_ifg.get_inst_coverage());
+    $display("  coverage total: %0.1f%%",
+             (cov_msg.get_inst_coverage() + cov_pkt.get_inst_coverage()) / 2.0);
+  endtask
+
+  // Main. Reset, phases A to C, a drain, then the end-of-run checks.
+  initial begin
+    int                 nmsg, drops_before_c;
+    logic [PRICE_W-1:0] phase_c_price [2];
+
+    void'($value$plusargs("SEED=%d",        SEED));
+    void'($value$plusargs("NPKT_A=%d",      N_PKT_A));
+    void'($value$plusargs("NPKT_B=%d",      N_PKT_B));
+    void'($value$plusargs("NPKT_C=%d",      N_PKT_C));
+    void'($value$plusargs("ERR_PCT=%d",     ERR_PCT));
+    void'($value$plusargs("REPLACE_PCT=%d", REPLACE_PCT));
+    void'($value$plusargs("STALE_REFS=%d",  STALE_REFS));
+    void'($value$plusargs("SHARED_PCT=%d",  SHARED_PCT));
+    if (SHARED_PCT > 100) begin
+      SHARED_PCT = 100;
+    end
+    process::self().srandom(SEED);
+    msg_gen              = new();
+    shared_gen           = new();
+    shared_gen.pct       = SHARED_PCT;
+    pick_gen             = new();
+    reduce_gen           = new();
+    pkt_kind_gen         = new();
+    err_gen              = new();
+    pkt_body_gen         = new();
+    msg_gen.w_replace    = REPLACE_PCT;
+    pkt_kind_gen.err_pct = ERR_PCT;
+
+    $display("\n==============================================================");
+    $display(" CommonTrader constrained-random integration bench");
+    $display("   seed = %0d   packets = %0d/%0d/%0d (A/B/C)",
+             SEED, N_PKT_A, N_PKT_B, N_PKT_C);
+    $display("   error frames %0d%%, replace weight %0d, stale refs %0d, shared %0d%%",
+             ERR_PCT, REPLACE_PCT, STALE_REFS, SHARED_PCT);
+    $display("==============================================================");
+
+    sys_rst_n        = 1'b0;
+    rgmii_rxd        = 4'h0;
+    rgmii_rx_ctl     = 1'b0;
+    hw_kill_switch_n = 1'b1;  // active low, so idle high means kill not asserted
+    t_last_byte      = 0;
+
+    for (int r = 1; r < REF_POOL; r++) begin
+      free_refs.push_back(r);
+    end
+    for (int r = 0; r < REF_POOL; r++) begin
+      order_live[r] = 1'b0;
+    end
+    for (int a = 0; a < NUM_ASSETS; a++) begin
+      for (int s = 0; s < 2; s++) begin
+        ref_books[a][s] = new(s);
+      end
+    end
+    for (int t = M_ADD; t <= M_REPLACE; t++) begin
+      n_type[itch_e'(t)] = 0;
+    end
+    for (int e = E_NONE; e <= E_PROTO; e++) begin
+      n_err[err_e'(e)] = 0;
+    end
+    for (int p = PH_A; p <= PH_C; p++) begin
+      frames_in[phase_e'(p)] = 0;
+    end
+
+    #10_000;  // reset key held 10 us, longer than the 5 us SIM_FAST_TIMERS debounce
+    sys_rst_n = 1'b1;
+
+    // phy_rst_n (RX and TX MAC side) is released after core_rst_n, so wait for both
+    wait(dut.core_rst_n && dut.phy_rst_n);
+    @(posedge dut.core_clk);
+
+    // Phase A. Mixed random traffic, random gaps and error frames.
+    $display("\n[Phase A] mixed random traffic, random gaps, %0d%% error frames", ERR_PCT);
+    cur_phase = PH_A;
+    for (int p = 0; p < N_PKT_A; p++) begin
+      err_e err;
+      if (!pkt_kind_gen.randomize()) begin
+        $fatal(1, "pkt_kind randomize() failed");
+      end
+      err = E_NONE;
+      if (pkt_kind_gen.is_err) begin
+        if (!err_gen.randomize()) begin
+          $fatal(1, "err_pick randomize() failed");
+        end
+        err = err_gen.err;
+      end
+      pkt_body_gen.ifg_kind = pkt_kind_gen.ifg_kind;
+      pkt_body_gen.nmsg_lo  = 1;
+      pkt_body_gen.nmsg_hi  = 12;
+      if (!pkt_body_gen.randomize()) begin
+        $fatal(1, "pkt_body randomize() failed");
+      end
+      run_packet(PH_A, pkt_body_gen.nmsg, pkt_body_gen.ifg, err, MODE_MIX, $sformatf("A pkt %0d", p));
+    end
+
+    topup();
+
+    // Phase B. Dense packets of Deletes, the shortest ITCH message, at the minimum gap, for the
+    // tightest msg_done spacing. Adds refill the books when fewer than 6 orders can be targeted.
+    $display("\n[Phase B] minimum inter-frame gap, dense Delete packets");
+    cur_phase = PH_B;
+    for (int p = 0; p < N_PKT_B; p++) begin
+      int target_refs[$];
+      targets(target_refs);
+      if (target_refs.size() < 6) begin
+        run_packet(PH_B, 12, MIN_IFG, E_NONE, MODE_ADD, $sformatf("B refill %0d", p));
+      end else begin
+        pkt_body_gen.ifg_kind = IFG_MIN;
+        pkt_body_gen.nmsg_lo  = 6;
+        pkt_body_gen.nmsg_hi  = (target_refs.size() < 16) ? target_refs.size() : 16;
+        if (!pkt_body_gen.randomize()) begin
+          $fatal(1, "pkt_body randomize() failed");
+        end
+        run_packet(PH_B, pkt_body_gen.nmsg, MIN_IFG, E_NONE, MODE_DEL, $sformatf("B deletes %0d", p));
+      end
+    end
+
+    // Phase C. Adds and Deletes at two prices above the pool flip the best bid on every message.
+    // Price times LOT_SIZE stays under the gateway's value cap, so orders reach the drop path.
+    $display("\n[Phase C] best-bid flip on every message, minimum gap");
+    cur_phase = PH_C;
+    drops_before_c = int'(order_drop_count);
+    phase_c_price[0] = PRICE_W'(PRICE_BASE + PRICE_STEP * PRICE_TICKS);
+    phase_c_price[1] = PRICE_W'(PRICE_BASE + PRICE_STEP * (PRICE_TICKS + 1));
+    for (int p = 0; p < N_PKT_C; p++) begin
+      int idx;
+      build_encap();
+      for (int m = 0; m < 4; m++) begin
+        int r;
+        r = alloc_ref();
+        if (r == 0) begin
+          $fatal(1, "reference pool exhausted");
+        end
+        itch_add(0, r, SIDE_BID, 32'd50, phase_c_price[m % 2]);
+        void'(ref_books[0][SIDE_BID].add(phase_c_price[m % 2], 32'd50, idx));
+        ref_born(r, 0, SIDE_BID, phase_c_price[m % 2], 32'd50);
+        itch_delete(0, r);
+        void'(reduce_order(r, order_shares[r]));
+      end
+      finalize_packet(8, E_NONE);
+      send_packet(MIN_IFG, E_NONE);
+      queue_tob_check($sformatf("C pkt %0d", p));
+      n_type[M_ADD] += 4;
+      n_type[M_DELETE] += 4;
+      n_err[E_NONE]++;
+      cov_pkt.sample(PH_C, E_NONE, 8, MIN_IFG);
+    end
+
+    // Drain. First the deferred top-of-book checks, then any order still in flight.
+    wait (tob_q.size() == 0);
+    #(SETTLE_NS);
+    repeat (600) @(posedge rgmii_rx_clk);
+    wait (u_txmon.frames.size() == 0);
+    #1;
+
+    $display("\n  phase C orders dropped: %0d", int'(order_drop_count) - drops_before_c);
+    $display("  total orders dropped  : %0d", int'(order_drop_count));
+    $display("  egress frames         : %0d (A %0d, B %0d, C %0d), %0d buy / %0d sell",
+             frames_checked, frames_in[PH_A], frames_in[PH_B], frames_in[PH_C],
+             n_side_buy, n_side_sell);
+    if (frames_checked > 0) begin
+      $display("  latency telemetry     : %0d..%0d ticks", lat_min, lat_max);
+      $display("  %s", lat.report());
+    end
+    $display("  messages              : A %0d, D %0d, E %0d, X %0d, U %0d",
+             n_type[M_ADD], n_type[M_DELETE], n_type[M_EXEC], n_type[M_CANCEL],
+             n_type[M_REPLACE]);
+    $display("  packets by error type : none %0d, fcs %0d, udp_csum %0d, port %0d, ethertype %0d, proto %0d",
+             n_err[E_NONE], n_err[E_FCS], n_err[E_UDP_CSUM], n_err[E_PORT],
+             n_err[E_ETHERTYPE], n_err[E_PROTO]);
+    $display("  live orders left      : %0d", live_refs.size());
+    $display("  book events           : %0d agg adds, %0d shared-level kept, %0d reduce misses, %0d over-cancels",
+             n_agg, n_kept, n_miss, n_over);
+
+    // End-of-run checks
+    $display("\n[Checks]");
+    check_int("P1 packets with a ToB mismatch (per asset)", tob_mismatches, 0);
+    check_int("F  egress frames with a defect",      frame_defects,  0);
+    check_int("I1 RX CDC FIFO never back-pressured", inv_rx_stall,   0);
+    $display("  longest upd_tvalid wait: %0d cycles", stall_max);
+    check_int("I2 upd_tvalid never waited > 9 cycles", inv_book_stall, 0);
+    check_int("I3 tob_updated never asserted while busy", inv_upd_busy, 0);
+    check_int("I4 no X on telemetry or top-of-book", inv_x_seen,     0);
+    check_int("C1 TX CDC FIFO never overflowed",     int'(tx_fifo_overflow), 0);
+    check_min("C2 orders dropped during phase C",
+              int'(order_drop_count) - drops_before_c, 1);
+    check_min("C3 egress frames checked",            int'(frames_checked), 1);
+    check_int("C5 book reduce_miss_count vs model",
+              int'(dut.u_order_book.reduce_miss_count),
+              (n_miss > 16'hFFFF) ? 16'hFFFF : int'(n_miss));
+    if (SHARED_PCT != 0) begin
+      check_min("C6 Adds aggregated into a level",     int'(n_agg),  1);
+      check_min("C6 shared level kept, order died",    int'(n_kept), 1);
+    end
+    if (STALE_REFS != 0) begin
+      check_min("C6 reduce misses",                    int'(n_miss), 1);
+    end
+    check_min("C6 over-cancels (N > remaining)",     int'(n_over), 1);
+    check_min("C6 Replaces",                         int'(n_type[M_REPLACE]), 1);
+    $display("  bad frames sent %0d (fcs %0d, udp_csum %0d); frame_bad %0d, frame_good %0d; corrupt drops %0d",
+             n_err[E_FCS] + n_err[E_UDP_CSUM], n_err[E_FCS], n_err[E_UDP_CSUM],
+             n_frame_bad_seen, n_frame_good_seen, int'(dut.u_risk.corrupt_drop_count));
+    check_int("B1 orders at the TX Generator from a bad frame", n_bad_leak, 0);
+    check_int("B2 frame_bad pulses vs bad frames sent",
+              n_frame_bad_seen, int'(n_err[E_FCS] + n_err[E_UDP_CSUM]));
+
+    // Only E_FCS flips the FCS, the other error types keep a good one
+    check_int("B2b rx_bad_frame_count vs bad-FCS frames sent",
+              int'(dut.rx_bad_frame_count), int'(n_err[E_FCS]));
+    check_int("B3 frame_good pulses vs good frames sent",
+              n_frame_good_seen, int'(n_err[E_NONE]));
+    check_min("B4 orders dropped as corrupt",
+              int'(dut.u_risk.corrupt_drop_count), 1);
+
+    $display("\n[Coverage]");
+    report_coverage();
+
+    $display("\n==============================================================");
+    $display("  commontrader_crv_tb : %0d checks, %0d failures", checks, errors);
+    if (errors == 0) begin
+      $display("  RESULT: ALL TESTS PASSED");
+    end else begin
+      $display("  RESULT: %0d FAILURE(S)  (reproduce with +SEED=%0d)",
+               errors, SEED);
+    end
+    $display("==============================================================\n");
+    $finish;
+  end
+
+  // Watchdog
+  initial begin
+    #200_000_000;
+    $display("  [FAIL] watchdog timeout");
+    $display("  commontrader_crv_tb : %0d checks, %0d failures", checks, errors + 1);
+    $display("  RESULT: TIMEOUT");
+    $finish;
+  end
+
+endmodule

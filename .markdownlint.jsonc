@@ -1,0 +1,11 @@
+// markdownlint settings for this repo (VS Code extension and markdownlint-cli2).
+// Check: npx markdownlint-cli2 "**/*.md" "!sw/**" "!**/node_modules/**"
+{
+  "default": true,
+  // Tables, links and paths cannot wrap at 80 characters.
+  "MD013": false,
+  // Aligned table pipes break on every rename and render the same.
+  "MD060": false,
+  // <br> is the only way to break a line inside a table cell.
+  "MD033": { "allowed_elements": ["br"] }
+}

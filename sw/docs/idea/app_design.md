@@ -369,7 +369,7 @@ then book the real thing for the final measurement.
 
 1. **Several students per run.** Today the top level has one alpha engine
    ([commontrader_top.sv](../../../rtl/top/commontrader_top.sv)), but the chip is only
-   at about 5% LUT / FF use ([timing_closure.md](../../../docs/reports/timing_closure.md)).
+   at about 5% LUT / FF use ([hardware.md](../../../rtl/README.md#timing)).
    A batch bitstream could hold up to five students' engines, one per Stock Locate book,
    each student on their own book and scenario so they don't affect each other. That's up
    to 5x the capacity, at the cost of one scenario per student per run instead of 2–4. With
@@ -441,7 +441,7 @@ The board also gives the report its validation story: the house bot's strategy i
 the software engine too, so the same strategy runs in both and the simulator's hardware
 latency numbers come from real measurements. (Today the software template and the hardware
 strategy are different algorithms; see
-[hw_sw_interface.md §6](../../../docs/hw_sw_interface.md).)
+[hardware.md](../../../rtl/README.md#how-the-software-side-matches).)
 
 ---
 

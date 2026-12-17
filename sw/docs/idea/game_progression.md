@@ -338,7 +338,7 @@ The student writes one strategy (the HLS function from #45/#46). It is scored on
 - **Profit**, from the account the scheduler keeps for the board participant.
 - **Latency**, from the telemetry the board already sends: each OUCH datagram carries a
   2-byte trailer with the time from parser to TX in 4 ns ticks (see
-  [hw_sw_transport_gaps.md](../../../docs/hw_sw_transport_gaps.md)). This is measured on
+  [hardware.md](../../../rtl/README.md#how-the-software-side-matches)). This is measured on
   the chip, so it excludes network and OS jitter. That's the right number to score.
 
 The same strategy also gets an offline score first (Run, then Synthesise), where the HLS
@@ -364,7 +364,7 @@ the same time without changing the RTL:
   scenario's mailbox.
 
 This is a concrete answer to the open symbol-identity question in
-[hw_sw_interface.md](../../../docs/hw_sw_interface.md): option (a), with locates assigned
+[hardware.md](../../../rtl/README.md#wire-format): option (a), with locates assigned
 per scenario rather than per real ticker.
 
 Four separate schedulers avoid waiting on #21. Once #21 lands, one scheduler with four

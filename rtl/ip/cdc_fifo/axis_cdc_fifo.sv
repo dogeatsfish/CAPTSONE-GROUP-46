@@ -1,38 +1,36 @@
 //==============================================================================
-// axis_cdc_fifo  -  AXI4-Stream clock domain crossing FIFO
+// axis_cdc_fifo
 //
-// Thin AXI4-Stream shell around cdc_fifo. ONE module serves both crossings in
-// the design; only the clock hookup differs:
+// AXI-Stream wrapper around cdc_fifo that moves a stream between two clocks.
 //
-//   RX CDC FIFO :  s_axis_aclk = 125 MHz (RGMII)   m_axis_aclk = 250 MHz (core)
-//   TX CDC FIFO :  s_axis_aclk = 250 MHz (core)    m_axis_aclk = 125 MHz (RGMII)
+// One module serves both crossings, each with its own clocks and parameters. The
+// RX FIFO goes from the 125 MHz RGMII clock to the 225 MHz core clock. The TX FIFO
+// goes the other way. tlast is stored with tdata so packet framing survives.
 //
-// tlast rides through the FIFO alongside tdata so packet framing survives the
-// crossing -- losing it would leave the parser and TX MAC unable to find a
-// packet boundary.
+// The RX MAC cannot be held back, so on the RX side s_axis_tready must never go
+// low. There the read clock is faster than the write clock, so the depth only has
+// to absorb start-up skew.
 //
-// NOTE on the RX side: the RX MAC has no tready (the PHY cannot be
-// back-pressured), so s_axis_tready must never actually go low there. Size the
-// depth so it cannot: the read side runs at 2x the write rate, so the FIFO only
-// needs to absorb reset/startup skew, not sustained rate mismatch.
+// Clock is s_axis_aclk for the write (slave) side, s_axis_almost_full included,
+// and m_axis_aclk for the read (master) side. Latency is that of cdc_fifo.
+// See TODO.md, "250 MHz and leaner CDC FIFOs".
 //==============================================================================
 
 module axis_cdc_fifo #(
-  parameter int DATA_W = 8,             // tdata width
-  parameter int ADDR_W = 5,             // depth = 2**ADDR_W entries
-  parameter int ALMOST_FULL_THRESH = 0  // s_axis_almost_full when < THRESH free
+  parameter int DATA_W             = 8,  // tdata width
+  parameter int ADDR_W             = 5,  // depth is 2**ADDR_W entries
+  parameter int ALMOST_FULL_THRESH = 0   // free beats below this raise s_axis_almost_full
 )(
-  // --- write side (slave) ---------------------------------------------------
+  // Write side (slave)
   input  logic              s_axis_aclk,
   input  logic              s_axis_aresetn,
   input  logic [DATA_W-1:0] s_axis_tdata,
   input  logic              s_axis_tvalid,
   input  logic              s_axis_tlast,
   output logic              s_axis_tready,
-  output logic              s_axis_almost_full,   // write-domain: cannot fit a
-                                                  // further THRESH beats (0=off)
+  output logic              s_axis_almost_full,  // free beats below the threshold, never high if 0
 
-  // --- read side (master) ---------------------------------------------------
+  // Read side (master)
   input  logic              m_axis_aclk,
   input  logic              m_axis_aresetn,
   output logic [DATA_W-1:0] m_axis_tdata,
@@ -41,8 +39,10 @@ module axis_cdc_fifo #(
   input  logic              m_axis_tready
 );
 
-  logic              full, empty;
-  logic [DATA_W:0]   wr_word, rd_word;
+  logic            full;
+  logic            empty;
+  logic [DATA_W:0] wr_word;  // tlast and tdata
+  logic [DATA_W:0] rd_word;  // tlast and tdata
 
   assign wr_word       = {s_axis_tlast, s_axis_tdata};
   assign s_axis_tready = ~full;
@@ -51,8 +51,8 @@ module axis_cdc_fifo #(
   assign {m_axis_tlast, m_axis_tdata} = rd_word;
 
   cdc_fifo #(
-    .DATA_W (DATA_W + 1),        // +1 carries tlast
-    .ADDR_W (ADDR_W),
+    .DATA_W             (DATA_W + 1),  // one more bit carries tlast
+    .ADDR_W             (ADDR_W),
     .ALMOST_FULL_THRESH (ALMOST_FULL_THRESH)
   ) u_fifo (
     .wr_clk         (s_axis_aclk),
@@ -62,11 +62,11 @@ module axis_cdc_fifo #(
     .wr_full        (full),
     .wr_almost_full (s_axis_almost_full),
 
-    .rd_clk   (m_axis_aclk),
-    .rd_rst_n (m_axis_aresetn),
-    .rd_en    (m_axis_tready & ~empty),
-    .rd_data  (rd_word),
-    .rd_empty (empty)
+    .rd_clk         (m_axis_aclk),
+    .rd_rst_n       (m_axis_aresetn),
+    .rd_en          (m_axis_tready & ~empty),
+    .rd_data        (rd_word),
+    .rd_empty       (empty)
   );
 
 endmodule
