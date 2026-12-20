@@ -11,6 +11,7 @@
     python verif/run_tb.py parser --gui             xsim waveform window (xsim only)
     python verif/run_tb.py --synth integration      xsim with the real Xilinx primitives
     python verif/run_tb.py --seeds 1 20             seed sweep of the random benches
+    python verif/run_tb.py --random-seeds 3         3 random seeds per random bench, printed for replay
     python verif/run_tb.py --sim verilator --coverage   line, branch and SVA cover
                                                   coverage of rtl/ (Verilator only)
     python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle
@@ -57,6 +58,7 @@ The env var CT_VERILATOR_OBJ (an absolute path) overrides that root for any run.
 import argparse
 import glob
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1252,12 +1254,18 @@ def print_xcrg_report(rpt):
     return rows, gaps
 
 
-def run_seeds(args, top, crv):
-    lo, hi = args.seeds
+def seeds_label(seeds):
+    """The seeds as a range when they are consecutive, else as a list."""
+    if len(seeds) > 1 and seeds[-1] - seeds[0] + 1 == len(seeds) and list(seeds) == sorted(seeds):
+        return "%d..%d" % (seeds[0], seeds[-1])
+    return " ".join(str(s) for s in seeds)
+
+
+def run_seeds(args, top, crv, seeds):
     benches = args.benches or list(crv)
     fails_list = []
     runs = 0
-    say("CRV regression: seeds %d..%d, benches: %s (%s)" % (lo, hi, " ".join(benches), args.sim))
+    say("CRV regression: seeds %s, benches: %s (%s)" % (seeds_label(seeds), " ".join(benches), args.sim))
     if args.plusargs:
         say("extra plusargs: " + " ".join(args.plusargs))
     say()
@@ -1283,10 +1291,10 @@ def run_seeds(args, top, crv):
                 ok = rc == 0
         if not ok:
             say("    BUILD FAILED -- see %s/build.log (xvlog.log, xelab.log)" % wd_show)
-            for s in range(lo, hi + 1):
-                fails_list.append((s, "seed %d  %s  BUILD-ERROR" % (s, b)))
+            for s in seeds:
+                fails_list.append((s, "seed %d  %s  BUILD-ERROR" % (s, b), b))
             continue
-        for s in range(lo, hi + 1):
+        for s in seeds:
             runs += 1
             logp = os.path.join(wd, "run_seed%d.log" % s)
             with open(logp, "w", encoding="utf-8") as logf:
@@ -1305,7 +1313,7 @@ def run_seeds(args, top, crv):
             if not sums:
                 say("  seed %-4d %-17s NO SUMMARY (crash/timeout? see %s/run_seed%d.log)"
                     % (s, b, wd_show, s))
-                fails_list.append((s, "seed %d  %s  NO-SUMMARY" % (s, b)))
+                fails_list.append((s, "seed %d  %s  NO-SUMMARY" % (s, b), b))
                 continue
             summary = "%s checks, %s failures" % sums[-1]
             if cov:
@@ -1320,33 +1328,41 @@ def run_seeds(args, top, crv):
                 f += 1
             if f:
                 say("  seed %-4d %-17s %s  (%s)" % (s, b, paint("FAIL", 31), summary))
-                fails_list.append((s, "seed %d  %s  (%s)" % (s, b, summary)))
+                fails_list.append((s, "seed %d  %s  (%s)" % (s, b, summary), b))
             else:
                 say("  seed %-4d %-17s %s    (%s)" % (s, b, paint("ok", 32), summary))
         if args.sim == "xsim":
-            merge_coverage(ctx, wd, wd_show, lo, hi)
+            merge_coverage(ctx, wd, wd_show, seeds)
         else:
             say("  merged coverage: not available on Verilator (use --sim xsim)")
     say()
     say(paint("-" * 24 + " CRV REGRESSION SUMMARY " + "-" * 24, 90))
-    say("seeds %d..%d  benches: %s  (%d runs, %s)" % (lo, hi, " ".join(benches), runs, args.sim))
+    say("seeds %s  benches: %s  (%d runs, %s)" % (seeds_label(seeds), " ".join(benches), runs, args.sim))
     where = "logs in verif/build/crv/%s/<bench>/run_seed<N>.log" % args.sim
     if not fails_list:
         say(paint("PASSED", 32) + ": all %d runs" % runs)
         say(where)
         return 0
-    say(paint("FAILED", 31) + ": %d failure%s" % (len(fails_list), "" if len(fails_list) == 1 else "s"))
-    for _, text in fails_list:
-        say("  " + text)
-    say()
-    say("failing seeds: " + " ".join(str(s) for s in sorted(set(s for s, _ in fails_list))))
+    report_seed_failures(args, fails_list)
     say(where)
     return 1
 
 
-def merge_coverage(ctx, wd, wd_show, lo, hi):
+def report_seed_failures(args, fails_list):
+    """Print the failures, the failing seeds and one replay command per failing run."""
+    say(paint("FAILED", 31) + ": %d failure%s" % (len(fails_list), "" if len(fails_list) == 1 else "s"))
+    for _, text, _ in fails_list:
+        say("  " + text)
+    say()
+    say("failing seeds: " + " ".join(str(s) for s in sorted(set(f[0] for f in fails_list))))
+    say("replay:")
+    for s, _, b in fails_list:
+        say("  " + " ".join(["python verif/run_tb.py --sim", args.sim, b, "+SEED=%d" % s] + args.plusargs))
+
+
+def merge_coverage(ctx, wd, wd_show, seeds):
     dbs = []
-    for s in range(lo, hi + 1):
+    for s in seeds:
         if os.path.isdir(os.path.join(wd, "xsim.covdb", "seed%d" % s)):
             dbs += ["-cov_db_name", "seed%d" % s]
     if not dbs:
@@ -1469,6 +1485,8 @@ def parse_args(argv):
                     help="xsim with the real Xilinx primitives (env SYNTH=1 too)")
     ap.add_argument("--seeds", nargs=2, type=int, metavar=("LO", "HI"),
                     help="seed sweep of the random benches")
+    ap.add_argument("--random-seeds", type=int, metavar="N",
+                    help="N fresh random seeds for the random benches, printed for replay")
     ap.add_argument("--coverage", action="store_true",
                     help="Verilator line, branch and SVA cover coverage of rtl/, merged "
                          "into verif/build/coverage")
@@ -1560,13 +1578,22 @@ def main(argv=None):
             ap.error("--coverage works only with --sim verilator")
         if args.seeds:
             ap.error("--coverage and --seeds do not combine (run the benches once)")
+        if args.random_seeds is not None:
+            ap.error("--coverage and --random-seeds do not combine (run the benches once)")
     if args.gui:
         if len(args.benches) != 1:
             ap.error("--gui needs exactly one bench name")
         if args.seeds:
             ap.error("--gui and --seeds do not combine")
+        if args.random_seeds is not None:
+            ap.error("--gui and --random-seeds do not combine")
     if args.seeds and args.seeds[0] > args.seeds[1]:
         ap.error("--seeds LO HI needs LO <= HI")
+    if args.random_seeds is not None:
+        if args.random_seeds < 1:
+            ap.error("--random-seeds needs N of at least 1")
+        if args.seeds:
+            ap.error("--seeds and --random-seeds do not combine")
 
     if args.sim == "verilator" and IS_WIN:
         return run_in_wsl(argv)
@@ -1574,8 +1601,18 @@ def main(argv=None):
     try:
         if args.gui:
             return run_gui(args, top)
+        if args.random_seeds is not None:
+            # 31 bits so both simulators parse the seed the same way
+            rng = random.SystemRandom()
+            seeds = []
+            while len(seeds) < args.random_seeds:
+                s = rng.randint(1, 2**31 - 1)
+                if s not in seeds:
+                    seeds.append(s)
+            say("random seeds: " + " ".join(str(s) for s in seeds))
+            return run_seeds(args, top, crv, seeds)
         if args.seeds:
-            return run_seeds(args, top, crv)
+            return run_seeds(args, top, crv, list(range(args.seeds[0], args.seeds[1] + 1)))
         return regression(args, top, order, slow, crv)
     except KeyboardInterrupt:
         stop_children()

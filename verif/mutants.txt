@@ -614,7 +614,7 @@ bench: tx_gen
 file: rtl/tx_gen/outbound_tx_generator.sv
 find: (state == IDLE) && fifo_has_room;
 replace: (state == IDLE);
-caught by: SVA outbound_tx_generator.a_bus, no tready while FIFO full
+caught by: tx_gen no tready while FIFO full
 
 # IP header checksum not inverted
 name: t_tx_csum
@@ -1233,3 +1233,80 @@ file: rtl/common/clk_rst_gen.sv
 find: phy_rst_timer <= '0;\n      eth_phy_rst_q <= 1'b0;
 replace: phy_rst_timer <= '0;
 caught by: T14 PHY reset pin low
+
+# ---------------------------------------------------------------- frame hold and RX framing
+# frame_bad no longer drops the orders held for the frame
+name: gw_bad_no_flush
+bench: risk_gateway integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: wr_ptr <= frame_bad ? confirmed_ptr : wr_inc;
+replace: wr_ptr <= wr_inc;
+caught by: risk_gateway TEST 8d frame_bad drops both, integration_crv B1
+
+# orders are released before their frame's verdict
+name: gw_confirm_early
+bench: risk_gateway integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (frame_good || push_confirmed) begin
+replace: if (1'b1) begin
+caught by: risk_gateway TEST 8c Held while the frame is open, integration_crv B1
+
+# a late order of a bad frame is kept
+name: gw_late_keep
+bench: risk_gateway integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: assign push_late      = push_ok & ~frame_open & last_bad;
+replace: assign push_late      = 1'b0;
+caught by: risk_gateway TEST 8d Late order after frame_bad dropped
+
+# RXER on a preamble byte or the SFD marks the frame bad. Two edits, because the sticky flag
+# is also cleared while hunting for the preamble, and either one alone changes nothing.
+name: rx_rxer_preamble
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: assign in_frame  = sdr_data_valid && (state == STRIP_HEADER || state == STREAM_PAYLOAD);
+replace: assign in_frame  = sdr_data_valid && (state == PREAMBLE_SYNC || state == STRIP_HEADER || state == STREAM_PAYLOAD);
+find: end else if (state == IDLE || state == PREAMBLE_SYNC) begin\n      rxer_seen_q <= 1'b0;
+replace: end else if (state == IDLE) begin\n      rxer_seen_q <= 1'b0;
+caught by: rx_mac T13 RXER on a preamble byte or the SFD is ignored
+
+# any byte after the preamble starts a frame, not only the SFD
+name: rx_sfd_any
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: if (sdr_data_valid && sdr_data == SFD_BYTE) begin
+replace: if (sdr_data_valid && sdr_data != PREAMBLE_BYTE) begin
+caught by: rx_mac T-o SFD 0xD4 no tvalid
+
+# ---------------------------------------------------------------- integration_crv decision path
+# the kill switch is not latched, so a released key lets orders out again
+name: crv_kill_unlatched
+bench: integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: hw_kill_switch || kill_switch_violation;
+replace: hw_kill_switch;
+caught by: integration_crv D1 gateway offered no order after the kill, D2 egress frames after the kill
+
+# the value cap never rejects
+name: crv_value_off
+bench: integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: || (product_q[MAX_ORDER_VAL_W-1:0] > MAX_ORDER_VAL_W'(MAX_ORDER_VAL));
+replace: && 1'b0;
+caught by: integration_crv S10 value asset position after its rejected buy, C4 cg_gate.result
+
+# the quantity cap rejects a full lot
+name: crv_maxqty_low
+bench: integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: trade_in.quantity > MAX_QTY
+replace: trade_in.quantity > 32'd99
+caught by: integration_crv S7 position after fill 7, C7 orders that failed max quantity or blacklist
+
+# a sell does not lower the position
+name: crv_pos_sell_ignored
+bench: integration_crv
+file: rtl/portfolio_state/portfolio_state.sv
+find: assets[p_asset[4]].net_position <= p4_pos - signed'(p_quantity[4]);
+replace: assets[p_asset[4]].net_position <= p4_pos;
+caught by: integration_crv S2 position after fill 2

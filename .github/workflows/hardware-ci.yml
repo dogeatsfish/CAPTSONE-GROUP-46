@@ -1,7 +1,8 @@
 name: Hardware CI
 
-# Runs every testbench on Verilator (verif/run_tb.py). xsim stays a manual run
-# before a push, because it needs a Vivado install.
+# Runs every testbench on Verilator with full coverage, then the random benches on
+# 3 new seeds (verif/run_tb.py). xsim stays a manual run before a push, because it
+# needs a Vivado install.
 on:
   pull_request:
     paths:
@@ -75,12 +76,38 @@ jobs:
           key: ccache-${{ github.sha }}
           restore-keys: ccache-
 
-      # The runner has 4 cores, so 4 benches run at a time.
-      - name: Run the testbenches
+      # The runner has 4 cores, so 4 benches run at a time. The coverage run skips
+      # board_mirror, which adds no RTL coverage. It runs on its own two steps later.
+      - name: Run the testbenches with coverage
         env:
           OBJCACHE: ccache
-          CCACHE_MAXSIZE: 500M
-        run: python3 verif/run_tb.py --sim verilator -j 4
+          CCACHE_MAXSIZE: 1G
+        run: python3 verif/run_tb.py --sim verilator -j 4 --coverage-kinds line,expr,toggle
+
+      # Every line, branch, expression term and port bit of rtl/ must be hit.
+      - name: Check that coverage is complete
+        run: |
+          cd verif/build/coverage
+          ls unhit.txt unhit_expr.txt unhit_toggle.txt
+          if grep -q . unhit*.txt; then cat unhit*.txt; exit 1; fi
+
+      - name: Run board_mirror
+        env:
+          OBJCACHE: ccache
+          CCACHE_MAXSIZE: 1G
+        run: python3 verif/run_tb.py --sim verilator board_mirror
+
+      # The seeds are printed in the log, a failing one replays with +SEED.
+      - name: Run the random benches on 3 random seeds
+        env:
+          OBJCACHE: ccache
+          CCACHE_MAXSIZE: 1G
+        run: python3 verif/run_tb.py --sim verilator --random-seeds 3
+
+      # An RTL edit can leave a mutant's find text stale. This finds it without simulating.
+      - name: Check the mutant list
+        if: ${{ !cancelled() }}
+        run: python3 verif/mutate.py --check
 
       - name: Show the compile cache hit rate
         if: always()
@@ -91,4 +118,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: verilator-logs
-          path: verif/build/logs/verilator/
+          path: |
+            verif/build/logs/verilator/
+            verif/build/crv/verilator/*/*.log
+            verif/build/coverage/unhit*.txt

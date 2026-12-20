@@ -17,6 +17,7 @@
 //   T13-T15  RXER on a preamble byte or the SFD is ignored, RXER inside a dropped frame gives
 //            no output, the error flag clears before the next good frame
 //   T16-T17  EtherType with one byte wrong is dropped, preamble pattern with RXDV low is ignored
+//   T18      a wrong SFD after a full preamble gives no frame, and the MAC recovers
 //
 // Clock is the 125 MHz RGMII RX clock. The bench ends by itself after about 20 us.
 // See setup/README.md, "Ethernet pin timing".
@@ -183,7 +184,8 @@ module tb_rx_mac_core();
     input int          preamble_length = 7,         // 0x55 bytes before the SFD
     input int          rxer_byte       = -1,        // header or payload byte sent with RXER, -1 for none
     input int          trunc_bytes     = -1,        // header and payload bytes sent with no FCS, -1 for all
-    input int          rxer_pre        = -1         // preamble or SFD byte sent with RXER, -1 for none
+    input int          rxer_pre        = -1,        // preamble or SFD byte sent with RXER, -1 for none
+    input logic [7:0]  sfd             = 8'hD5      // the byte sent after the preamble
   );
     byte         frame_data[];
     int          frame_len;
@@ -222,7 +224,7 @@ module tb_rx_mac_core();
     end
 
     // Start frame delimiter
-    send_byte(8'hD5, (rxer_pre == preamble_length));
+    send_byte(sfd, (rxer_pre == preamble_length));
 
     // Header and payload
     for (int i = 0; i < send_count; i++) begin
@@ -286,11 +288,12 @@ module tb_rx_mac_core();
     input logic [15:0] ethertype   = 16'h0800,
     input bit          corrupt_crc = 0,
     input int          trunc_bytes = -1,
-    input int          rxer_byte   = -1
+    input int          rxer_byte   = -1,
+    input logic [7:0]  sfd         = 8'hD5
   );
     arm_recorder();
     $display("\n[%0t ns] --- %s ---", $time, name);
-    tx_frame(payload, ethertype, corrupt_crc, 7, rxer_byte, trunc_bytes);
+    tx_frame(payload, ethertype, corrupt_crc, 7, rxer_byte, trunc_bytes, -1, sfd);
     send_idle(12);
     repeat (4) @(posedge rgmii_rx_clk);
     check_int({name, ": no tvalid"}, rx_idx, 0);
@@ -503,6 +506,12 @@ module tb_rx_mac_core();
     send_expect_nothing("T-m EtherType 0x1800", payload_big, 16'h1800);
     send_expect_nothing("T-m EtherType 0x0801", payload_big, 16'h0801);
     send_frame(payload_2, 0, 7);
+
+    // T18. A preamble followed by a wrong SFD gives no frame, and the MAC recovers
+    $display("\n---> Test 18 (T-o): Wrong SFD after a full preamble");
+    send_expect_nothing("T-o SFD 0xD4", payload_3, 16'h0800, 0, -1, -1, 8'hD4);  // one bit off
+    send_expect_nothing("T-o SFD 0x5D", payload_3, 16'h0800, 0, -1, -1, 8'h5D);  // nibbles swapped
+    send_frame(payload_1, 0, 7);
 
     $display("\n=================================================");
     $display("  tb_rx_mac_core : %0d checks, %0d failures", checks, errors);

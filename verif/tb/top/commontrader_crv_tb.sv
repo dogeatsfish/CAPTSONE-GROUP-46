@@ -10,17 +10,27 @@
 // Other plusargs are +SHARED_PCT, +STALE_REFS, +REPLACE_PCT and +ERR_PCT.
 //
 // Phases
+//   S  directed start while every book is empty and every position flat. It walks one asset's
+//      position through every sign change and sends orders over the value cap from another
 //   A  mixed random traffic, gaps and error frames, then a top-up of empty bins
 //   B  minimum inter-frame gap, packets of 19-byte Deletes
-//   C  one asset's best bid flips on every message, so the engine fires on most updates
-//      (ENGINE_RATE_LIMIT is 0 and the risk refill is fast, to make a real order burst)
+//   C  one asset's best bid flips far above the pool on every message, with a resting ask, so
+//      the engine fires on most updates whatever phases A and B left behind (ENGINE_RATE_LIMIT
+//      is 0 and the risk refill is fast, to make a real order burst)
+//   D  after the drain. A burst that fills the order queue, one with the token bucket forced
+//      empty, then the kill switch is pressed and released, and a last burst must make no order
+//      and no frame, because the gateway keeps the kill latched
 //
 // Checks (each compare adds to the check count)
-//   P1 top of book, F1 to F7 egress frames, I1 to I4 per-cycle rules, C1 to C6 overflow and
-//   coverage, B1 to B4 bad frames. The check messages say what each one tests.
+//   P1 top of book, F1 to F7 egress frames, I1 to I4 per-cycle rules, C1 to C7 overflow and
+//   coverage, B1 to B4 bad frames, S0 to S11 the directed fills, D1 and D2 the kill switch.
+//   The check messages say what each one tests.
+//
+// Coverage of the decision path (cg_dec, cg_gate, cg_pos) is sampled from the engine, the
+// gateway and the portfolio. Bins that random traffic cannot reach are built in phases S and D.
 //
 // The driver, I1 and the TX monitor run on the 125 MHz RX clock, the rest on core_clk.
-// Runs to the end of phase C plus a drain. Watchdog at 200 ms.
+// Runs to the end of phase D plus a drain. Watchdog at 200 ms.
 // See TODO.md, "Bigger order book and engine".
 //==============================================================================
 
@@ -48,6 +58,39 @@ module commontrader_crv_tb
   localparam int      MIN_IFG     = 12;     // Ethernet minimum gap, in RGMII byte times
   localparam realtime SETTLE_NS   = 320.0;  // last byte until the book is committed
 
+  // Directed traffic of phases S and D. Prices keep price times quantity under the value cap,
+  // except for the value asset where the cap is the point.
+  localparam int                 WALK_ASSET        = 1;                 // asset whose position walks through zero
+  localparam int                 VALUE_ASSET       = 2;                 // asset that gets orders over the value cap
+  localparam int                 FLIP_ASSET        = 1;                 // asset of the phase D bursts
+  localparam int                 WALK_STEPS        = 10;                // fills of the position walk
+  localparam logic [PRICE_W-1:0] PRIME_PRICE       = PRICE_W'(4000);    // bid that sets the average, then goes
+  localparam logic [QTY_W-1:0]   PRIME_QTY         = QTY_W'(20);        // shares of that bid
+  localparam logic [PRICE_W-1:0] WALK_ASK_PRICE    = PRICE_W'(400);     // far below the average, so the engine buys
+  localparam logic [PRICE_W-1:0] WALK_BID_PRICE    = PRICE_W'(9000);    // far above the average, so the engine sells
+  localparam logic [PRICE_W-1:0] VALUE_PRIME_PRICE = PRICE_W'(60000);   // sets a high average
+  localparam logic [PRICE_W-1:0] VALUE_ASK_PRICE   = PRICE_W'(12000);   // a full lot of it is over the cap
+  localparam logic [PRICE_W-1:0] VALUE_BID_PRICE   = PRICE_W'(200000);  // a full lot of it is over the cap
+  localparam logic [QTY_W-1:0]   VALUE_QTY         = QTY_W'(LOT_SIZE);  // the engine's largest order
+  localparam logic [PRICE_W-1:0] FLIP_ASK_PRICE    = PRICE_W'(9000);    // keeps an ask in the book, so buys can fire
+  localparam logic [QTY_W-1:0]   FLIP_ASK_QTY      = QTY_W'(100);       // shares of that ask
+  localparam logic [PRICE_W-1:0] FLIP_BID_PRICE    = PRICE_W'(100000);  // lifts the mid far above its average
+  localparam logic [QTY_W-1:0]   FLIP_QTY          = QTY_W'(8);         // few enough shares to stay under the cap
+  localparam int                 FLIP_PAIRS        = 12;                // Add and Delete pairs in a burst
+  localparam int                 DIRECTED_IFG      = 40;                // gap after a directed packet, in RX cycles
+  localparam int                 FILL_WAIT_CYCLES  = 4000;              // core cycles to wait for a fill
+  localparam int                 KILL_WAIT_NS      = 10_000;            // longer than the kill debounce of SIM_FAST_TIMERS
+
+  // The walk, one fill per step. A 1 in WALK_BUY buys and a 0 sells, WALK_QTY shares at a time.
+  localparam bit WALK_BUY [WALK_STEPS] = '{1'b1, 1'b1, 1'b0, 1'b0, 1'b0, 1'b1, 1'b1, 1'b0, 1'b1, 1'b0};
+  localparam int WALK_QTY [WALK_STEPS] = '{20, 20, 40, 20, 20, 40, 20, 100, 100, 20};
+
+  // Phase C. The flip is far larger than the engine's threshold plus any inventory it can hold.
+  localparam logic [PRICE_W-1:0] PHASE_C_BID_PRICE = PRICE_W'(19000);  // PHASE_C_QTY of it stays under the value cap
+  localparam logic [QTY_W-1:0]   PHASE_C_QTY       = QTY_W'(50);       // shares of each flipping bid
+  localparam logic [PRICE_W-1:0] PHASE_C_ASK_PRICE = PRICE_W'(9000);   // a full lot of it stays under the value cap
+  localparam logic [QTY_W-1:0]   PHASE_C_ASK_QTY   = QTY_W'(100);      // shares of the resting ask
+
   // Transaction types
   typedef enum int { M_ADD, M_DELETE, M_EXEC, M_CANCEL, M_REPLACE } itch_e;
   typedef enum int { R_PARTIAL, R_EXACT, R_OVER } reduce_e;  // how much an Execute or Cancel takes
@@ -62,7 +105,30 @@ module commontrader_crv_tb
     E_PROTO       // IPv4 protocol 6, dropped by the parser filter
   } err_e;
   typedef enum int { IFG_MIN, IFG_SHORT, IFG_LONG } ifg_e;
-  typedef enum int { PH_A, PH_B, PH_C } phase_e;
+  typedef enum int { PH_S, PH_A, PH_B, PH_C, PH_D } phase_e;
+
+  // Strategy decision of one engine evaluation. A buy wins if both flags are set, as in the engine.
+  typedef enum int { D_BUY, D_SELL, D_NONE } dec_e;
+
+  // What became of an order at the gateway. See the monitor for the order of precedence.
+  typedef enum int {
+    G_PASS,   // passed every check and went into the order queue
+    G_VALUE,  // price times quantity above the value cap
+    G_RATE,   // token bucket empty
+    G_KILL,   // kill switch latched
+    G_QFULL,  // approved, but the order queue was full
+    G_BAD     // dropped because its frame was bad, queued or not
+  } gate_e;
+
+  // Net position of an asset crossing zero, or leaving or reaching it, in one fill
+  typedef enum int {
+    PC_FLAT_LONG,   // flat to long
+    PC_FLAT_SHORT,  // flat to short
+    PC_LONG_FLAT,   // long to flat
+    PC_SHORT_FLAT,  // short to flat
+    PC_LONG_SHORT,  // long to short in one fill
+    PC_SHORT_LONG   // short to long in one fill
+  } pos_e;
 
   // Type, reduce size, side and asset of one message
   class msg_kind;
@@ -471,14 +537,72 @@ module commontrader_crv_tb
       bins long_gap  = {[41:200]};
     }
     x_phase_ifg : cross cp_phase, cp_ifg {
-      // Phases B and C always run at the minimum gap
-      ignore_bins fixed_gap = binsof(cp_phase) intersect {PH_B, PH_C} &&
+      // Phases B, C and D always run at the minimum gap
+      ignore_bins fixed_gap = binsof(cp_phase) intersect {PH_B, PH_C, PH_D} &&
                               !binsof(cp_ifg.minimum);
+
+      // Phase S always runs at DIRECTED_IFG, a short gap
+      ignore_bins directed_gap = binsof(cp_phase) intersect {PH_S} &&
+                                 !binsof(cp_ifg.short_gap);
     }
   endgroup
 
-  cg_msg cov_msg = new();
-  cg_pkt cov_pkt = new();
+  // What the chip decided. The engine's decision with the inventory it used, what the gateway
+  // did with each order, and each fill that moves a net position through zero.
+  covergroup cg_dec with function sample(dec_e dec, int inv_sign);
+    option.per_instance = 1;
+
+    // No bin for the cooldown, which this bench turns off. alpha_engine C1 to C5 cover it.
+    cp_dec : coverpoint dec {
+      bins buy  = {D_BUY};
+      bins sell = {D_SELL};
+      bins none = {D_NONE};
+    }
+    cp_inv : coverpoint inv_sign {
+      bins short_inv = {-1};
+      bins flat_inv  = {0};
+      bins long_inv  = {1};
+    }
+    x_dec_inv : cross cp_dec, cp_inv {
+      // The inventory only matters for an order
+      ignore_bins no_order = binsof(cp_dec.none);
+    }
+  endgroup
+
+  covergroup cg_gate with function sample(gate_e gate, bit is_buy);
+    option.per_instance = 1;
+
+    // No bin for max quantity or blacklist. Neither can fail in this build, which C7 checks.
+    // risk_gateway TEST 2 and TEST 9 cover both rejects.
+    cp_gate : coverpoint gate {
+      bins passed     = {G_PASS};
+      bins value      = {G_VALUE};
+      bins rate       = {G_RATE};
+      bins kill       = {G_KILL};
+      bins queue_full = {G_QFULL};
+      bins bad_frame  = {G_BAD};
+    }
+
+    // The queue does not keep the side of an order it drops for a bad frame
+    cp_side : coverpoint is_buy iff (gate != G_BAD) {
+      bins sell_side = {1'b0};
+      bins buy_side  = {1'b1};
+    }
+    x_side_gate : cross cp_side, cp_gate {
+      ignore_bins no_side = binsof(cp_gate.bad_frame);
+    }
+  endgroup
+
+  covergroup cg_pos with function sample(pos_e change);
+    option.per_instance = 1;
+    cp_change : coverpoint change;
+  endgroup
+
+  cg_msg  cov_msg  = new();
+  cg_pkt  cov_pkt  = new();
+  cg_dec  cov_dec  = new();
+  cg_gate cov_gate = new();
+  cg_pos  cov_pos  = new();
 
   // Hits per bin of x_type_depth (type add, delete, exec, cancel by depth empty, shallow,
   // deep, full), so the generator can aim at the bins still empty
@@ -819,7 +943,7 @@ module commontrader_crv_tb
   int unsigned lat_max        = 0;
   int unsigned n_side_buy     = 0;
   int unsigned n_side_sell    = 0;
-  phase_e      cur_phase      = PH_A;
+  phase_e      cur_phase      = PH_S;
 
   // F6 upper bound. An order waits for its frame's verdict, then for the TX Generator, so the
   // bound adds the wire time of the longest frame and the drain of a full order queue to LAT_MAX.
@@ -879,6 +1003,99 @@ module commontrader_crv_tb
       end
       frames_in[cur_phase]++;
       frames_checked++;
+    end
+  end
+
+  // Decision path monitors, on core_clk. Each event is sampled once.
+  int unsigned n_dec  [dec_e];           // engine evaluations per decision
+  int unsigned n_gate [gate_e];          // orders per gateway result
+  int unsigned n_pos  [pos_e];           // fills per position change
+  int          prev_pos [NUM_ASSETS];    // net position of each asset a cycle ago
+  int unsigned n_early           = 0;    // orders that failed max quantity or blacklist
+  int          s1_inventory_sign = 0;    // inventory sign of the evaluation now in S1
+  bit          kill_armed        = 1'b0; // set once the kill was pressed and released
+  int unsigned n_tx_after_kill   = 0;    // cycles the gateway offered an order after that
+
+  function automatic int sign_of(int value);
+    return (value < 0) ? -1 : (value > 0) ? 1 : 0;
+  endfunction
+
+  function automatic void note_gate(gate_e gate, bit is_buy);
+    n_gate[gate]++;
+    cov_gate.sample(gate, is_buy);
+  endfunction
+
+  function automatic void note_position(int old_pos, int new_pos);
+    int   sign_old;
+    int   sign_new;
+    pos_e change;
+    sign_old = sign_of(old_pos);
+    sign_new = sign_of(new_pos);
+    if (sign_old != sign_new) begin
+      if (sign_old == 0) begin
+        change = (sign_new > 0) ? PC_FLAT_LONG : PC_FLAT_SHORT;
+      end else if (sign_new == 0) begin
+        change = (sign_old > 0) ? PC_LONG_FLAT : PC_SHORT_FLAT;
+      end else begin
+        change = (sign_old > 0) ? PC_LONG_SHORT : PC_SHORT_LONG;
+      end
+      n_pos[change]++;
+      cov_pos.sample(change);
+    end
+  endfunction
+
+  always @(negedge dut.core_clk) begin
+    if (dut.core_rst_n) begin
+      dec_e dec;
+
+      // Engine decision, once per evaluation at S2. Its inventory was taken a cycle earlier
+      // at S1, so an evaluation entering S1 in this cycle cannot replace it.
+      if (dut.u_alpha.s2_valid) begin
+        dec = dut.u_alpha.s2_do_buy ? D_BUY : dut.u_alpha.s2_do_sell ? D_SELL : D_NONE;
+        n_dec[dec]++;
+        cov_dec.sample(dec, s1_inventory_sign);
+      end
+      if (dut.u_alpha.s1_valid) begin
+        s1_inventory_sign = sign_of(int'(dut.u_alpha.s1_inventory));
+      end
+
+      // Gateway result, once per order at check stage 3. One rule picks the bin when an order
+      // has several violations. The kill switch wins, then the value cap, then the rate limit,
+      // because the first two do not depend on traffic. A full queue is the queue_drop case.
+      if (dut.u_risk.tvalid[3]) begin
+        if (dut.u_risk.kill_switch_violation) begin
+          note_gate(G_KILL, dut.u_risk.tuser[3]);
+        end else if (dut.u_risk.max_value_violation) begin
+          note_gate(G_VALUE, dut.u_risk.tuser[3]);
+        end else if (dut.u_risk.rate_limit_violation[3]) begin
+          note_gate(G_RATE, dut.u_risk.tuser[3]);
+        end else if (dut.u_risk.push && dut.u_risk.queue_full) begin
+          note_gate(G_QFULL, dut.u_risk.tuser[3]);
+        end else if (dut.u_risk.push_keep) begin
+          note_gate(G_PASS, dut.u_risk.tuser[3]);
+        end
+
+        // Max quantity and blacklist cannot fail in this build. C7 checks that they never do.
+        if (dut.u_risk.early_violation) begin
+          n_early++;
+        end
+      end
+
+      // Orders the gateway drops for a bad frame, queued ones and the late one. This is a
+      // second event for an order that already passed into the queue.
+      for (int unsigned drop = 0; drop < dut.u_risk.bad_q; drop++) begin
+        note_gate(G_BAD, 1'b0);
+      end
+
+      if (kill_armed && dut.tx_tvalid) begin
+        n_tx_after_kill++;
+      end
+
+      // Position changes, once per fill that moves an asset through zero
+      for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
+        note_position(prev_pos[asset], int'(dut.portfolio.assets[asset].net_position));
+        prev_pos[asset] = int'(dut.portfolio.assets[asset].net_position);
+      end
     end
   end
 
@@ -1214,6 +1431,181 @@ module commontrader_crv_tb
     end
   endtask
 
+  // Wait for the drain. First the deferred top-of-book checks, then any order still in flight.
+  task automatic drain();
+    wait (tob_q.size() == 0);
+    #(SETTLE_NS);
+    repeat (600) @(posedge rgmii_rx_clk);
+    wait (u_txmon.frames.size() == 0);
+    #1;
+  endtask
+
+  // One packet that adds an order and deletes it again, so the book ends as it began. The engine
+  // evaluates twice, once for the new top of book and once for the old one coming back.
+  task automatic send_pulse(input int asset, input bit side, input logic [PRICE_W-1:0] price,
+                            input logic [QTY_W-1:0] shares, input phase_e phase, input int ifg,
+                            input string tag);
+    int order_ref;
+    int idx;
+    order_ref = alloc_ref();
+    if (order_ref == 0) begin
+      $fatal(1, "reference pool exhausted");
+    end
+    build_encap();
+    itch_add(asset, order_ref, side, shares, price);
+    void'(ref_books[asset][side].add(price, shares, idx));
+    ref_born(order_ref, asset, side, price, shares);
+    itch_delete(asset, order_ref);
+    void'(reduce_order(order_ref, order_shares[order_ref]));
+    finalize_packet(2, E_NONE);
+    send_packet(ifg, E_NONE);
+    queue_tob_check(tag);
+    n_type[M_ADD]++;
+    n_type[M_DELETE]++;
+    n_err[E_NONE]++;
+    cov_pkt.sample(phase, E_NONE, 2, ifg);
+  endtask
+
+  // One packet with a single Add that stays in the book
+  task automatic add_resting(input int asset, input bit side, input logic [PRICE_W-1:0] price,
+                             input logic [QTY_W-1:0] shares, input phase_e phase, input string tag);
+    int order_ref;
+    int idx;
+    order_ref = alloc_ref();
+    if (order_ref == 0) begin
+      $fatal(1, "reference pool exhausted");
+    end
+    build_encap();
+    itch_add(asset, order_ref, side, shares, price);
+    void'(ref_books[asset][side].add(price, shares, idx));
+    ref_born(order_ref, asset, side, price, shares);
+    finalize_packet(1, E_NONE);
+    send_packet(MIN_IFG, E_NONE);
+    queue_tob_check(tag);
+    n_type[M_ADD]++;
+    n_err[E_NONE]++;
+    cov_pkt.sample(phase, E_NONE, 1, MIN_IFG);
+  endtask
+
+  // Wait for a fill to reach the portfolio, then check the position it left
+  task automatic expect_position(input int a, input int expected, input string name);
+    int waited;
+    waited = 0;
+    while (int'(dut.portfolio.assets[a].net_position) != expected && waited < FILL_WAIT_CYCLES) begin
+      @(posedge dut.core_clk);
+      waited++;
+    end
+    check_int(name, int'(dut.portfolio.assets[a].net_position), expected);
+  endtask
+
+  // Phase S. Every book is empty and every position flat, so the engine's answer is known.
+  // The first pulse sets the average. A tiny ask then puts the mid far below it and the engine
+  // buys, and a high bid puts the mid far above it and the engine sells. The inventory term is
+  // small against that gap. WALK_BUY and WALK_QTY take one asset's position through every sign
+  // change, a crossing of zero in one fill included.
+  task automatic start_directed();
+    int position;
+    $display("\n[Phase S] directed fills through zero, then orders over the value cap");
+    cur_phase = PH_S;
+    send_pulse(WALK_ASSET, SIDE_BID, PRIME_PRICE, PRIME_QTY, PH_S, DIRECTED_IFG, "S prime");
+    position = 0;
+    for (int unsigned step = 0; step < WALK_STEPS; step++) begin
+      if (WALK_BUY[step]) begin
+        send_pulse(WALK_ASSET, SIDE_ASK, WALK_ASK_PRICE, QTY_W'(WALK_QTY[step]), PH_S,
+                   DIRECTED_IFG, $sformatf("S walk %0d", step));
+        position += WALK_QTY[step];
+      end else begin
+        send_pulse(WALK_ASSET, SIDE_BID, WALK_BID_PRICE, QTY_W'(WALK_QTY[step]), PH_S,
+                   DIRECTED_IFG, $sformatf("S walk %0d", step));
+        position -= WALK_QTY[step];
+      end
+      expect_position(WALK_ASSET, position, $sformatf("S%0d position after fill %0d", step, step));
+    end
+
+    // A high average, then a full-lot buy and a full-lot sell, both over the value cap. Neither
+    // may reach the portfolio. Each is checked on its own, because a buy and a sell that both
+    // got through would cancel out.
+    send_pulse(VALUE_ASSET, SIDE_BID, VALUE_PRIME_PRICE, PRIME_QTY, PH_S, DIRECTED_IFG, "S value prime");
+    send_pulse(VALUE_ASSET, SIDE_ASK, VALUE_ASK_PRICE, VALUE_QTY, PH_S, DIRECTED_IFG, "S value buy");
+    drain();
+    check_int("S10 value asset position after its rejected buy",
+              int'(dut.portfolio.assets[VALUE_ASSET].net_position), 0);
+    send_pulse(VALUE_ASSET, SIDE_BID, VALUE_BID_PRICE, VALUE_QTY, PH_S, DIRECTED_IFG, "S value sell");
+    drain();
+    check_int("S11 value asset position after its rejected sell",
+              int'(dut.portfolio.assets[VALUE_ASSET].net_position), 0);
+  endtask
+
+  // Phase D burst, all in one packet so the orders arrive faster than the TX generator sends
+  // them. A resting ask keeps buys possible. Each pair of messages adds a very high bid and
+  // deletes it. The Add lifts the mid far above its average and the engine sells. The Delete
+  // drops it back below the average, which the pairs have raised, and the engine buys.
+  task automatic flip_burst(input string tag);
+    int order_ref;
+    int idx;
+    build_encap();
+    order_ref = alloc_ref();
+    if (order_ref == 0) begin
+      $fatal(1, "reference pool exhausted");
+    end
+    itch_add(FLIP_ASSET, order_ref, SIDE_ASK, FLIP_ASK_QTY, FLIP_ASK_PRICE);
+    void'(ref_books[FLIP_ASSET][SIDE_ASK].add(FLIP_ASK_PRICE, FLIP_ASK_QTY, idx));
+    ref_born(order_ref, FLIP_ASSET, SIDE_ASK, FLIP_ASK_PRICE, FLIP_ASK_QTY);
+    for (int unsigned pair = 0; pair < FLIP_PAIRS; pair++) begin
+      order_ref = alloc_ref();
+      if (order_ref == 0) begin
+        $fatal(1, "reference pool exhausted");
+      end
+      itch_add(FLIP_ASSET, order_ref, SIDE_BID, FLIP_QTY, FLIP_BID_PRICE);
+      void'(ref_books[FLIP_ASSET][SIDE_BID].add(FLIP_BID_PRICE, FLIP_QTY, idx));
+      ref_born(order_ref, FLIP_ASSET, SIDE_BID, FLIP_BID_PRICE, FLIP_QTY);
+      itch_delete(FLIP_ASSET, order_ref);
+      void'(reduce_order(order_ref, order_shares[order_ref]));
+    end
+    finalize_packet(1 + 2 * FLIP_PAIRS, E_NONE);
+    send_packet(MIN_IFG, E_NONE);
+    queue_tob_check(tag);
+    n_type[M_ADD] += 1 + FLIP_PAIRS;
+    n_type[M_DELETE] += FLIP_PAIRS;
+    n_err[E_NONE]++;
+    cov_pkt.sample(PH_D, E_NONE, 1 + 2 * FLIP_PAIRS, MIN_IFG);
+  endtask
+
+  // Phase D. A burst fills the order queue, then orders are turned away for the rate limit and
+  // for the kill switch.
+  task automatic kill_directed();
+    int unsigned frames_at_kill;
+    cur_phase = PH_D;
+
+    // Orders arrive in pairs faster than the TX generator takes one, so the queue fills and
+    // both sides meet it full
+    flip_burst("D queue");
+    drain();
+
+    // Hold the token bucket empty. Traffic alone never empties it here, because only the orders
+    // the TX generator takes keep their token, and it takes them slower than the refill. An
+    // order that meets a refill pulse in the same cycle still passes, so the burst has many.
+    force dut.u_risk.token_bucket = '0;
+    flip_burst("D rate");
+    drain();
+    release dut.u_risk.token_bucket;
+
+    // Press the kill switch and release it, each past the debounce. Only the gateway's latch
+    // keeps the kill alive now. Count from here, after any frame in flight has finished.
+    hw_kill_switch_n = 1'b0;
+    #(KILL_WAIT_NS);
+    hw_kill_switch_n = 1'b1;
+    #(KILL_WAIT_NS);
+    wait (u_txmon.frames.size() == 0);
+    #1;
+    frames_at_kill = frames_checked;
+    kill_armed     = 1'b1;
+    flip_burst("D kill");
+    drain();
+    check_int("D1 gateway offered no order after the kill", int'(n_tx_after_kill), 0);
+    check_int("D2 egress frames after the kill", int'(frames_checked - frames_at_kill), 0);
+  endtask
+
   // Coverage report, one C4 check per coverpoint and cross. The (covered, total) form of
   // get_inst_coverage() crashes the xsim 2025.2 kernel (see order_book_crv_tb).
   task automatic cov_line(input string name, input real pct);
@@ -1247,13 +1639,24 @@ module commontrader_crv_tb
     cov_line("cg_pkt.nmsg",    cov_pkt.cp_nmsg.get_inst_coverage());
     cov_line("cg_pkt.ifg",     cov_pkt.cp_ifg.get_inst_coverage());
     cov_line("cg_pkt.x_ifg",   cov_pkt.x_phase_ifg.get_inst_coverage());
+    cov_line("cg_dec.dec",     cov_dec.cp_dec.get_inst_coverage());
+    cov_line("cg_dec.inv",     cov_dec.cp_inv.get_inst_coverage());
+    cov_line("cg_dec.x_inv",   cov_dec.x_dec_inv.get_inst_coverage());
+    cov_line("cg_gate.result", cov_gate.cp_gate.get_inst_coverage());
+    cov_line("cg_gate.side",   cov_gate.cp_side.get_inst_coverage());
+    cov_line("cg_gate.x_side", cov_gate.x_side_gate.get_inst_coverage());
+    cov_line("cg_pos.change",  cov_pos.cp_change.get_inst_coverage());
     $display("  coverage total: %0.1f%%",
-             (cov_msg.get_inst_coverage() + cov_pkt.get_inst_coverage()) / 2.0);
+             (cov_msg.get_inst_coverage() + cov_pkt.get_inst_coverage() +
+              cov_dec.get_inst_coverage() + cov_gate.get_inst_coverage() +
+              cov_pos.get_inst_coverage()) / 5.0);
   endtask
 
-  // Main. Reset, phases A to C, a drain, then the end-of-run checks.
+  // Main. Reset, phases S to D, then the end-of-run checks.
   initial begin
-    int                 nmsg, drops_before_c;
+    int                 nmsg;
+    int                 drops_before_c;
+    int                 drops_in_c;
     logic [PRICE_W-1:0] phase_c_price [2];
 
     void'($value$plusargs("SEED=%d",        SEED));
@@ -1310,8 +1713,17 @@ module commontrader_crv_tb
     for (int e = E_NONE; e <= E_PROTO; e++) begin
       n_err[err_e'(e)] = 0;
     end
-    for (int p = PH_A; p <= PH_C; p++) begin
+    for (int p = PH_S; p <= PH_D; p++) begin
       frames_in[phase_e'(p)] = 0;
+    end
+    for (int unsigned decision = D_BUY; decision <= D_NONE; decision++) begin
+      n_dec[dec_e'(decision)] = 0;
+    end
+    for (int unsigned result = G_PASS; result <= G_BAD; result++) begin
+      n_gate[gate_e'(result)] = 0;
+    end
+    for (int unsigned change = PC_FLAT_LONG; change <= PC_SHORT_LONG; change++) begin
+      n_pos[pos_e'(change)] = 0;
     end
 
     #10_000;  // reset key held 10 us, longer than the 5 us SIM_FAST_TIMERS debounce
@@ -1320,6 +1732,8 @@ module commontrader_crv_tb
     // phy_rst_n (RX and TX MAC side) is released after core_rst_n, so wait for both
     wait(dut.core_rst_n && dut.phy_rst_n);
     @(posedge dut.core_clk);
+
+    start_directed();
 
     // Phase A. Mixed random traffic, random gaps and error frames.
     $display("\n[Phase A] mixed random traffic, random gaps, %0d%% error frames", ERR_PCT);
@@ -1367,13 +1781,16 @@ module commontrader_crv_tb
       end
     end
 
-    // Phase C. Adds and Deletes at two prices above the pool flip the best bid on every message.
-    // Price times LOT_SIZE stays under the gateway's value cap, so orders reach the drop path.
+    // Phase C. Adds and Deletes at two prices far above the pool flip the best bid on every
+    // message, so the engine sells on most Adds and buys on most Deletes, whatever book and
+    // position phases A and B left. A resting ask keeps buys possible. Each order stays under
+    // the gateway's value cap, so orders reach the drop path.
     $display("\n[Phase C] best-bid flip on every message, minimum gap");
     cur_phase = PH_C;
     drops_before_c = int'(order_drop_count);
-    phase_c_price[0] = PRICE_W'(PRICE_BASE + PRICE_STEP * PRICE_TICKS);
-    phase_c_price[1] = PRICE_W'(PRICE_BASE + PRICE_STEP * (PRICE_TICKS + 1));
+    add_resting(0, SIDE_ASK, PHASE_C_ASK_PRICE, PHASE_C_ASK_QTY, PH_C, "C resting ask");
+    phase_c_price[0] = PHASE_C_BID_PRICE;
+    phase_c_price[1] = PHASE_C_BID_PRICE + PRICE_W'(PRICE_STEP);
     for (int p = 0; p < N_PKT_C; p++) begin
       int idx;
       build_encap();
@@ -1383,9 +1800,9 @@ module commontrader_crv_tb
         if (r == 0) begin
           $fatal(1, "reference pool exhausted");
         end
-        itch_add(0, r, SIDE_BID, 32'd50, phase_c_price[m % 2]);
-        void'(ref_books[0][SIDE_BID].add(phase_c_price[m % 2], 32'd50, idx));
-        ref_born(r, 0, SIDE_BID, phase_c_price[m % 2], 32'd50);
+        itch_add(0, r, SIDE_BID, PHASE_C_QTY, phase_c_price[m % 2]);
+        void'(ref_books[0][SIDE_BID].add(phase_c_price[m % 2], PHASE_C_QTY, idx));
+        ref_born(r, 0, SIDE_BID, phase_c_price[m % 2], PHASE_C_QTY);
         itch_delete(0, r);
         void'(reduce_order(r, order_shares[r]));
       end
@@ -1398,18 +1815,18 @@ module commontrader_crv_tb
       cov_pkt.sample(PH_C, E_NONE, 8, MIN_IFG);
     end
 
-    // Drain. First the deferred top-of-book checks, then any order still in flight.
-    wait (tob_q.size() == 0);
-    #(SETTLE_NS);
-    repeat (600) @(posedge rgmii_rx_clk);
-    wait (u_txmon.frames.size() == 0);
-    #1;
+    drain();
+    drops_in_c = int'(order_drop_count) - drops_before_c;
 
-    $display("\n  phase C orders dropped: %0d", int'(order_drop_count) - drops_before_c);
+    // Phase D. A rate-limited burst, then the kill switch.
+    $display("\n[Phase D] full queue, empty token bucket, then the kill switch");
+    kill_directed();
+
+    $display("\n  phase C orders dropped: %0d", drops_in_c);
     $display("  total orders dropped  : %0d", int'(order_drop_count));
-    $display("  egress frames         : %0d (A %0d, B %0d, C %0d), %0d buy / %0d sell",
-             frames_checked, frames_in[PH_A], frames_in[PH_B], frames_in[PH_C],
-             n_side_buy, n_side_sell);
+    $display("  egress frames         : %0d (S %0d, A %0d, B %0d, C %0d, D %0d), %0d buy / %0d sell",
+             frames_checked, frames_in[PH_S], frames_in[PH_A], frames_in[PH_B], frames_in[PH_C],
+             frames_in[PH_D], n_side_buy, n_side_sell);
     if (frames_checked > 0) begin
       $display("  latency telemetry     : %0d..%0d ticks", lat_min, lat_max);
       $display("  %s", lat.report());
@@ -1420,6 +1837,14 @@ module commontrader_crv_tb
     $display("  packets by error type : none %0d, fcs %0d, udp_csum %0d, port %0d, ethertype %0d, proto %0d",
              n_err[E_NONE], n_err[E_FCS], n_err[E_UDP_CSUM], n_err[E_PORT],
              n_err[E_ETHERTYPE], n_err[E_PROTO]);
+    $display("  decisions             : %0d buy / %0d sell / %0d none",
+             n_dec[D_BUY], n_dec[D_SELL], n_dec[D_NONE]);
+    $display("  gateway results       : pass %0d, value %0d, rate %0d, kill %0d, queue full %0d, bad frame %0d",
+             n_gate[G_PASS], n_gate[G_VALUE], n_gate[G_RATE], n_gate[G_KILL], n_gate[G_QFULL],
+             n_gate[G_BAD]);
+    $display("  position changes      : flat>long %0d, flat>short %0d, long>flat %0d, short>flat %0d, long>short %0d, short>long %0d",
+             n_pos[PC_FLAT_LONG], n_pos[PC_FLAT_SHORT], n_pos[PC_LONG_FLAT], n_pos[PC_SHORT_FLAT],
+             n_pos[PC_LONG_SHORT], n_pos[PC_SHORT_LONG]);
     $display("  live orders left      : %0d", live_refs.size());
     $display("  book events           : %0d agg adds, %0d shared-level kept, %0d reduce misses, %0d over-cancels",
              n_agg, n_kept, n_miss, n_over);
@@ -1434,8 +1859,7 @@ module commontrader_crv_tb
     check_int("I3 tob_updated never asserted while busy", inv_upd_busy, 0);
     check_int("I4 no X on telemetry or top-of-book", inv_x_seen,     0);
     check_int("C1 TX CDC FIFO never overflowed",     int'(tx_fifo_overflow), 0);
-    check_min("C2 orders dropped during phase C",
-              int'(order_drop_count) - drops_before_c, 1);
+    check_min("C2 orders dropped during phase C", drops_in_c, 1);
     check_min("C3 egress frames checked",            int'(frames_checked), 1);
     check_int("C5 book reduce_miss_count vs model",
               int'(dut.u_order_book.reduce_miss_count),
@@ -1449,6 +1873,7 @@ module commontrader_crv_tb
     end
     check_min("C6 over-cancels (N > remaining)",     int'(n_over), 1);
     check_min("C6 Replaces",                         int'(n_type[M_REPLACE]), 1);
+    check_int("C7 orders that failed max quantity or blacklist", int'(n_early), 0);
     $display("  bad frames sent %0d (fcs %0d, udp_csum %0d); frame_bad %0d, frame_good %0d; corrupt drops %0d",
              n_err[E_FCS] + n_err[E_UDP_CSUM], n_err[E_FCS], n_err[E_UDP_CSUM],
              n_frame_bad_seen, n_frame_good_seen, int'(dut.u_risk.corrupt_drop_count));

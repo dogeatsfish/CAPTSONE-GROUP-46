@@ -20,7 +20,7 @@ The two that are NOT settled are surfaced as command-line options rather than
 buried, so changing them is a flag and not an edit:
 
   --symbols N     how many ITCH Stock Locates to spread events across.
-                  The CSV has no symbol column at all (open item 1).
+                  The CSV has no symbol column at all (TODO.md, "Symbol identity").
   --only-ticker S route EVERY event to one symbol's Stock Locate (e.g. MSFT)
                   instead of spreading them. The remaining books stay empty
                   and report a zero top-of-book, which is what the DUT does
@@ -28,7 +28,7 @@ buried, so changing them is a flag and not an edit:
                   engine stamps protocol::DEFAULT_STOCK_LOCATE (1 == MSFT)
                   on every message it sends to the board.
   --price-scale   fixed-point multiplier, default 10^4 to match OUCH 5.0's
-                  four implied decimal places (open item 3).
+                  four implied decimal places (TODO.md, "Price range").
   --sw-compat     build the stream the way `make hardware-test` sends it
                   (sw/engine/runner/src/online_simulation.cpp and
                   sw/engine/network/src/protocol.cpp): one ITCH message per
