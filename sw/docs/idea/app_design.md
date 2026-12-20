@@ -30,11 +30,11 @@ strategy running on a chip is the difference.
 
 ## Who it's for
 
-| Student | Comes for | Mostly uses |
-|---|---|---|
-| New to markets | What is a market, a price, a spread? Who works in quant? | Tutorial, Games |
-| Preparing for quant interviews | Market-making and probability games, pricing under pressure | Games, daily challenge |
-| Engineering student into low latency | Strategies, HLS, Verilog, chip development, the FPGA | League |
+| Student                              | Comes for                                                   | Mostly uses            |
+| ------------------------------------ | ----------------------------------------------------------- | ---------------------- |
+| New to markets                       | What is a market, a price, a spread? Who works in quant?    | Tutorial, Games        |
+| Preparing for quant interviews       | Market-making and probability games, pricing under pressure | Games, daily challenge |
+| Engineering student into low latency | Strategies, HLS, Verilog, chip development, the FPGA        | League                 |
 
 ---
 
@@ -107,17 +107,17 @@ ideas at the moment the story needs them. Our own characters and setting; no rea
 
 ### The chapters
 
-| # | Chapter | Story beat | Ideas introduced | Unlocks |
-|---|---|---|---|---|
-| 1 | **The market square** | Selling at a town market; prices change with how many people want something | What a price is, supply and demand, auctions | Auction games |
-| 2 | **The exchange** | The town's traders move onto an exchange | Order book, bid and ask, spread, limit vs market orders, queue priority | Double auction |
-| 3 | **Making a market** | The newcomer is asked to quote both sides for the first time | Market making, earning the spread, inventory risk | Make a market |
-| 4 | **Someone knows more than you** | A trader keeps buying from them right before the price rises | Adverse selection, information in trades, the winner's curse | Make a market vs the Shark; common-value auction; card market |
-| 5 | **The risk desk** | The risk manager reviews the newcomer's week | PnL (realised vs unrealised), returns, variance, volatility, Sharpe, drawdown, skew and fat tails, bet sizing | Betting games |
-| 6 | **Who's who** | A tour of the industry | Buy side vs sell side; market makers, prop shops, HFT, hedge funds; quant researcher, quant trader, quant dev | — |
-| 7 | **Patterns in the noise** | The newcomer looks for strategies that work | Mean reversion, trend / momentum, regimes, statistical arbitrage, overfitting | League practice scenarios |
-| 8 | **The race** | They keep losing trades to someone faster | Latency, colocation, why speed matters, the HFT arms race | Live market vs the FPGA |
-| 9 | **Into the chip** | They visit the hardware team | What an FPGA is, why firms use them, HLS (C to circuit), Verilog, pipelining, cycles, resources | **The League** |
+| #   | Chapter                         | Story beat                                                                  | Ideas introduced                                                                                              | Unlocks                                                       |
+| --- | ------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| 1   | **The market square**           | Selling at a town market; prices change with how many people want something | What a price is, supply and demand, auctions                                                                  | Auction games                                                 |
+| 2   | **The exchange**                | The town's traders move onto an exchange                                    | Order book, bid and ask, spread, limit vs market orders, queue priority                                       | Double auction                                                |
+| 3   | **Making a market**             | The newcomer is asked to quote both sides for the first time                | Market making, earning the spread, inventory risk                                                             | Make a market                                                 |
+| 4   | **Someone knows more than you** | A trader keeps buying from them right before the price rises                | Adverse selection, information in trades, the winner's curse                                                  | Make a market vs the Shark; common-value auction; card market |
+| 5   | **The risk desk**               | The risk manager reviews the newcomer's week                                | PnL (realised vs unrealised), returns, variance, volatility, Sharpe, drawdown, skew and fat tails, bet sizing | Betting games                                                 |
+| 6   | **Who's who**                   | A tour of the industry                                                      | Buy side vs sell side; market makers, prop shops, HFT, hedge funds; quant researcher, quant trader, quant dev | —                                                             |
+| 7   | **Patterns in the noise**       | The newcomer looks for strategies that work                                 | Mean reversion, trend / momentum, regimes, statistical arbitrage, overfitting                                 | League practice scenarios                                     |
+| 8   | **The race**                    | They keep losing trades to someone faster                                   | Latency, colocation, why speed matters, the HFT arms race                                                     | Live market vs the FPGA                                       |
+| 9   | **Into the chip**               | They visit the hardware team                                                | What an FPGA is, why firms use them, HLS (C to circuit), Verilog, pipelining, cycles, resources               | **The League**                                                |
 
 Chapter 9 ends by handing the student their first League design: the house bot's strategy,
 to read and modify.
@@ -165,11 +165,11 @@ People trade by clicking. No code.
 
 ### The games
 
-| Family | Games | Teaches |
-|---|---|---|
-| Auctions | English, Dutch, sealed first-price, sealed second-price, common-value, double auction | Price discovery, bid shading, the winner's curse |
-| Fair price and market making | Make a market on an unknown number, card market, confidence intervals | Spreads, adverse selection, updating on information, calibration |
-| Probability and betting | Price the game, stop or continue, edge betting | Expected value, optimal stopping, bet sizing |
+| Family                       | Games                                                                                 | Teaches                                                          |
+| ---------------------------- | ------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Auctions                     | English, Dutch, sealed first-price, sealed second-price, common-value, double auction | Price discovery, bid shading, the winner's curse                 |
+| Fair price and market making | Make a market on an unknown number, card market, confidence intervals                 | Spreads, adverse selection, updating on information, calibration |
+| Probability and betting      | Price the game, stop or continue, edge betting                                        | Expected value, optimal stopping, bet sizing                     |
 
 Each game has a short intro screen with the rules and a link to the tutorial chapter behind
 it, then **Play solo** (pick a bot level: Random, Naive, Bayesian, Shark) or **Join / create
@@ -281,13 +281,13 @@ C ──(Vitis HLS)──▶ Verilog ──▶ Verilator test ──▶ build + 
 
 ### The Workshop: test without the board
 
-| Step | C | Verilog | Board? | Tells the student |
-|---|---|---|---|---|
-| **Check** | Compile + HLS rule pre-check (seconds) | Lint + port check against the slot (seconds) | No | The design is legal for the slot |
-| **Software test** | Native C in the offline scheduler (seconds) | — | No | Does it make money, quickly |
-| **Synthesise** | Vitis HLS (~1–3 min) | Vivado out-of-context synthesis (minutes) | No | Cycles → latency in ns; LUT / FF / BRAM against the season's budget |
-| **Cycle-accurate test** | Verilator on the generated RTL (minutes) | Verilator on the student's RTL (minutes) | No | Exact behaviour and latency; a provisional score on practice seeds |
-| **Submit** | ~15 min build + queue + 15 min run | same | **Yes** | The real score from the board |
+| Step                    | C                                           | Verilog                                      | Board?  | Tells the student                                                   |
+| ----------------------- | ------------------------------------------- | -------------------------------------------- | ------- | ------------------------------------------------------------------- |
+| **Check**               | Compile + HLS rule pre-check (seconds)      | Lint + port check against the slot (seconds) | No      | The design is legal for the slot                                    |
+| **Software test**       | Native C in the offline scheduler (seconds) | —                                            | No      | Does it make money, quickly                                         |
+| **Synthesise**          | Vitis HLS (~1–3 min)                        | Vivado out-of-context synthesis (minutes)    | No      | Cycles → latency in ns; LUT / FF / BRAM against the season's budget |
+| **Cycle-accurate test** | Verilator on the generated RTL (minutes)    | Verilator on the student's RTL (minutes)     | No      | Exact behaviour and latency; a provisional score on practice seeds  |
+| **Submit**              | ~15 min build + queue + 15 min run          | same                                         | **Yes** | The real score from the board                                       |
 
 **What it tests against.** Two kinds of scenario, both run in the offline scheduler with the
 same bots and scoring as the board:
@@ -297,15 +297,15 @@ same bots and scoring as the board:
 - **Training scenarios**, always available, one per market regime, so students can learn
   how a strategy behaves in each:
 
-  | Scenario | How the fair-value process makes it | Strategy it rewards |
-  |---|---|---|
-  | Noise only | Random flow around a steady price | Market making, spread capture |
-  | Mean-reverting | Price pulled back toward a level | Mean reversion |
-  | Trending | Steady drift | Momentum / trend |
-  | High volatility | Large random moves | Wider quotes, smaller size |
-  | Skewed / crash-prone | Rare large jumps, mostly downward | Risk control |
-  | Thin liquidity | Fewer bots, smaller orders | Careful execution |
-  | Regime switch | Behaviour changes partway through | Adapting, not overfitting |
+  | Scenario             | How the fair-value process makes it | Strategy it rewards           |
+  | -------------------- | ----------------------------------- | ----------------------------- |
+  | Noise only           | Random flow around a steady price   | Market making, spread capture |
+  | Mean-reverting       | Price pulled back toward a level    | Mean reversion                |
+  | Trending             | Steady drift                        | Momentum / trend              |
+  | High volatility      | Large random moves                  | Wider quotes, smaller size    |
+  | Skewed / crash-prone | Rare large jumps, mostly downward   | Risk control                  |
+  | Thin liquidity       | Fewer bots, smaller orders          | Careful execution             |
+  | Regime switch        | Behaviour changes partway through   | Adapting, not overfitting     |
 
 **How the software test works.** The design runs as a participant in the offline scheduler.
 For C, the code is compiled natively and its synthesised cycle count sets how fast it
@@ -355,9 +355,9 @@ time on separate order books. So a run takes 15 minutes however many scenarios i
 only the number of runs per submission sets capacity:
 
 | Board runs per submission | Per hour | Per day | Per week |
-|---|---|---|---|
-| 1 | 4 | ~96 | ~670 |
-| 3 (median counts) | 1.3 | ~32 | ~220 |
+| ------------------------- | -------- | ------- | -------- |
+| 1                         | 4        | ~96     | ~670     |
+| 3 (median counts)         | 1.3      | ~32     | ~220     |
 
 So **each ranked submission gets one board run.** Repeat runs are only for the top of the
 leaderboard or close calls. At one ranked submission per student per week, one board covers
@@ -369,7 +369,7 @@ then book the real thing for the final measurement.
 
 1. **Several students per run.** Today the top level has one alpha engine
    ([commontrader_top.sv](../../../rtl/top/commontrader_top.sv)), but the chip is only
-   at about 5% LUT / FF use ([timing_closure.md](../../../docs/reports/timing_closure.md)).
+   at about 5% LUT / FF use ([hardware.md](../../../rtl/README.md#timing)).
    A batch bitstream could hold up to five students' engines, one per Stock Locate book,
    each student on their own book and scenario so they don't affect each other. That's up
    to 5x the capacity, at the cost of one scenario per student per run instead of 2–4. With
@@ -383,8 +383,8 @@ then book the real thing for the final measurement.
 ### Scoring
 
 **2–4 scenarios at once.** The board keeps five independent order books, selected by the
-ITCH Stock Locate field, and names the asset in every OUCH order. Scenario *k* goes to
-locate *k*; one pacing loop drives one scheduler per scenario on one wall clock. The season
+ITCH Stock Locate field, and names the asset in every OUCH order. Scenario _k_ goes to
+locate _k_; one pacing loop drives one scheduler per scenario on one wall clock. The season
 sets how many scenarios a run has. Detail: [game_progression.md](game_progression.md),
 Part 3.
 
@@ -399,14 +399,14 @@ re-run, and the median of those runs counts.
 
 Each season is a set of scenario configs plus scoring weights, so new ones are cheap. Vary:
 
-| What | Examples |
-|---|---|
-| Market regime | Trending, mean-reverting, crash-prone, regime switch |
-| Bot population | More momentum bots, a fast arb bot, a large institutional seller |
-| Exchange rules | Maker-taker vs taker-maker fees, tick size, a speed bump |
-| Constraints | Position limit, max drawdown, order-rate limit |
-| Objective | Profit, risk-adjusted, execution (buy 50k shares near the day's average price), keep quotes up 90% of the time |
-| Hardware budget | Must fit in N LUTs / BRAMs; required II = 1 (C); latency weight in the score |
+| What            | Examples                                                                                                       |
+| --------------- | -------------------------------------------------------------------------------------------------------------- |
+| Market regime   | Trending, mean-reverting, crash-prone, regime switch                                                           |
+| Bot population  | More momentum bots, a fast arb bot, a large institutional seller                                               |
+| Exchange rules  | Maker-taker vs taker-maker fees, tick size, a speed bump                                                       |
+| Constraints     | Position limit, max drawdown, order-rate limit                                                                 |
+| Objective       | Profit, risk-adjusted, execution (buy 50k shares near the day's average price), keep quotes up 90% of the time |
+| Hardware budget | Must fit in N LUTs / BRAMs; required II = 1 (C); latency weight in the score                                   |
 
 Give each a theme and a brief ("Fee war", "Flash crash", "The whale") that links to the
 tutorial chapters it relies on. **Score on hidden seeds:** practice seeds are published, the
@@ -428,10 +428,10 @@ same purpose.
 
 ## The board: two roles, one queue
 
-| Role | When | Runs |
-|---|---|---|
+| Role             | When                            | Runs                                                                    |
+| ---------------- | ------------------------------- | ----------------------------------------------------------------------- |
 | **League judge** | Whenever submissions are queued | The student's bitstream, 15 min with 2–4 scenarios, then reports scores |
-| **House bot** | Whenever the queue is empty | The team's EMA strategy in the live market |
+| **House bot**    | Whenever the queue is empty     | The team's EMA strategy in the live market                              |
 
 One scheduler service owns the board. When a League run is due, the live market pauses with
 a banner ("the board is judging a submission, back in ~15 min") and the house bot is
@@ -441,22 +441,22 @@ The board also gives the report its validation story: the house bot's strategy i
 the software engine too, so the same strategy runs in both and the simulator's hardware
 latency numbers come from real measurements. (Today the software template and the hardware
 strategy are different algorithms; see
-[hw_sw_interface.md §6](../../../docs/hw_sw_interface.md).)
+[hardware.md](../../../rtl/README.md#how-the-software-side-matches).)
 
 ---
 
 ## How one idea runs through the app
 
-| Idea | Tutorial chapter | Games | League |
-|---|---|---|---|
-| Price discovery | 1, 2 | Auctions, double auction | — |
-| Spread and market making | 3 | Make a market | Season objective: quote uptime |
-| Adverse selection | 4 | Make a market vs the Shark; card market | Crash-prone scenarios |
-| Winner's curse | 4 | Common-value auction | — |
-| Volatility, Sharpe, drawdown | 5 | Edge betting | Every test result; risk-adjusted objective |
-| Mean reversion / momentum | 7 | — | Training scenarios; regime seasons |
-| Latency | 8 | Live market vs the FPGA | Synthesise; latency points |
-| Chip development | 9 | — | The Workshop, hardware budget |
+| Idea                         | Tutorial chapter | Games                                   | League                                     |
+| ---------------------------- | ---------------- | --------------------------------------- | ------------------------------------------ |
+| Price discovery              | 1, 2             | Auctions, double auction                | —                                          |
+| Spread and market making     | 3                | Make a market                           | Season objective: quote uptime             |
+| Adverse selection            | 4                | Make a market vs the Shark; card market | Crash-prone scenarios                      |
+| Winner's curse               | 4                | Common-value auction                    | —                                          |
+| Volatility, Sharpe, drawdown | 5                | Edge betting                            | Every test result; risk-adjusted objective |
+| Mean reversion / momentum    | 7                | —                                       | Training scenarios; regime seasons         |
+| Latency                      | 8                | Live market vs the FPGA                 | Synthesise; latency points                 |
+| Chip development             | 9                | —                                       | The Workshop, hardware budget              |
 
 ---
 
@@ -511,6 +511,7 @@ Today's pages map in directly: `AlphaEngineCompilerPage` becomes the League Work
   tests            (id, user_id, version_id, scenario_id, seed, results…)
   submissions      (id, season_id, version_id, status, score, board_runs…)
   ```
+
 - **Sandbox, before public sign-ups:** today `strategy_compile_manager.py` compiles and
   runs user C++ as the server's own user with only timeouts. Every compile, test, HLS,
   Verilator and C-sim job needs its own container or nsjail: no network, its own workspace
@@ -520,23 +521,23 @@ Today's pages map in directly: `AlphaEngineCompilerPage` becomes the League Work
 
 ## What it's built from
 
-| Piece | Used by | Status |
-|---|---|---|
-| Accounts, roles, Postgres, versioned designs | everything | new |
-| Tutorial chapters (MDX), illustrations, try-it widgets, glossary | Tutorial | new |
-| Python game framework, bots, daily challenge | Games | new |
-| Rooms server (WebSocket, lobby) | Games, live market | new |
-| Wall-clock runtime + market-data tap + risk check | Card market, live market, League runs | new |
-| Offline scheduler, accounts, latency model | League software test | **exists** |
-| Agents and fair-value regimes | League scenarios | ticketed (#11–18) |
-| Light calibration (LOBSTER + free minute bars) | League scenario realism | new, 2–4 days ([calibration_11242026.md](calibration_11242026.md)) |
-| Sandbox for user code | League | **new, needed before public sign-ups** |
-| HLS pipeline (Check, Synthesise) | League (C) | ticketed |
-| Hardware design as a scheduler participant (native C, Verilator RTL) | League software test | new |
-| Build service + gate (synthesis, timing, budget, DRC) | League | new |
-| Board queue (shared by League runs and the live market) | League, live market | new |
-| FPGA participant + transport fixes | League, live market | ticketed (#58) |
-| Multi-slot batch bitstream (up to 5 engines) | League capacity, later | new, RTL |
+| Piece                                                                | Used by                               | Status                                                             |
+| -------------------------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------------ |
+| Accounts, roles, Postgres, versioned designs                         | everything                            | new                                                                |
+| Tutorial chapters (MDX), illustrations, try-it widgets, glossary     | Tutorial                              | new                                                                |
+| Python game framework, bots, daily challenge                         | Games                                 | new                                                                |
+| Rooms server (WebSocket, lobby)                                      | Games, live market                    | new                                                                |
+| Wall-clock runtime + market-data tap + risk check                    | Card market, live market, League runs | new                                                                |
+| Offline scheduler, accounts, latency model                           | League software test                  | **exists**                                                         |
+| Agents and fair-value regimes                                        | League scenarios                      | ticketed (#11–18)                                                  |
+| Light calibration (LOBSTER + free minute bars)                       | League scenario realism               | new, 2–4 days ([calibration_11242026.md](calibration_11242026.md)) |
+| Sandbox for user code                                                | League                                | **new, needed before public sign-ups**                             |
+| HLS pipeline (Check, Synthesise)                                     | League (C)                            | ticketed                                                           |
+| Hardware design as a scheduler participant (native C, Verilator RTL) | League software test                  | new                                                                |
+| Build service + gate (synthesis, timing, budget, DRC)                | League                                | new                                                                |
+| Board queue (shared by League runs and the live market)              | League, live market                   | new                                                                |
+| FPGA participant + transport fixes                                   | League, live market                   | ticketed (#58)                                                     |
+| Multi-slot batch bitstream (up to 5 engines)                         | League capacity, later                | new, RTL                                                           |
 
 ---
 

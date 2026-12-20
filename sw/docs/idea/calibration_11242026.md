@@ -31,16 +31,16 @@ model this data can support.
 Most of what calibration.md had to leave as assumptions came from the sample being 149 s,
 quotes only. A month of quotes and trades fixes most of that, but not all of it:
 
-| Parameter | TAQ sample | Massive, 1 month |
-|---|---|---|
-| Intraday profile (U-shape) | not measurable | **measured**: per-minute buckets averaged over ~20 days |
-| Trade rate, trade size | assumed | **measured** from the trades endpoint |
-| Buy/sell aggressor mix | assumed | **measured**: trade price against the prevailing quote midpoint (tick rule as fallback) |
-| Spread, touch size, quote rate | measured but thin | measured, with confidence intervals across days |
-| Mid volatility | measured but thin | measured, per session phase |
-| Overnight gaps, day-to-day variation | none | measured; feeds #11's multi-day fair value |
-| Cancel ratio, depth beyond the touch, distance from mid | assumed | **still assumed**: L1 can't see them |
-| Per-venue books | n/a | **not available** (see below) |
+| Parameter                                               | TAQ sample        | Massive, 1 month                                                                        |
+| ------------------------------------------------------- | ----------------- | --------------------------------------------------------------------------------------- |
+| Intraday profile (U-shape)                              | not measurable    | **measured**: per-minute buckets averaged over ~20 days                                 |
+| Trade rate, trade size                                  | assumed           | **measured** from the trades endpoint                                                   |
+| Buy/sell aggressor mix                                  | assumed           | **measured**: trade price against the prevailing quote midpoint (tick rule as fallback) |
+| Spread, touch size, quote rate                          | measured but thin | measured, with confidence intervals across days                                         |
+| Mid volatility                                          | measured but thin | measured, per session phase                                                             |
+| Overnight gaps, day-to-day variation                    | none              | measured; feeds #11's multi-day fair value                                              |
+| Cancel ratio, depth beyond the touch, distance from mid | assumed           | **still assumed**: L1 can't see them                                                    |
+| Per-venue books                                         | n/a               | **not available** (see below)                                                           |
 
 The cancel ratio can still get the bounded check calibration.md suggests: how long the
 best price and size survive is visible in L1, and that limits how fast the touch can turn
@@ -71,13 +71,13 @@ This step needs no engine change.
 When multi-venue lands, each exchange is a small `VenueProfile` in the scenario file
 (#20):
 
-| Field | Source |
-|---|---|
-| `flow_share` | **measured**: share of trade prints by exchange code, cross-checked against how often each exchange sets the NBBO |
-| `maker_rebate`, `taker_fee` | public fee schedules (assumed, cited) |
-| `tick_size` | config |
-| `speed_bump_ns` | config (the IEX-style 350 µs ticket) |
-| latency tiers | per-participant, per-venue (the latency ticket) |
+| Field                       | Source                                                                                                            |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `flow_share`                | **measured**: share of trade prints by exchange code, cross-checked against how often each exchange sets the NBBO |
+| `maker_rebate`, `taker_fee` | public fee schedules (assumed, cited)                                                                             |
+| `tick_size`                 | config                                                                                                            |
+| `speed_bump_ns`             | config (the IEX-style 350 µs ticket)                                                                              |
+| latency tiers               | per-participant, per-venue (the latency ticket)                                                                   |
 
 Background flow sends each order to a venue drawn by `flow_share`. Every venue shares the
 **one fair value** from #11, so prices drift apart between venues only because of
@@ -121,15 +121,15 @@ when it's created. Four rules keep that from breaking the calibration:
 
 ## Pipeline
 
-| Step | Where | Notes |
-|---|---|---|
-| Fetch | `sw/data_pipeline/src/fetch_massive.py` (new) | one ticker, a date range, quotes and trades; key from the `MASSIVE_API_KEY` env var, never in the repo; resumable one day at a time |
-| Store raw | `sw/data_pipeline/raw/<TICKER>/<date>/{quotes,trades}.parquet` | add `sw/data_pipeline/raw/` to `.gitignore` **before** the first fetch |
-| Read | `MassiveL1Reader` and a trades reader beside `CSVL1Reader` in `cmd_L1_to_L3.py` | keeps `exchange`; `CSVL1Reader` should stop dropping it too |
-| Clean | `calibrate.py` (new) | drop stub quotes, crossed and locked quotes, and duplicates; drop trades with irregular condition codes; count every rejection |
-| Segment | `calibrate.py` | by session phase: pre-market, open, regular, close, after hours |
-| Estimate | `calibrate.py` | pure functions, each with its own minimum sample size; below it, the result is `rejected`, not a number |
-| Output | `sw/data_pipeline/data/calibration.json` (committed) | flat registry with a provenance flag on every value (calibration.md option B); ticks, lots and per-second units; distributions as tabulated CDFs |
+| Step      | Where                                                                           | Notes                                                                                                                                            |
+| --------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Fetch     | `sw/data_pipeline/src/fetch_massive.py` (new)                                   | one ticker, a date range, quotes and trades; key from the `MASSIVE_API_KEY` env var, never in the repo; resumable one day at a time              |
+| Store raw | `sw/data_pipeline/raw/<TICKER>/<date>/{quotes,trades}.parquet`                  | add `sw/data_pipeline/raw/` to `.gitignore` **before** the first fetch                                                                           |
+| Read      | `MassiveL1Reader` and a trades reader beside `CSVL1Reader` in `cmd_L1_to_L3.py` | keeps `exchange`; `CSVL1Reader` should stop dropping it too                                                                                      |
+| Clean     | `calibrate.py` (new)                                                            | drop stub quotes, crossed and locked quotes, and duplicates; drop trades with irregular condition codes; count every rejection                   |
+| Segment   | `calibrate.py`                                                                  | by session phase: pre-market, open, regular, close, after hours                                                                                  |
+| Estimate  | `calibrate.py`                                                                  | pure functions, each with its own minimum sample size; below it, the result is `rejected`, not a number                                          |
+| Output    | `sw/data_pipeline/data/calibration.json` (committed)                            | flat registry with a provenance flag on every value (calibration.md option B); ticks, lots and per-second units; distributions as tabulated CDFs |
 
 ### Choosing the stock
 

@@ -31,12 +31,12 @@ flowchart LR
 Four layers, four places a failure can come from. Test them bottom-up — a
 browser-level symptom is almost never a browser-level bug.
 
-| Layer | Test it with | Doc |
-|---|---|---|
-| Engine | `make test` (C++), `make test-python` (`sw/service/tests/`) | [engine-testing.md](engine-testing.md) |
-| Backend | `curl` against `:8000` | below |
-| Frontend | the browser, against a known-good backend | below |
-| Hardware | `make flash` (LED check), then `make run SCALE=1.0 ITCH_ADDR=192.168.0.1` + `tcpdump` | below + [`connection-test.md`](../../../docs/connection-test.md) |
+| Layer    | Test it with                                                                          | Doc                                                   |
+| -------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| Engine   | `make test` (C++), `make test-python` (`sw/service/tests/`)                           | [engine-testing.md](engine-testing.md)                |
+| Backend  | `curl` against `:8000`                                                                | below                                                 |
+| Frontend | the browser, against a known-good backend                                             | below                                                 |
+| Hardware | `make flash` (LED check), then `make run SCALE=1.0 ITCH_ADDR=192.168.0.1` + `tcpdump` | below + [`setup/README.md`](../../../setup/README.md) |
 
 ---
 
@@ -128,11 +128,11 @@ no CORS setup is needed — both just have to be running.
 
 Three routed pages:
 
-| Page | What it exercises |
-|---|---|
-| **Online Simulation** (`/`) | the whole offline and loopback-online path |
-| **Strategy Compiler** | `/compile/software` — compiles the user's `on_market_update` to a native binary and runs it |
-| **Alpha Engine Compiler** | `/compile` — out-of-context Vivado synthesis. Needs Vivado on `PATH`; will fail without it |
+| Page                        | What it exercises                                                                           |
+| --------------------------- | ------------------------------------------------------------------------------------------- |
+| **Online Simulation** (`/`) | the whole offline and loopback-online path                                                  |
+| **Strategy Compiler**       | `/compile/software` — compiles the user's `on_market_update` to a native binary and runs it |
+| **Alpha Engine Compiler**   | `/compile` — out-of-context Vivado synthesis. Needs Vivado on `PATH`; will fail without it  |
 
 On the Online Simulation page:
 
@@ -144,7 +144,7 @@ On the Online Simulation page:
 
 > Loopback online runs **do** produce trades — the service sets
 > `enable_local_strategy = True` for them (`stream_manager.py`), because no
-> board is attached to send orders. A *hardware*-target run deliberately leaves
+> board is attached to send orders. A _hardware_-target run deliberately leaves
 > it off, so every trade you see there came from the real board.
 
 ---
@@ -155,7 +155,7 @@ Everything above still applies; the board replaces the local strategy as the
 source of orders.
 
 **Before anything else**, work through the cold-start sequence in
-[`docs/board-test-checklist.md`](../../../docs/board-test-checklist.md): build and
+[`setup/README.md`](../../../setup/README.md): build and
 program the bitstream, run `setup/net_setup.sh`, and confirm the physical link.
 Do not skip the flood-ping step — if the board's activity LED doesn't blink,
 the problem is cabling, PHY or host TX, and no amount of software debugging
@@ -187,11 +187,11 @@ is your eyes** — the board has no ARP, ICMP or TCP, so it never acknowledges
 anything and no tool can confirm delivery for you. That is also why this isn't
 in CI.
 
-| What you see | What it means |
-|---|---|
-| LED flashes in time with the printed lines | frames are reaching the board; anything still broken is inside the FPGA |
-| lines print, LED does nothing | the host isn't transmitting, or that LED is FPGA-driven and the parser is rejecting the frames. Re-check step 1 of [`connection-test.md`](../../../docs/connection-test.md): an `inet` address on the board's subnet **and** the static ARP entry |
-| `packet N FAILED to send` | the host couldn't put it on the wire at all — almost always the missing ARP entry or no route |
+| What you see                               | What it means                                                                                                                                                                                                                          |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| LED flashes in time with the printed lines | frames are reaching the board; anything still broken is inside the FPGA                                                                                                                                                                |
+| lines print, LED does nothing              | the host isn't transmitting, or that LED is FPGA-driven and the parser is rejecting the frames. Re-check step 1 of [`setup/README.md`](../../../setup/README.md): an `inet` address on the board's subnet **and** the static ARP entry |
+| `packet N FAILED to send`                  | the host couldn't put it on the wire at all — almost always the missing ARP entry or no route                                                                                                                                          |
 
 Sanity-check the tool itself against loopback first if you like:
 `make flash FLASH_ADDR=127.0.0.1 FLASH_COUNT=3`.
@@ -229,18 +229,18 @@ browser.
 
 Work inward from the symptom.
 
-| Symptom | Most likely layer | Next step |
-|---|---|---|
-| `ImportError: Could not import the compiled 'engine_sim' module` | engine build | `make pymodule` in `sw/engine`; check `pybind11` is installed for the `python3` on `PATH` |
-| `engine_sim` built but the venv can't import it | Python version mismatch | delete `sw/service/.venv` and re-run `dev.sh` — the module is built against whatever `python3` resolves to |
-| `ModuleNotFoundError: fastapi` | API deps | use `.venv/bin/pip`, not the system `pip` |
-| Dataset list empty in the UI | data files | confirm `.bin` files exist in `sw/data_pipeline/data`; `/datasets` lists exactly what's there |
-| UI shows "Simulation failed: …" | backend or engine | read the API terminal — the real traceback is there |
-| `Address already in use` on 8000 or 5173 | host | stop the other process, or move the port and update `API_TARGET` in `vite.config.js` |
-| Offline run works, loopback online shows no trades | service config | check `enable_local_strategy` is being set for loopback targets |
-| Hardware run completes with **zero trades** | board or link | board isn't sending OUCH. Go back to `tcpdump` + the activity LED; see [`connection-test.md`](../../../docs/connection-test.md) |
-| `tcpdump` shows nothing from the board, LED blinks | FPGA internals | bitstream loaded? Put an ILA on the RGMII RX or `rx_mac_core`'s outputs; persistent `rx_error` points at the RGMII RX clock-delay issue |
-| `/compile` (Alpha Engine) fails | Vivado | not installed or not on `PATH` — expected outside a Vivado machine |
+| Symptom                                                          | Most likely layer       | Next step                                                                                                                               |
+| ---------------------------------------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `ImportError: Could not import the compiled 'engine_sim' module` | engine build            | `make pymodule` in `sw/engine`; check `pybind11` is installed for the `python3` on `PATH`                                               |
+| `engine_sim` built but the venv can't import it                  | Python version mismatch | delete `sw/service/.venv` and re-run `dev.sh` — the module is built against whatever `python3` resolves to                              |
+| `ModuleNotFoundError: fastapi`                                   | API deps                | use `.venv/bin/pip`, not the system `pip`                                                                                               |
+| Dataset list empty in the UI                                     | data files              | confirm `.bin` files exist in `sw/data_pipeline/data`; `/datasets` lists exactly what's there                                           |
+| UI shows "Simulation failed: …"                                  | backend or engine       | read the API terminal — the real traceback is there                                                                                     |
+| `Address already in use` on 8000 or 5173                         | host                    | stop the other process, or move the port and update `API_TARGET` in `vite.config.js`                                                    |
+| Offline run works, loopback online shows no trades               | service config          | check `enable_local_strategy` is being set for loopback targets                                                                         |
+| Hardware run completes with **zero trades**                      | board or link           | board isn't sending OUCH. Go back to `tcpdump` + the activity LED; see [`setup/README.md`](../../../setup/README.md)                    |
+| `tcpdump` shows nothing from the board, LED blinks               | FPGA internals          | bitstream loaded? Put an ILA on the RGMII RX or `rx_mac_core`'s outputs; persistent `rx_error` points at the RGMII RX clock-delay issue |
+| `/compile` (Alpha Engine) fails                                  | Vivado                  | not installed or not on `PATH` — expected outside a Vivado machine                                                                      |
 
 Two traps worth knowing:
 
@@ -257,11 +257,11 @@ Two traps worth knowing:
 
 `.github/workflows/software-ci.yml`, on every PR touching `sw/`:
 
-| Job | Covers |
-|---|---|
+| Job                         | Covers                                                                                                                                      |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Engine** (ubuntu + macOS) | builds the CLI and the Python module, runs all C++ unit tests, the Python binding tests, an offline simulation, and a loopback `online_run` |
-| **API** | builds the module, starts the service, exercises `/`, `/datasets`, `/simulate` and `/runs` |
-| **UI** | `npm ci && npm run build` |
+| **API**                     | builds the module, starts the service, exercises `/`, `/datasets`, `/simulate` and `/runs`                                                  |
+| **UI**                      | `npm ci && npm run build`                                                                                                                   |
 
 CI does **not** cover the hardware path, the SSE streaming path, the Vivado
 endpoint, or the browser itself. Those are manual, and this page is how you do

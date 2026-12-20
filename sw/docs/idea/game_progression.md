@@ -45,13 +45,13 @@ total.
 
 ## Where each piece sits
 
-| Section | Stage | Who plays | Pace | Repeats exactly? | Scored? |
-|---|---|---|---|---|---|
-| Trading Games | Solo / daily challenge | one human vs bots | human speed | **yes** (seed + action log) | yes, daily leaderboard |
-| Trading Games | Rooms | humans (+ bots) | human speed, wall clock | no, but the action log replays | per room |
-| Quant Dev | Run (offline) | the student's code | as fast as the CPU | **yes** (seed) | **yes** |
-| Quant Dev | Synthesise (HLS) | the student's code + HLS cycle count as latency | as fast as the CPU | **yes** | yes |
-| Quant Dev | Board challenge | the same code on the FPGA | 1x wall clock | no (see [Repeatability](#repeatability)) | yes, as its own leaderboard |
+| Section       | Stage                  | Who plays                                       | Pace                    | Repeats exactly?                         | Scored?                     |
+| ------------- | ---------------------- | ----------------------------------------------- | ----------------------- | ---------------------------------------- | --------------------------- |
+| Trading Games | Solo / daily challenge | one human vs bots                               | human speed             | **yes** (seed + action log)              | yes, daily leaderboard      |
+| Trading Games | Rooms                  | humans (+ bots)                                 | human speed, wall clock | no, but the action log replays           | per room                    |
+| Quant Dev     | Run (offline)          | the student's code                              | as fast as the CPU      | **yes** (seed)                           | **yes**                     |
+| Quant Dev     | Synthesise (HLS)       | the student's code + HLS cycle count as latency | as fast as the CPU      | **yes**                                  | yes                         |
+| Quant Dev     | Board challenge        | the same code on the FPGA                       | 1x wall clock           | no (see [Repeatability](#repeatability)) | yes, as its own leaderboard |
 
 The offline Quant Dev game can still look live. It computes the whole run in milliseconds, then
 streams the event log to the UI at whatever playback speed the player picks. Playback
@@ -70,30 +70,30 @@ bots** or **against other people in a room**.
 
 **Auctions**: how a price gets found, and how to bid.
 
-| Game | How it plays | Teaches |
-|---|---|---|
-| English (rising) auction | Price goes up; players drop out; last one in wins | Bidding up to your value, no further |
-| Dutch (falling) auction | Price falls until someone claims it | Bidding under uncertainty about others |
-| Sealed first-price | One secret bid each; highest pays their own bid | Bid shading |
-| Sealed second-price | Highest wins but pays the second-highest bid | Why bidding your true value is optimal |
-| Common-value auction | Item's value is the same for all; each player gets a noisy clue | **Winner's curse**: winning means you were the most optimistic |
-| Double (call) auction | Everyone submits buys and sells; the round clears at one price | Supply and demand, price discovery |
+| Game                     | How it plays                                                    | Teaches                                                        |
+| ------------------------ | --------------------------------------------------------------- | -------------------------------------------------------------- |
+| English (rising) auction | Price goes up; players drop out; last one in wins               | Bidding up to your value, no further                           |
+| Dutch (falling) auction  | Price falls until someone claims it                             | Bidding under uncertainty about others                         |
+| Sealed first-price       | One secret bid each; highest pays their own bid                 | Bid shading                                                    |
+| Sealed second-price      | Highest wins but pays the second-highest bid                    | Why bidding your true value is optimal                         |
+| Common-value auction     | Item's value is the same for all; each player gets a noisy clue | **Winner's curse**: winning means you were the most optimistic |
+| Double (call) auction    | Everyone submits buys and sells; the round clears at one price  | Supply and demand, price discovery                             |
 
 **Fair price and market making**: the core of a trading interview.
 
-| Game | How it plays | Teaches |
-|---|---|---|
-| Make a market | An unknown number (sum of hidden dice, a hidden card total, an estimation question). You quote a bid and ask; the opponent buys or sells at your price. More is revealed each round. Settles at the true value. | Spread width vs. what you know, adverse selection, updating on information |
-| Card market | Each player holds private cards. Everyone trades a contract on the **sum of all cards** in a live order book. Cards are revealed in stages. | Pricing from partial information, reading other people's trades, inventory risk |
-| Confidence intervals | Give a 90% range for quantities you can't know exactly | Calibration: being honest about uncertainty |
+| Game                 | How it plays                                                                                                                                                                                                    | Teaches                                                                         |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Make a market        | An unknown number (sum of hidden dice, a hidden card total, an estimation question). You quote a bid and ask; the opponent buys or sells at your price. More is revealed each round. Settles at the true value. | Spread width vs. what you know, adverse selection, updating on information      |
+| Card market          | Each player holds private cards. Everyone trades a contract on the **sum of all cards** in a live order book. Cards are revealed in stages.                                                                     | Pricing from partial information, reading other people's trades, inventory risk |
+| Confidence intervals | Give a 90% range for quantities you can't know exactly                                                                                                                                                          | Calibration: being honest about uncertainty                                     |
 
 **Probability and betting**: expected value and sizing.
 
-| Game | How it plays | Teaches |
-|---|---|---|
-| Price the game | A dice or card game with a payoff rule; you name what you'd pay to play | Expected value |
-| Stop or continue | Keep rolling or drawing, and stop to bank what you have | Optimal stopping |
-| Edge betting | Repeated bets on a biased coin with a bankroll | Bet sizing (Kelly), ruin, variance |
+| Game             | How it plays                                                            | Teaches                            |
+| ---------------- | ----------------------------------------------------------------------- | ---------------------------------- |
+| Price the game   | A dice or card game with a payoff rule; you name what you'd pay to play | Expected value                     |
+| Stop or continue | Keep rolling or drawing, and stop to bank what you have                 | Optimal stopping                   |
+| Edge betting     | Repeated bets on a biased coin with a bankroll                          | Bet sizing (Kelly), ruin, variance |
 
 Sizes and payoffs above are starting points. Tune them once people play.
 
@@ -119,12 +119,12 @@ browser's dev tools can read it.
 Each game needs bots for solo play and to fill empty seats in rooms. Give them difficulty
 levels, built from the same few behaviours:
 
-| Level | Behaviour |
-|---|---|
-| Random | Acts at random within the rules. Teaches the controls. |
-| Naive | Uses only its own clue, plus a little noise. |
-| Bayesian | Updates its estimate from what others do, such as trades and bids. |
-| Shark | Trades only when your price is wrong given what it knows. Punishes wide-open or mispriced quotes. |
+| Level    | Behaviour                                                                                         |
+| -------- | ------------------------------------------------------------------------------------------------- |
+| Random   | Acts at random within the rules. Teaches the controls.                                            |
+| Naive    | Uses only its own clue, plus a little noise.                                                      |
+| Bayesian | Updates its estimate from what others do, such as trades and bids.                                |
+| Shark    | Trades only when your price is wrong given what it knows. Punishes wide-open or mispriced quotes. |
 
 The Shark is what makes the market-making games teach anything: if your quote is off, you
 get picked off, which is adverse selection in practice.
@@ -150,7 +150,7 @@ A game is fully set by its seed: which cards, which dice, which clues, how the b
 ### Limits
 
 Human players need limits the engine doesn't have yet (it allows unlimited shorting with no
-cash check; see *Known simplifications* in
+cash check; see _Known simplifications_ in
 [engine-architecture.md](../design/engine-architecture.md)):
 
 - a position limit and a cash limit per player, checked when an order lands;
@@ -338,7 +338,7 @@ The student writes one strategy (the HLS function from #45/#46). It is scored on
 - **Profit**, from the account the scheduler keeps for the board participant.
 - **Latency**, from the telemetry the board already sends: each OUCH datagram carries a
   2-byte trailer with the time from parser to TX in 4 ns ticks (see
-  [hw_sw_transport_gaps.md](../../../docs/hw_sw_transport_gaps.md)). This is measured on
+  [hardware.md](../../../rtl/README.md#how-the-software-side-matches)). This is measured on
   the chip, so it excludes network and OS jitter. That's the right number to score.
 
 The same strategy also gets an offline score first (Run, then Synthesise), where the HLS
@@ -352,7 +352,7 @@ ITCH Stock Locate field, and every OUCH order it sends names its asset with an 8
 (`0→AAPL … 4→TSLA`, from `alpha_engine_core.sv`). That's enough to run four scenarios at
 the same time without changing the RTL:
 
-- **Scenario *k* gets locate *k*** (0–3). Every ITCH message for that scenario is sent with
+- **Scenario _k_ gets locate _k_** (0–3). Every ITCH message for that scenario is sent with
   that locate.
 - **One scheduler per scenario**, each with its own book, bots and seed, plus one
   `FpgaParticipant` registered in each. The four don't see each other's markets, which keeps
@@ -364,7 +364,7 @@ the same time without changing the RTL:
   scenario's mailbox.
 
 This is a concrete answer to the open symbol-identity question in
-[hw_sw_interface.md](../../../docs/hw_sw_interface.md): option (a), with locates assigned
+[hardware.md](../../../rtl/README.md#wire-format): option (a), with locates assigned
 per scenario rather than per real ticker.
 
 Four separate schedulers avoid waiting on #21. Once #21 lands, one scheduler with four
@@ -393,7 +393,7 @@ after another instead. That's simpler and loses only the load element.
 Raw PnL can't be added across scenarios: a volatile scenario would swamp a quiet one. Score
 each scenario against a reference, then add.
 
-Per scenario *k*:
+Per scenario _k_:
 
 - **Profit points** = the student's PnL divided by a reference PnL for that scenario,
   clipped to a range such as −1 to 3. The reference is a baseline strategy's result on the
@@ -416,7 +416,7 @@ depends on wall-clock timing. Two ways to deal with it:
 
 - **Now:** run each scenario set two or three times and score the median.
 - **Later (lockstep):** stop using the order's wall-clock arrival time. Instead stamp it at
-  *the time the ITCH message was delivered + the latency the board reported in its trailer*.
+  _the time the ITCH message was delivered + the latency the board reported in its trailer_.
   Then the board's speed comes from its own cycle count and the run repeats at any pace. The
   catch: the board sends nothing when it decides not to trade, so the sim would have to wait
   for a timeout after each message, and that limits the speed. Getting rid of the timeout
@@ -446,25 +446,25 @@ latency is simulated.
 
 Not yet in `CommonTrader_market_sim_tickets.xlsx`:
 
-| Title | Depends on | Notes |
-|---|---|---|
-| Python game framework (state machine, private info, settlement, seeded RNG) | — | Hosts every turn-based game |
-| Bot opponents: Random, Naive, Bayesian, Shark | game framework | Per game; Shark is what teaches adverse selection |
-| Make a market | game framework | First game to build |
-| Auctions: English, Dutch, sealed first/second price, common value | game framework | |
-| Betting games: price the game, stop or continue, edge betting | game framework | |
-| Confidence-interval game | game framework | Scored on calibration |
-| Daily challenge + leaderboard | game framework, accounts | Same seed for everyone each day |
-| External-participant runtime (wall-clock room loop + mailbox) | scheduler | Shared by continuous rooms and the board |
-| Per-participant risk check in `submit()` | scheduler | Position, cash, order-rate limits; reuse for the board's gateway limits |
-| Market-data tap on the scheduler | scheduler | Every `BookEvent` to a flagged participant |
-| Card market (continuous) | runtime | Contract on the sum of all players' cards |
-| `OrderBook` call-auction clearing mode | order book | Only if the double auction runs on the C++ book |
-| Room server: WebSocket, lobby, accounts, reconnecting | game framework | Biggest non-engine item |
-| Room action log + replay | rooms | Reuses the replay endpoint |
-| `FpgaParticipant` (ITCH out, OUCH in, latency trailer) | tap, #58 | |
-| Multi-scenario board run (locates 0–3, OUCH demux by ticker) | `FpgaParticipant` | Settles symbol identity as option (a) |
-| Board challenge scoring + leaderboard | multi-scenario run | Reference runs per scenario |
+| Title                                                                       | Depends on               | Notes                                                                   |
+| --------------------------------------------------------------------------- | ------------------------ | ----------------------------------------------------------------------- |
+| Python game framework (state machine, private info, settlement, seeded RNG) | —                        | Hosts every turn-based game                                             |
+| Bot opponents: Random, Naive, Bayesian, Shark                               | game framework           | Per game; Shark is what teaches adverse selection                       |
+| Make a market                                                               | game framework           | First game to build                                                     |
+| Auctions: English, Dutch, sealed first/second price, common value           | game framework           |                                                                         |
+| Betting games: price the game, stop or continue, edge betting               | game framework           |                                                                         |
+| Confidence-interval game                                                    | game framework           | Scored on calibration                                                   |
+| Daily challenge + leaderboard                                               | game framework, accounts | Same seed for everyone each day                                         |
+| External-participant runtime (wall-clock room loop + mailbox)               | scheduler                | Shared by continuous rooms and the board                                |
+| Per-participant risk check in `submit()`                                    | scheduler                | Position, cash, order-rate limits; reuse for the board's gateway limits |
+| Market-data tap on the scheduler                                            | scheduler                | Every `BookEvent` to a flagged participant                              |
+| Card market (continuous)                                                    | runtime                  | Contract on the sum of all players' cards                               |
+| `OrderBook` call-auction clearing mode                                      | order book               | Only if the double auction runs on the C++ book                         |
+| Room server: WebSocket, lobby, accounts, reconnecting                       | game framework           | Biggest non-engine item                                                 |
+| Room action log + replay                                                    | rooms                    | Reuses the replay endpoint                                              |
+| `FpgaParticipant` (ITCH out, OUCH in, latency trailer)                      | tap, #58                 |                                                                         |
+| Multi-scenario board run (locates 0–3, OUCH demux by ticker)                | `FpgaParticipant`        | Settles symbol identity as option (a)                                   |
+| Board challenge scoring + leaderboard                                       | multi-scenario run       | Reference runs per scenario                                             |
 
 ## Open questions
 

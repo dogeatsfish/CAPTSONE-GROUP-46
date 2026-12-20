@@ -14,11 +14,11 @@ cd sw/engine
 
 ## Prerequisites
 
-| Platform | Toolchain | Online/hardware support |
-|---|---|---|
-| **Linux** | `g++` | full |
-| **macOS** | `g++` (an Apple Clang alias) — `xcode-select --install` | full |
-| **Windows** | MSYS2/MinGW-w64, or WSL2 | WSL2: full. Native: offline only, built with `-DCT_NO_ONLINE_SIM` |
+| Platform    | Toolchain                                               | Online/hardware support                                           |
+| ----------- | ------------------------------------------------------- | ----------------------------------------------------------------- |
+| **Linux**   | `g++`                                                   | full                                                              |
+| **macOS**   | `g++` (an Apple Clang alias) — `xcode-select --install` | full                                                              |
+| **Windows** | MSYS2/MinGW-w64, or WSL2                                | WSL2: full. Native: offline only, built with `-DCT_NO_ONLINE_SIM` |
 
 The Python module additionally needs Python 3 with `pybind11`
 (`pip install pybind11`). The Makefile builds against whatever `python3`
@@ -47,17 +47,17 @@ The bare target names still work as aliases: `make link_flash`,
 
 ## Makefile targets
 
-| Target | What it does |
-|---|---|
-| `all` (default) | builds the real-time CLI `online_run` |
-| `pymodule` | builds the importable Python extension `engine_sim*.so` |
-| `test` | builds + runs all four C++ unit-test binaries |
-| `test-python` | builds the module, then runs `../service/tests/test_bindings.py` |
-| `run` | builds + runs `online_run` on `FILE` at pacing `SCALE`, broadcasting to `ITCH_ADDR` |
-| `flash` | sends ITCH packets at the board so its LED flashes — a visual link check |
-| `bench` | measures the engine's own fan-out cost in wall-clock time |
-| `rebuild` | clean, then build from scratch |
-| `clean` | removes `build/` (and sweeps the old locations) |
+| Target          | What it does                                                                        |
+| --------------- | ----------------------------------------------------------------------------------- |
+| `all` (default) | builds the real-time CLI `online_run`                                               |
+| `pymodule`      | builds the importable Python extension `engine_sim*.so`                             |
+| `test`          | builds + runs all four C++ unit-test binaries                                       |
+| `test-python`   | builds the module, then runs `../service/tests/test_bindings.py`                    |
+| `run`           | builds + runs `online_run` on `FILE` at pacing `SCALE`, broadcasting to `ITCH_ADDR` |
+| `flash`         | sends ITCH packets at the board so its LED flashes — a visual link check            |
+| `bench`         | measures the engine's own fan-out cost in wall-clock time                           |
+| `rebuild`       | clean, then build from scratch                                                      |
+| `clean`         | removes `build/` (and sweeps the old locations)                                     |
 
 Overridable variables: `FILE` (the MBO book), `SCALE` (pacing — `1.0` is real
 time, `0` disables it), `ITCH_ADDR` / `ITCH_PORT` / `OUCH_PORT` (default to
@@ -86,13 +86,13 @@ Each binary prints one `ok <name>` line per check group and a final
 own `CHECK` macro that prints the failing line and bumps a counter, and `main`
 exits non-zero if anything failed.
 
-| Binary | Source | Covers |
-|---|---|---|
-| `test_orderbook` | `tests/src/test_orderbook.cpp` | matching, resting, price/time priority, L1 and L2 depth, market orders, partial cancel (`reduce`), `replace` and its loss of priority, rejects, queue position, snapshot/restore |
-| `test_account` | `tests/src/test_account.cpp` | position and average-entry math, realized vs unrealized PnL, taker fee and maker rebate, open-order tracking, fill history |
-| `test_scheduler` | `tests/src/test_scheduler.cpp` | time ordering, same-time tie-break, the no-time-travel guarantee, inbox routing, `run_until`, periodic snapshots, seek-from-snapshot, determinism |
-| `test_participant` | `tests/src/test_participant.cpp` | callbacks at zero latency, both latency legs, fill-notification delay, the "faster participant wins the race" property, tier presets, market orders, order management, fees, timers, queue-position queries, unregistered participants |
-| `sw/service/tests/test_bindings.py` | — | the Python surface: direct `OrderBook` use, stepping the scheduler, a `Participant` subclass written in Python, latency presets, snapshots, determinism, `OfflineSimulation` options |
+| Binary                              | Source                           | Covers                                                                                                                                                                                                                                 |
+| ----------------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test_orderbook`                    | `tests/src/test_orderbook.cpp`   | matching, resting, price/time priority, L1 and L2 depth, market orders, partial cancel (`reduce`), `replace` and its loss of priority, rejects, queue position, snapshot/restore                                                       |
+| `test_account`                      | `tests/src/test_account.cpp`     | position and average-entry math, realized vs unrealized PnL, taker fee and maker rebate, open-order tracking, fill history                                                                                                             |
+| `test_scheduler`                    | `tests/src/test_scheduler.cpp`   | time ordering, same-time tie-break, the no-time-travel guarantee, inbox routing, `run_until`, periodic snapshots, seek-from-snapshot, determinism                                                                                      |
+| `test_participant`                  | `tests/src/test_participant.cpp` | callbacks at zero latency, both latency legs, fill-notification delay, the "faster participant wins the race" property, tier presets, market orders, order management, fees, timers, queue-position queries, unregistered participants |
+| `sw/service/tests/test_bindings.py` | —                                | the Python surface: direct `OrderBook` use, stepping the scheduler, a `Participant` subclass written in Python, latency presets, snapshots, determinism, `OfflineSimulation` options                                                   |
 
 Test binaries are gitignored (`sw/engine/test_*`) and removed by `make clean`.
 
@@ -135,12 +135,12 @@ make run SCALE=1.0 ITCH_ADDR=192.168.0.1      # real time, at the board
 
 `data_pipeline/data/` holds the committed books:
 
-| File | What it is |
-|---|---|
-| `synthetic_mbo_stream.bin` | the full ~5.3h stream, ~61k records |
-| `tiny_book.bin` | 10 orders, about a second |
-| `flood_book.bin` | 5000 orders, dense — what CI's loopback run replays |
-| `market_ladder.bin` | a rising bid ladder, 100 orders |
+| File                       | What it is                                          |
+| -------------------------- | --------------------------------------------------- |
+| `synthetic_mbo_stream.bin` | the full ~5.3h stream, ~61k records                 |
+| `tiny_book.bin`            | 10 orders, about a second                           |
+| `flood_book.bin`           | 5000 orders, dense — what CI's loopback run replays |
+| `market_ladder.bin`        | a rising bid ladder, 100 orders                     |
 
 `data_pipeline/src/gen_market_ladder.py` and `gen_test_datasets.py` regenerate
 the last three if you need variants. Record format is `struct "<QcQcdd"` —
@@ -165,12 +165,12 @@ because the tail is what bites.
 
 Representative output (Apple Silicon, `-O2`, 3000 trades per point):
 
-| participants | steps | p50 | p99 | per recipient |
-|---|---|---|---|---|
-| 1 | 3 | 1.75 µs | 3.5 µs | — |
-| 16 | 33 | 3.3 µs | 4.6 µs | 206 ns |
-| 64 | 129 | 10.2 µs | 11.7 µs | 159 ns |
-| 256 | 513 | 47.5 µs | 54.8 µs | 186 ns |
+| participants | steps | p50     | p99     | per recipient |
+| ------------ | ----- | ------- | ------- | ------------- |
+| 1            | 3     | 1.75 µs | 3.5 µs  | —             |
+| 16           | 33    | 3.3 µs  | 4.6 µs  | 206 ns        |
+| 64           | 129   | 10.2 µs | 11.7 µs | 159 ns        |
+| 256          | 513   | 47.5 µs | 54.8 µs | 186 ns        |
 
 Two things fall out of that:
 
@@ -211,7 +211,7 @@ Current baseline on `synthetic_mbo_stream.bin`: **1164 trades, 19193 PnL
 samples**. With the Retail latency preset: **1239 trades**, realized ≈ 8373.91.
 
 If those move and you didn't expect them to, something changed in the matching,
-the routing or the account math. If they move and you *did* expect it, update
+the routing or the account math. If they move and you _did_ expect it, update
 the numbers here in the same commit.
 
 ---

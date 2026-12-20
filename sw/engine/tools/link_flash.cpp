@@ -15,7 +15,7 @@
 //   make flash FLASH_ADDR=127.0.0.1          # loopback, to test this tool
 //
 // If the LED does not flash, the problem is below the software: cabling, the
-// PHY, or the host not transmitting. See docs/connection-test.md -- in
+// PHY, or the host not transmitting. See setup/README.md -- in
 // particular, confirm the host has an inet address on the board's subnet and a
 // static ARP entry, or the OS silently drops every packet before the wire.
 //
@@ -134,11 +134,11 @@ int main(int argc, char* argv[]) {
     if (failed > 0) {
         std::printf("Packets failed: %llu  <- the host could not put these on the wire;\n",
                     (unsigned long long)failed);
-        std::printf("                see docs/connection-test.md step 1 (IP + static ARP)\n");
+        std::printf("                see setup/README.md step 1 (IP + static ARP)\n");
         return 1;
     }
     std::printf("\nDid the board's LED flash? If yes, frames are reaching it and\n");
     std::printf("anything still broken is inside the FPGA. If no, see\n");
-    std::printf("docs/connection-test.md -- the host may not be transmitting at all.\n");
+    std::printf("setup/README.md -- the host may not be transmitting at all.\n");
     return 0;
 }
