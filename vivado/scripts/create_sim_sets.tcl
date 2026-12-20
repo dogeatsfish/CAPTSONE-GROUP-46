@@ -1,25 +1,25 @@
 #==============================================================================
-# Create one Vivado simulation fileset per bench, matching sim/benches.sh.
+# Create one Vivado simulation fileset per bench, matching verif/tools/benches.txt.
 #
 #   Vivado's Project Manager runs ONE "top module" per simulation set --
 #   that's why sim_1 (with all 12 testbenches dumped into it) only ever
 #   elaborates whichever one its top happens to point at. This script gives
-#   every bench its own set (sim_<bench>), each with just its own testbench
-#   file and its own top, so you switch between them with the dropdown at the
+#   every bench its own set (sim_<bench>), each with just its own verif/tb/ files
+#   and its own top, so you switch between them with the dropdown at the
 #   top of the Sources panel instead of hand-editing "Set as Top" each time.
 #
 #   Run from Vivado's Tcl Console (Window > Tcl Console) with the CAPSTONE
 #   project already open:
 #
-#     source {vivado/create_sim_sets.tcl}
+#     source {<repo>/vivado/scripts/create_sim_sets.tcl}
 #
-#   Reads sim/benches.sh and sim/filelists/*.f directly instead of hardcoding
+#   Reads verif/tools/benches.txt and verif/filelists/*.f directly instead of hardcoding
 #   the bench -> top -> tb-file mapping a second time, so it can't drift from
-#   what the shell runners (run_xsim.sh / run_verilator.sh) already use.
+#   what the Python runner (verif/run_tb.py) already uses.
 #
-#   Non-destructive: only CREATES new filesets, named sim_<bench>. Does not
-#   touch the existing sim_1 or anything already configured. Safe to re-run --
-#   any sim_<bench> that already exists is skipped.
+#   Only manages filesets named sim_<bench>: each one is deleted and recreated
+#   from its file list, so re-run this whenever a testbench file is added.
+#   Does not touch sim_1, the design sources or the constraints.
 #
 #   Design sources (rtl/) are NOT duplicated per set -- every simset pairs
 #   with sources_1 by default (set explicitly below), which already has the
@@ -42,8 +42,8 @@ proc read_lines {path} {
 }
 
 # Pull [bench]="top_module" pairs straight out of the BENCH_TOP array in
-# benches.sh -- the same associative array the bash runners source.
-set benches_sh [open [file join $repo_root sim benches.sh] r]
+# benches.txt -- the same associative array verif/run_tb.py also reads.
+set benches_sh [open [file join $repo_root verif tools benches.txt] r]
 set benches_text [read $benches_sh]
 close $benches_sh
 
@@ -59,15 +59,23 @@ set created 0
 foreach {whole bench top} [regexp -all -inline {\[(\w+)\]="([^"]+)"} $benches_text] {
   set setname "sim_$bench"
 
-  # The testbench file is always the last source line in the bench's
-  # filelist -- same convention run_xsim.sh / run_verilator.sh rely on.
-  set flist [file join $repo_root sim filelists ${bench}.f]
+  # Every verif/tb/ line of the filelist goes into the set, in filelist order: the
+  # shared verif/tb/common/ package and monitor, the SVA bind files in verif/tb/sva/, and
+  # the testbench itself, which is always the last line. The RTL comes from
+  # sources_1 (see the header).
+  set flist [file join $repo_root verif filelists ${bench}.f]
   if {![file exists $flist]} {
     puts "WARNING: no filelist for bench '$bench' at $flist -- skipping"
     continue
   }
   set srcs [read_lines $flist]
-  set tbfile [file join $repo_root [lindex $srcs end]]
+  set tbfiles {}
+  foreach src $srcs {
+    if {[string match "verif/tb/*" $src]} {
+      lappend tbfiles [file join $repo_root $src]
+    }
+  }
+  set tbfile [lindex $tbfiles end]
 
   # Recreate from scratch each run so a half-built set from an interrupted run
   # can't linger -- these sim_<bench> sets are entirely script-managed, so a
@@ -78,13 +86,14 @@ foreach {whole bench top} [regexp -all -inline {\[(\w+)\]="([^"]+)"} $benches_te
 
   create_fileset -simset $setname
   set_property SOURCE_SET sources_1 [get_filesets $setname]
-  # [list $tbfile] keeps a path containing spaces (".../UW Programming/...") as
-  # a SINGLE list element -- add_files list-splits a bare string on whitespace.
-  add_files -fileset $setname -norecurse [list $tbfile]
+  # $tbfiles is a proper Tcl list, so a path containing spaces
+  # (".../UW Programming/...") stays a SINGLE element -- add_files list-splits
+  # a bare string on whitespace.
+  add_files -fileset $setname -norecurse $tbfiles
   set_property top $top [get_filesets $setname]
   set_property top_lib xil_defaultlib [get_filesets $setname]
 
-  puts "created $setname -> top $top ($tbfile)"
+  puts "created $setname -> top $top ($tbfile, [llength $tbfiles] tb files)"
   incr created
 }
 

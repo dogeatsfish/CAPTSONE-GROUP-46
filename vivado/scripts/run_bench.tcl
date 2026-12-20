@@ -3,7 +3,7 @@
 # want it: run to $finish (not the 1000 ns default) and with plusargs applied.
 #
 #   Source once per Vivado session (project already open):
-#     source {c:/Users/victo/OneDrive/Desktop/UW Programming/ECE_498/CAPTSONE-GROUP-46/vivado/run_bench.tcl}
+#     source {<repo>/vivado/scripts/run_bench.tcl}
 #
 #   Then:
 #     run_bench sim_integration                          ;# run to $finish
@@ -31,14 +31,26 @@
 # constraint randomization only and will NOT change these benches' seed -- pass
 # SEED=<n> as a plusarg, not -sv_seed.
 #
-# On the replay bench: commontrader_replay_tb reads sim/replay_*.hex by a
-# repo-relative path, but the project flow runs xsim from the deep run dir
-# (<proj>.sim/<simset>/behav/xsim), so that default can't resolve. run_bench
-# auto-supplies +FRAMES/+LENS/+TOB pointing back up to the repo's sim/ dir (a
-# spaceless relative path -- absolute paths would break on the space in the
-# ".../UW Programming/..." project location). Generate the fixtures first with
-#   python sim/csv_to_itch.py --events 400 --out sim/replay
+# On data files: commontrader_replay_tb reads verif/build/replay/replay_*.hex and
+# commontrader_board_mirror_tb reads verif/board_mirror/* by a repo-relative
+# path, but the project flow runs xsim from the deep run dir
+# (<proj>.sim/<simset>/behav/xsim), so those defaults can't resolve. run_bench
+# auto-supplies the file plusargs (BENCH_DATA_FILES below) pointing back up to
+# the repo's verif/ dir (a spaceless relative path -- absolute paths would break
+# on the space in the ".../UW Programming/..." project location). Generate the
+# replay fixtures first with
+#   python verif/tools/csv_to_itch.py --events 400 --out verif/build/replay/replay
 #==============================================================================
+
+# top module -> {PLUSARG repo-relative file ...} for the benches that read data files
+set BENCH_DATA_FILES [dict create \
+  commontrader_replay_tb       {FRAMES verif/build/replay/replay_frames.hex \
+                                LENS   verif/build/replay/replay_lens.hex \
+                                TOB    verif/build/replay/replay_tob.hex} \
+  commontrader_board_mirror_tb {FRAMES verif/board_mirror/frames.hex \
+                                LENS   verif/board_mirror/lens.hex \
+                                GAPS   verif/board_mirror/gaps.hex \
+                                GOLDEN verif/board_mirror/golden.txt}]
 
 proc run_bench {simset {plusargs {}} {runtime -all}} {
   set fs [get_filesets -quiet $simset]
@@ -46,20 +58,24 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
     error "No simulation set '$simset'. Run create_sim_sets.tcl first, or check the name.\n       Available: [join [lsort [get_filesets -quiet sim_*]] {, }]"
   }
 
-  # replay reads data files relative to cwd; from the run dir the repo is five
-  # levels up (xsim/behav/<simset>/<proj>.sim/vivado -> repo), fixtures in sim/.
-  if {[get_property top $fs] eq "commontrader_replay_tb"} {
-    set has 0
-    foreach pa $plusargs { if {[regexp {^\+?(FRAMES|LENS|TOB)=} $pa]} { set has 1 } }
-    if {!$has} {
-      set repo [file normalize "[get_property DIRECTORY [current_project]]/.."]
-      if {![file exists "$repo/sim/replay_frames.hex"]} {
-        puts "WARNING: $repo/sim/replay_frames.hex not found -- generate it first with:"
-        puts "         python sim/csv_to_itch.py --events 400 --out sim/replay"
+  # Some benches read data files relative to cwd; from the run dir the repo is five
+  # levels up (xsim/behav/<simset>/<proj>.sim/vivado -> repo). Point each file the
+  # caller did not give back up to the repo.
+  global BENCH_DATA_FILES
+  set top [get_property top $fs]
+  if {[dict exists $BENCH_DATA_FILES $top]} {
+    set repo [file normalize "[get_property DIRECTORY [current_project]]/.."]
+    dict for {name path} [dict get $BENCH_DATA_FILES $top] {
+      set given 0
+      foreach pa $plusargs { if {[regexp "^\\+?$name=" $pa]} { set given 1 } }
+      if {$given} { continue }
+      if {![file exists "$repo/$path"]} {
+        puts "WARNING: $repo/$path not found"
+        if {$top eq "commontrader_replay_tb"} {
+          puts "         generate it with: python verif/tools/csv_to_itch.py --events 400 --out verif/build/replay/replay"
+        }
       }
-      lappend plusargs FRAMES=../../../../../sim/replay_frames.hex \
-                       LENS=../../../../../sim/replay_lens.hex \
-                       TOB=../../../../../sim/replay_tob.hex
+      lappend plusargs "$name=../../../../../$path"
     }
   }
 
@@ -85,7 +101,7 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
 }
 
 #------------------------------------------------------------------------------
-# run_all_bench ?plusargs? -- the project-flow equivalent of run_all_tb.sh:
+# run_all_bench ?plusargs? -- the project-flow equivalent of verif/run_tb.py:
 # run every sim_<bench> set to $finish, then print a pass/fail table keyed off
 # each bench's "<N> checks, <M> failures" line (parsed from its simulate.log).
 #
@@ -94,14 +110,16 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
 #                                  # that don't read it just ignore it)
 #
 # NOTE: this drives the full Project Manager flow (compile+elaborate+simulate)
-# for all 12 benches sequentially in the GUI -- correct, but slow and it churns
-# the simulation window. For a fast headless regression, ./sim/run_all_tb.sh
-# --sim xsim is the better tool; it exercises the same xsim on the same sources.
+# for every bench sequentially in the GUI -- correct, but slow (board_mirror
+# alone takes minutes) and it churns the simulation window. For a fast headless
+# regression, python verif/run_tb.py --sim xsim is the better tool; it exercises
+# the same xsim on the same sources.
 #------------------------------------------------------------------------------
 proc run_all_bench {{plusargs {}}} {
-  # Unit-first / integration-last, matching sim/benches.sh BENCH_ORDER.
-  set order {cdc_fifo rx_mac tx_mac parser order_book order_book_crv \
-             alpha_engine risk_gateway tx_gen integration replay integration_crv}
+  # Unit-first / integration-last, matching verif/tools/benches.txt BENCH_ORDER.
+  set order {clk_rst_gen cdc_fifo rx_mac tx_mac parser order_book order_book_crv \
+             alpha_engine risk_gateway portfolio_state tx_gen integration replay \
+             integration_crv board_mirror}
   # Append any other sim_* sets that exist but aren't listed, so none are missed.
   foreach fs [lsort [get_filesets -quiet sim_*]] {
     set b [string range $fs 4 end]
