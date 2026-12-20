@@ -233,12 +233,23 @@ How to build and check timing is in [`vivado/README.md`](../vivado/README.md).
 
 ## Corrections the design report still needs
 
-| Report says                        | Actually                                                          |
-| ---------------------------------- | ----------------------------------------------------------------- |
-| part `xc7a200tifbg484-1L`          | `xc7a200tfbg484-2` (-2, 1.0 V)                                    |
-| PHY Realtek RTL8211 (Figure 1)     | JL2121-N040I                                                      |
-| CRC residue `0xC704DD7B`           | `0xDEBB20E3` (reflected CRC-32)                                   |
-| TX MAC and CDC FIFOs are vendor IP | all custom RTL                                                    |
-| 250 MHz core clock                 | 225 MHz                                                           |
-| order book in BRAM                 | flip-flops (about 10k). The only BRAM is the parser's order table |
-| FS-2 forward in 1 cycle            | Adds within 2 cycles                                              |
+This table lists what the design report says that the build does differently, in data path order. Requirement status is in [`verif/README.md`](../verif/README.md), "Requirements".
+
+| Report says                                    | Actually                                                                                          |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| part `xc7a200tifbg484-1L`                      | `xc7a200tfbg484-2` (-2, 1.0 V)                                                                    |
+| PHY Realtek RTL8211 (Figure 1)                 | JL2121-N040I                                                                                      |
+| TX MAC and CDC FIFOs are vendor IP             | all custom RTL                                                                                    |
+| 250 MHz core clock, 4 ns per cycle             | 225 MHz, 4.444 ns. A 16-bit timestamp spans 291 us, not 262 us                                    |
+| CRC residue `0xC704DD7B`                       | `0xDEBB20E3` (reflected CRC-32)                                                                   |
+| the RX MAC passes every frame                  | IPv4 only. ARP, IPv6 and runts are dropped                                                        |
+| `rx_error` and `parser_error` flag a bad frame | `frame_open`, then one `frame_good` or `frame_bad` per frame. The gateway holds orders until then |
+| FS-2 forward in 1 cycle                        | Adds within 2 cycles. A Delete takes 4, a Cancel or Execute 5                                     |
+| order book in BRAM                             | flip-flops (about 10k). The only BRAM is the parser's order table                                 |
+| a book update takes 19 cycles                  | 10 cycles                                                                                         |
+| a decision every 2 cycles                      | 4 cycles                                                                                          |
+| risk gateway, 2 cycles                         | 6 cycles, then an 8-entry order queue                                                             |
+| blacklist in BRAM from a `.coe` file           | up to 8 tickers as a parameter, none in the build                                                 |
+| one rate token every 250,000 cycles            | one every 225,000 cycles (1 ms), 16 at most                                                       |
+| kill switch read directly                      | 5 ms debounce, then latched until reset                                                           |
+| OUCH O, X and M over TCP                       | Enter Order (`O`) only, over UDP port 50001                                                       |
