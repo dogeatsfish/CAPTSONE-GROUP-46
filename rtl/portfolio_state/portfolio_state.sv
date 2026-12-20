@@ -1,10 +1,28 @@
 //==============================================================================
-// Portfolio State Tracker
+// portfolio_state
 //
-// Snoops the egress of the Risk Gateway to build an assumed portfolio state.
-// Provides 0-cycle flat structural access to the Alpha Engine.
-// Uses a multi-cycle divider state machine to compute average entry prices
-// off the critical path.
+// Keeps the cash and the position of every asset, from the trades the TX generator takes.
+//
+// The module watches the trades on their way to the transmitter and never stops them. It assumes
+// each trade fills in full at its price. Trades change the cash, the net position, the cost basis
+// (total_position_value), the realized profit and the average entry price. The alpha engine
+// reads all of it at once on m_portfolio_state.
+//
+// The logic relies on one rule.
+//   Trades for one asset are at least 38 cycles apart, so the last write-back and divide have
+//   landed. The TX generator takes at most one trade per frame, which keeps them farther apart.
+//
+// A trade goes through a 4 cycle pipeline while the multipliers work. The p_ arrays carry it,
+// indexed by stage 1 to 4. p4_pos belongs to stage 4, and p5_ names the multiplier outputs that
+// stage 5 (the write-back) uses.
+// Opening or adding to a position starts a divider for that asset. It computes the average entry
+// price, one quotient bit per cycle, off the write-back path. The total value is 64 bits and the
+// price is 32 bits, so a 64 by 32 bit divide is exact.
+//
+// Clock is core_clk. The state changes 5 cycles after a trade is seen. The average entry price of
+// an opened position follows 33 cycles later.
+// A trade for a ticker that asset_of does not know is dropped.
+// See TODO.md, "Configurable markets and strategy".
 //==============================================================================
 
 module portfolio_state
@@ -16,66 +34,71 @@ module portfolio_state
   input  logic                    core_clk,
   input  logic                    rst_n,
 
-  // Snooped AXI-Stream from Risk Gateway
+  // Snooped AXI-Stream from the risk gateway
   input  logic [TRADE_W-1:0]      s_axis_tx_tdata,
-  input  logic                    s_axis_tx_tuser,
+  input  logic                    s_axis_tx_tuser,   // direction, DIR_BUY or DIR_SELL
   input  logic                    s_axis_tx_tvalid,
 
-  // Output State
+  // Portfolio state
   output portfolio_state_t        m_portfolio_state
 );
 
-  trade_t trade_in;
+  // Divider of one asset
+  typedef enum logic [1:0] {
+    IDLE,    // no divide running
+    DIVIDE   // one quotient bit per cycle until div_bits_left is 0
+  } div_state_e;
+
+  // Divider size
+  localparam int DIV_BITS = 32;  // quotient bits, one per cycle, the numerator's low half
+
+  trade_t trade_in;  // s_axis_tx_tdata as a struct
   assign trade_in = trade_t'(s_axis_tx_tdata);
-  logic is_buy;
+
+  logic is_buy;  // trade direction
   assign is_buy = s_axis_tx_tuser;
-  
-  function automatic logic [ASSET_IDX_W-1:0] asset_of(input logic [TICKER_W-1:0] t);
-    case (t)
+
+  function automatic logic [ASSET_IDX_W-1:0] asset_of(input logic [TICKER_W-1:0] ticker_bytes);
+    case (ticker_bytes)
+      // A hit case arm with a return shows as unhit, as the tool counts it after the return
+      // verilator coverage_off
       "AAPL    ": return 3'd0;
       "MSFT    ": return 3'd1;
       "AMZN    ": return 3'd2;
       "GOOG    ": return 3'd3;
       "TSLA    ": return 3'd4;
-      default:    return 3'd7; // Invalid
+      default:    return 3'd7;  // unknown ticker
+      // verilator coverage_on
     endcase
   endfunction
 
-  logic [ASSET_IDX_W-1:0] s_idx;
-  assign s_idx = asset_of(trade_in.ticker);
-  logic valid_trade;
-  assign valid_trade = s_axis_tx_tvalid && (s_idx < NUM_ASSETS);
+  logic [ASSET_IDX_W-1:0] trade_asset;  // asset of the trade on the input
+  assign trade_asset = asset_of(trade_in.ticker);
 
-  // State registers
+  logic valid_trade;  // a trade for a known asset
+  assign valid_trade = s_axis_tx_tvalid && (trade_asset < NUM_ASSETS);
+
+  // The position of every asset, and the cash.
+  // Keep this order. With cash first, xsim crashes at time 0.
   asset_state_t [NUM_ASSETS-1:0] assets;
   logic signed [63:0]            cash;
 
-  assign m_portfolio_state.assets = assets;
-  assign m_portfolio_state.available_cash = cash;
+  // The trade, carried down the pipeline with its valid bit
+  logic                   p_valid    [1:4];
+  logic                   p_is_buy   [1:4];
+  logic [ASSET_IDX_W-1:0] p_asset    [1:4];
+  logic [PRICE_W-1:0]     p_price    [1:4];
+  logic [QTY_W-1:0]       p_quantity [1:4];
 
-  // Divider State Machine for avg_entry_price
-  typedef enum logic [1:0] { IDLE, DIVIDE } div_state_e;
-  div_state_e [NUM_ASSETS-1:0] div_state;
-  
-  // Non-restoring divider regs per asset
-  logic [63:0] div_num   [NUM_ASSETS];
-  logic [31:0] div_den   [NUM_ASSETS];
-  logic [31:0] div_quot  [NUM_ASSETS];
-  logic [63:0] div_rem   [NUM_ASSETS];
-  logic [5:0]  div_count [NUM_ASSETS];
+  logic signed [31:0] p4_pos;  // net position of the stage 4 trade's asset, read a cycle early
 
-  // Pipeline control signals (4 cycle delay to match multiplier)
-  logic p_valid [1:4];
-  trade_t p_trade [1:4];
-  logic p_is_buy [1:4];
-  logic [ASSET_IDX_W-1:0] p_idx [1:4];
+  // The multiplier outputs for the trade in stage 4
+  logic signed [63:0] p5_trade_val;   // price times quantity
+  logic signed [63:0] p5_cost_basis;  // average entry price times quantity
+  logic signed [63:0] p5_pnl_val;     // price minus average entry price, times quantity
 
-  logic signed [63:0] p5_trade_val;
-  logic signed [63:0] p5_cost_basis;
-  logic signed [63:0] p5_pnl_val;
-
-  logic signed [31:0] avg_cost_in;
-  assign avg_cost_in = assets[s_idx].avg_entry_price;
+  logic signed [31:0] avg_entry_in;  // average entry price of the input trade's asset
+  assign avg_entry_in = assets[trade_asset].avg_entry_price;
 
   pipelined_mult_32x32 u_mult_trade_val (
     .clk(core_clk),
@@ -86,173 +109,244 @@ module portfolio_state
 
   pipelined_mult_32x32 u_mult_cost_basis (
     .clk(core_clk),
-    .a(signed'(avg_cost_in)),
+    .a(signed'(avg_entry_in)),
     .b(signed'(trade_in.quantity)),
     .p(p5_cost_basis)
   );
 
   pipelined_mult_32x32 u_mult_pnl (
     .clk(core_clk),
-    .a(signed'(trade_in.price) - signed'(avg_cost_in)),
+    .a(signed'(trade_in.price) - signed'(avg_entry_in)),
     .b(signed'(trade_in.quantity)),
     .p(p5_pnl_val)
   );
 
+  // Divider of each asset, computing the average entry price
+  div_state_e [NUM_ASSETS-1:0] div_state;
+  logic [63:0]                 div_numerator   [NUM_ASSETS];
+  logic [31:0]                 div_denominator [NUM_ASSETS];
+  logic [31:0]                 div_quotient    [NUM_ASSETS];
+  logic [63:0]                 div_remainder   [NUM_ASSETS];
+  logic [5:0]                  div_bits_left   [NUM_ASSETS];  // quotient bits still to compute
+
+  // Control and the state. The datapath registers further down have no reset.
   always_ff @(posedge core_clk or negedge rst_n) begin
     if (!rst_n) begin
       cash <= PORTFOLIO_INITIAL_CASH;
-      for (int i = 1; i <= 4; i++) p_valid[i] <= 1'b0;
-      for (int i = 0; i < NUM_ASSETS; i++) begin
-        assets[i].net_position <= '0;
-        assets[i].total_position_value <= '0;
-        assets[i].target_position <= '0;
-        assets[i].realized_pnl <= '0;
-        assets[i].last_trade_timestamp <= '0;
-        assets[i].avg_entry_price <= '0;
-        div_state[i] <= IDLE;
+      for (int idx = 1; idx <= 4; idx++) begin
+        p_valid[idx] <= 1'b0;
+      end
+      for (int idx = 0; idx < NUM_ASSETS; idx++) begin
+        assets[idx].net_position         <= '0;
+        assets[idx].total_position_value <= '0;
+        assets[idx].target_position      <= '0;
+        assets[idx].realized_pnl         <= '0;
+        assets[idx].avg_entry_price      <= '0;
+        div_state[idx]                   <= IDLE;
       end
     end else begin
-      // Default: dividers run
-      for (int i = 0; i < NUM_ASSETS; i++) begin
-        if (div_state[i] == DIVIDE) begin
-          if (div_count[i] == 0) begin
-            assets[i].avg_entry_price <= div_quot[i];
-            div_state[i] <= IDLE;
-          end else begin
-            // Shift and subtract
-            automatic logic [63:0] next_rem;
-            next_rem = (div_rem[i] << 1) | {63'd0, div_num[i][div_count[i]-1]};
-            
-            if (next_rem >= {32'd0, div_den[i]}) begin
-              div_rem[i] <= next_rem - {32'd0, div_den[i]};
-              div_quot[i][div_count[i]-1] <= 1'b1;
-            end else begin
-              div_rem[i] <= next_rem;
-              div_quot[i][div_count[i]-1] <= 1'b0;
-            end
-            div_count[i] <= div_count[i] - 1;
-          end
+      // A divider that has run out of bits writes its result. The shift and subtract is below.
+      for (int idx = 0; idx < NUM_ASSETS; idx++) begin
+        if (div_state[idx] == DIVIDE && div_bits_left[idx] == 0) begin
+          assets[idx].avg_entry_price <= div_quotient[idx];
+          div_state[idx]              <= IDLE;
         end
       end
 
-      // Control Pipeline
+      // Valid bit of the pipeline. The trade fields are in the block without reset.
       p_valid[1] <= valid_trade;
-      p_trade[1] <= trade_in;
-      p_is_buy[1] <= is_buy;
-      p_idx[1]   <= s_idx;
-
-      for (int i = 2; i <= 4; i++) begin
-        p_valid[i] <= p_valid[i-1];
-        p_trade[i] <= p_trade[i-1];
-        p_is_buy[i]<= p_is_buy[i-1];
-        p_idx[i]   <= p_idx[i-1];
+      for (int idx = 2; idx <= 4; idx++) begin
+        p_valid[idx] <= p_valid[idx-1];
       end
 
-      // Stage 5 (Write-back)
+      // Stage 5, the write-back. It overrides the divider of its asset on the same edge.
       if (p_valid[4]) begin
-        assets[p_idx[4]].last_trade_timestamp <= p_trade[4].timestamp;
-        
         if (p_is_buy[4]) begin
-          cash <= cash - p5_trade_val;
-          assets[p_idx[4]].net_position <= assets[p_idx[4]].net_position + signed'(p_trade[4].quantity);
-          
-          if (assets[p_idx[4]].net_position < 0) begin
+          cash                            <= cash - p5_trade_val;
+          assets[p_asset[4]].net_position <= p4_pos + signed'(p_quantity[4]);
+
+          if (p4_pos < 0) begin
             // Closing a short
-            if (assets[p_idx[4]].net_position >= -signed'(p_trade[4].quantity)) begin
-              // Flipped to long or flat
-              automatic logic signed [31:0] closed_qty = -assets[p_idx[4]].net_position;
-              automatic logic signed [31:0] remaining = assets[p_idx[4]].net_position + signed'(p_trade[4].quantity);
-              assets[p_idx[4]].realized_pnl <= assets[p_idx[4]].realized_pnl + closed_qty * (assets[p_idx[4]].avg_entry_price - signed'(p_trade[4].price));
-              assets[p_idx[4]].total_position_value <= 64'(remaining) * signed'(p_trade[4].price);
-              assets[p_idx[4]].avg_entry_price <= remaining > 0 ? p_trade[4].price : '0;
-              div_state[p_idx[4]] <= IDLE;
+            if (p4_pos >= -signed'(p_quantity[4])) begin
+              // Flipped to long or flat. closed_qty is zero extended, so a wrapped 2^31 is positive.
+              automatic logic signed [31:0] closed_qty    = -p4_pos;
+              automatic logic signed [31:0] remaining     = p4_pos + signed'(p_quantity[4]);
+              automatic logic        [31:0] avg_entry     = assets[p_asset[4]].avg_entry_price;
+              automatic logic        [63:0] closed_qty_64 = 64'($unsigned(closed_qty));
+              automatic logic        [63:0] price_gain    = 64'(avg_entry) - 64'(p_price[4]);
+              automatic logic signed [63:0] closed_profit = signed'(closed_qty_64 * price_gain);
+
+              assets[p_asset[4]].realized_pnl         <= assets[p_asset[4]].realized_pnl + closed_profit;
+              assets[p_asset[4]].total_position_value <= 64'(remaining) * signed'(p_price[4]);
+              assets[p_asset[4]].avg_entry_price      <= remaining > 0 ? p_price[4] : '0;
+              div_state[p_asset[4]]                   <= IDLE;
             end else begin
               // Still short
-              assets[p_idx[4]].realized_pnl <= assets[p_idx[4]].realized_pnl - p5_pnl_val;
-              assets[p_idx[4]].total_position_value <= assets[p_idx[4]].total_position_value - p5_cost_basis;
+              assets[p_asset[4]].realized_pnl         <= assets[p_asset[4]].realized_pnl - p5_pnl_val;
+              assets[p_asset[4]].total_position_value <= assets[p_asset[4]].total_position_value - p5_cost_basis;
             end
           end else begin
-            // Opening/Adding to a long
-            assets[p_idx[4]].total_position_value <= assets[p_idx[4]].total_position_value + p5_trade_val;
-            div_state[p_idx[4]] <= DIVIDE;
-            div_num[p_idx[4]]   <= (assets[p_idx[4]].total_position_value + p5_trade_val);
-            div_den[p_idx[4]]   <= (assets[p_idx[4]].net_position + signed'(p_trade[4].quantity));
-            div_quot[p_idx[4]]  <= '0; div_rem[p_idx[4]] <= '0; div_count[p_idx[4]] <= 32;
+            // Opening or adding to a long. The divider operands load in the block without reset.
+            assets[p_asset[4]].total_position_value <= assets[p_asset[4]].total_position_value + p5_trade_val;
+            div_state[p_asset[4]]                   <= DIVIDE;
           end
-        end else begin // Sell
-          cash <= cash + p5_trade_val;
-          assets[p_idx[4]].net_position <= assets[p_idx[4]].net_position - signed'(p_trade[4].quantity);
-          
-          if (assets[p_idx[4]].net_position > 0) begin
+        end else begin
+          // Sell
+          cash                            <= cash + p5_trade_val;
+          assets[p_asset[4]].net_position <= p4_pos - signed'(p_quantity[4]);
+
+          if (p4_pos > 0) begin
             // Closing a long
-            if (assets[p_idx[4]].net_position <= signed'(p_trade[4].quantity)) begin
-              // Flipped to short or flat
-              automatic logic signed [31:0] closed_qty = assets[p_idx[4]].net_position;
-              automatic logic signed [31:0] remaining = signed'(p_trade[4].quantity) - assets[p_idx[4]].net_position;
-              assets[p_idx[4]].realized_pnl <= assets[p_idx[4]].realized_pnl + closed_qty * (signed'(p_trade[4].price) - assets[p_idx[4]].avg_entry_price);
-              assets[p_idx[4]].total_position_value <= 64'(remaining) * signed'(p_trade[4].price);
-              assets[p_idx[4]].avg_entry_price <= remaining > 0 ? p_trade[4].price : '0;
-              div_state[p_idx[4]] <= IDLE;
+            if (p4_pos <= signed'(p_quantity[4])) begin
+              // Flipped to short or flat. closed_qty is zero extended.
+              automatic logic signed [31:0] closed_qty    = p4_pos;
+              automatic logic signed [31:0] remaining     = signed'(p_quantity[4]) - p4_pos;
+              automatic logic        [31:0] avg_entry     = assets[p_asset[4]].avg_entry_price;
+              automatic logic        [63:0] closed_qty_64 = 64'($unsigned(closed_qty));
+              automatic logic        [63:0] price_gain    = 64'(p_price[4]) - 64'(avg_entry);
+              automatic logic signed [63:0] closed_profit = signed'(closed_qty_64 * price_gain);
+
+              assets[p_asset[4]].realized_pnl         <= assets[p_asset[4]].realized_pnl + closed_profit;
+              assets[p_asset[4]].total_position_value <= 64'(remaining) * signed'(p_price[4]);
+              assets[p_asset[4]].avg_entry_price      <= remaining > 0 ? p_price[4] : '0;
+              div_state[p_asset[4]]                   <= IDLE;
             end else begin
               // Still long
-              assets[p_idx[4]].realized_pnl <= assets[p_idx[4]].realized_pnl + p5_pnl_val;
-              assets[p_idx[4]].total_position_value <= assets[p_idx[4]].total_position_value - p5_cost_basis;
+              assets[p_asset[4]].realized_pnl         <= assets[p_asset[4]].realized_pnl + p5_pnl_val;
+              assets[p_asset[4]].total_position_value <= assets[p_asset[4]].total_position_value - p5_cost_basis;
             end
           end else begin
-            // Opening/Adding to a short
-            assets[p_idx[4]].total_position_value <= assets[p_idx[4]].total_position_value + p5_trade_val;
-            div_state[p_idx[4]] <= DIVIDE;
-            div_num[p_idx[4]]   <= (assets[p_idx[4]].total_position_value + p5_trade_val);
-            div_den[p_idx[4]]   <= (-assets[p_idx[4]].net_position + signed'(p_trade[4].quantity));
-            div_quot[p_idx[4]]  <= '0; div_rem[p_idx[4]] <= '0; div_count[p_idx[4]] <= 32;
+            // Opening or adding to a short. The divider operands load in the block without reset.
+            assets[p_asset[4]].total_position_value <= assets[p_asset[4]].total_position_value + p5_trade_val;
+            div_state[p_asset[4]]                   <= DIVIDE;
           end
         end
       end
     end
   end
 
+  // Datapath registers with no reset. Each is read only after a write, when p_valid[4] is set
+  // or in DIVIDE. In the reset block, synthesis would build them to hold during reset.
+  always_ff @(posedge core_clk) begin
+    // Divider step, shift and subtract, one quotient bit per cycle
+    for (int idx = 0; idx < NUM_ASSETS; idx++) begin
+      if (div_state[idx] == DIVIDE && div_bits_left[idx] != 0) begin
+        automatic logic [63:0] next_remainder;
+        next_remainder = (div_remainder[idx] << 1) | {63'd0, div_numerator[idx][div_bits_left[idx]-1]};
+
+        if (next_remainder >= {32'd0, div_denominator[idx]}) begin
+          div_remainder[idx]                      <= next_remainder - {32'd0, div_denominator[idx]};
+          div_quotient[idx][div_bits_left[idx]-1] <= 1'b1;
+        end else begin
+          div_remainder[idx]                      <= next_remainder;
+          div_quotient[idx][div_bits_left[idx]-1] <= 1'b0;
+        end
+        div_bits_left[idx] <= div_bits_left[idx] - 1;
+      end
+    end
+
+    // Trade fields down the pipeline, qualified by p_valid
+    p_price[1]    <= trade_in.price;
+    p_quantity[1] <= trade_in.quantity;
+    p_is_buy[1]   <= is_buy;
+    p_asset[1]    <= trade_asset;
+    for (int idx = 2; idx <= 4; idx++) begin
+      p_price[idx]    <= p_price[idx-1];
+      p_quantity[idx] <= p_quantity[idx-1];
+      p_is_buy[idx]   <= p_is_buy[idx-1];
+      p_asset[idx]    <= p_asset[idx-1];
+    end
+
+    // Net position read one stage early, so the asset mux ends in this register and
+    // stage 5 only adds and compares. It needs trades for one asset at least 2 cycles apart.
+    p4_pos <= assets[p_asset[3]].net_position;
+
+    // Stage 5 loads the divider when a position opens or grows. It overrides that asset's
+    // divider step above on the same edge. The reset block sets the divider state.
+    // The upper half of the numerator preloads the remainder, so a total of 2^32 or more divides
+    // exactly when the average price fits 32 bits.
+    if (p_valid[4]) begin
+      if (p_is_buy[4]) begin
+        if (!(p4_pos < 0)) begin  // opening or adding to a long
+          automatic logic [63:0] new_total = unsigned'(assets[p_asset[4]].total_position_value + p5_trade_val);
+
+          div_numerator[p_asset[4]]   <= new_total;
+          div_denominator[p_asset[4]] <= (p4_pos + signed'(p_quantity[4]));
+          div_quotient[p_asset[4]]    <= '0;
+          div_remainder[p_asset[4]]   <= {32'd0, new_total[63:32]};
+          div_bits_left[p_asset[4]]   <= DIV_BITS;
+        end
+      end else begin
+        if (!(p4_pos > 0)) begin  // opening or adding to a short
+          automatic logic [63:0] new_total = unsigned'(assets[p_asset[4]].total_position_value + p5_trade_val);
+
+          div_numerator[p_asset[4]]   <= new_total;
+          div_denominator[p_asset[4]] <= (-p4_pos + signed'(p_quantity[4]));
+          div_quotient[p_asset[4]]    <= '0;
+          div_remainder[p_asset[4]]   <= {32'd0, new_total[63:32]};
+          div_bits_left[p_asset[4]]   <= DIV_BITS;
+        end
+      end
+    end
+  end
+
+  // Outputs
+  assign m_portfolio_state.assets         = assets;
+  assign m_portfolio_state.available_cash = cash;
+
 endmodule
 
+// pipelined_mult_32x32 is a signed 32 by 32 bit multiplier from four DSP multiplies, used above.
+// The full 64 bit product appears 4 cycles after the operands.
 module pipelined_mult_32x32 (
-  input  logic clk,
+  input  logic               clk,
   input  logic signed [31:0] a,
   input  logic signed [31:0] b,
   output logic signed [63:0] p
 );
-  logic signed [17:0] a_lo_sgn;
-  logic signed [17:0] b_lo_sgn;
-  logic signed [17:0] a_hi_sgn;
-  logic signed [17:0] b_hi_sgn;
-  
+
+  // Partial product shifts, bits
+  localparam int PRODUCT_MID_SHIFT = 16;  // the two middle partial products
+  localparam int PRODUCT_TOP_SHIFT = 32;  // the top partial product
+
+  // Operand halves
+  logic signed [17:0] a_lo_q;  // low half, zero extended to positive
+  logic signed [17:0] b_lo_q;
+  logic signed [17:0] a_hi_q;  // high half, sign extended
+  logic signed [17:0] b_hi_q;
+
   always_ff @(posedge clk) begin
-      a_lo_sgn <= signed'({2'b00, a[15:0]}); // Zero extended to positive
-      b_lo_sgn <= signed'({2'b00, b[15:0]}); // Zero extended to positive
-      a_hi_sgn <= signed'(a[31:16]);         // Sign extended
-      b_hi_sgn <= signed'(b[31:16]);         // Sign extended
+    a_lo_q <= signed'({2'b00, a[15:0]});
+    b_lo_q <= signed'({2'b00, b[15:0]});
+    a_hi_q <= signed'(a[31:16]);
+    b_hi_q <= signed'(b[31:16]);
   end
-  
-  // Explicitly force DSP48E1 mapping for these multipliers
-  (* use_dsp = "yes" *) logic signed [35:0] p0;
-  (* use_dsp = "yes" *) logic signed [35:0] p1;
-  (* use_dsp = "yes" *) logic signed [35:0] p2;
-  (* use_dsp = "yes" *) logic signed [35:0] p3;
-  
+
+  // Partial products, forced into DSP48E1 blocks
+  (* use_dsp = "yes" *) logic signed [35:0] product_lo_lo_q;
+  (* use_dsp = "yes" *) logic signed [35:0] product_hi_lo_q;
+  (* use_dsp = "yes" *) logic signed [35:0] product_lo_hi_q;
+  (* use_dsp = "yes" *) logic signed [35:0] product_hi_hi_q;
+
   always_ff @(posedge clk) begin
-      p0 <= a_lo_sgn * b_lo_sgn;
-      p1 <= a_hi_sgn * b_lo_sgn;
-      p2 <= a_lo_sgn * b_hi_sgn;
-      p3 <= a_hi_sgn * b_hi_sgn;
+    product_lo_lo_q <= a_lo_q * b_lo_q;
+    product_hi_lo_q <= a_hi_q * b_lo_q;
+    product_lo_hi_q <= a_lo_q * b_hi_q;
+    product_hi_hi_q <= a_hi_q * b_hi_q;
   end
-  
-  logic signed [63:0] res_stg1;
-  logic signed [63:0] p3_d;
-  logic signed [63:0] res_stg2;
-  
+
+  // Sum of the partial products, in two stages
+  logic signed [63:0] partial_sum_q;            // the three products below the top
+  logic signed [63:0] product_hi_hi_shifted_q;  // the top product, shifted into place
+  logic signed [63:0] result_q;
+
   always_ff @(posedge clk) begin
-      res_stg1 <= 64'(p0) + (64'(p1) <<< 16) + (64'(p2) <<< 16);
-      p3_d     <= 64'(p3) <<< 32;
-      res_stg2 <= res_stg1 + p3_d;
+    partial_sum_q           <= 64'(product_lo_lo_q) + (64'(product_hi_lo_q) <<< PRODUCT_MID_SHIFT) +
+                               (64'(product_lo_hi_q) <<< PRODUCT_MID_SHIFT);
+    product_hi_hi_shifted_q <= 64'(product_hi_hi_q) <<< PRODUCT_TOP_SHIFT;
+    result_q                <= partial_sum_q + product_hi_hi_shifted_q;
   end
-  
-  assign p = res_stg2;
+
+  assign p = result_q;
+
 endmodule

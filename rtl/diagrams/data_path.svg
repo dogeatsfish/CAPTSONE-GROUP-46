@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 700" width="1080" height="700" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" role="img" aria-label="CommonTrader data path: RX MAC, RX FIFO, parser, order book, alpha engine, risk gateway, TX generator, TX FIFO, TX MAC">
+<title>CommonTrader data path: RX MAC, RX FIFO, parser, order book, alpha engine, risk gateway, TX generator, TX FIFO, TX MAC</title>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker></defs>
+<rect x="0" y="0" width="1080" height="700" rx="12" fill="#ffffff"/>
+<text x="540.0" y="26" text-anchor="middle" font-size="15" font-weight="600" fill="#2d333b">Data path of one packet in, one order out</text>
+<rect x="8" y="40" width="1064" height="180" rx="10" fill="#e8f1fb" stroke="#8fb4de" stroke-width="1.5"/>
+<rect x="8" y="220" width="1064" height="340" rx="10" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<rect x="8" y="585" width="1064" height="95" rx="10" fill="#fdf3e1" stroke="#dfba70" stroke-width="1.5"/>
+<text x="360" y="60" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">rgmii_rx_clk, 125 MHz (recovered from the PHY)</text>
+<text x="360" y="262" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">core_clk, 225 MHz (MMCM from rgmii_rx_clk)</text>
+<text x="540" y="607" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">board_clk, 200 MHz (oscillator)</text>
+<text x="540" y="631" text-anchor="middle" font-size="12" fill="#2d333b">clk_rst_gen: reset sequencing, link watchdog, MMCM. Also IDELAYCTRL for the RGMII input delay.</text>
+<text x="540" y="653" text-anchor="middle" font-size="12" fill="#2d333b">Both clock domains sit in reset until the PHY clock is up and the MMCM has locked.</text>
+<rect x="18" y="90" width="68" height="50" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="52.0" y="111.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">RGMII</text>
+<text x="52.0" y="128.0" text-anchor="middle" font-size="12" fill="#2d333b">in</text>
+<rect x="985" y="90" width="78" height="50" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="1024.0" y="111.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">RGMII</text>
+<text x="1024.0" y="128.0" text-anchor="middle" font-size="12" fill="#2d333b">out</text>
+<rect x="110" y="75" width="200" height="80" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="210.0" y="102.5" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">rx_mac_core</text>
+<text x="210.0" y="119.5" text-anchor="middle" font-size="12" fill="#2d333b">strip preamble, check CRC</text>
+<text x="210.0" y="136.5" text-anchor="middle" font-size="12" fill="#2d333b">drop non-IPv4</text>
+<rect x="730" y="75" width="200" height="80" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="830.0" y="111.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">tx_mac_core</text>
+<text x="830.0" y="128.0" text-anchor="middle" font-size="12" fill="#2d333b">add L2 header, pad, FCS</text>
+<rect x="110" y="198" width="200" height="44" rx="8" fill="#fff6cf" stroke="#b7791f" stroke-width="1.5"/>
+<text x="210.0" y="216.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">RX CDC FIFO</text>
+<text x="210.0" y="233.0" text-anchor="middle" font-size="12" fill="#2d333b">32 x 9 bit</text>
+<rect x="730" y="198" width="200" height="44" rx="8" fill="#fff6cf" stroke="#b7791f" stroke-width="1.5"/>
+<text x="830.0" y="216.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">TX CDC FIFO</text>
+<text x="830.0" y="233.0" text-anchor="middle" font-size="12" fill="#2d333b">128 deep</text>
+<path d="M86,115 L110,115" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<path d="M930,115 L985,115" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<path d="M210,155 L210,198" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<path d="M830,198 L830,155" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<text x="218" y="181" text-anchor="start" font-size="12" fill="#2d333b">bytes + bad bit</text>
+<text x="838" y="181" text-anchor="start" font-size="12" fill="#2d333b">frame bytes</text>
+<rect x="110" y="285" width="200" height="80" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="210.0" y="312.5" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">cut_through_parser</text>
+<text x="210.0" y="329.5" text-anchor="middle" font-size="12" fill="#2d333b">IPv4/UDP:50001 filter</text>
+<text x="210.0" y="346.5" text-anchor="middle" font-size="12" fill="#2d333b">MoldUDP64 + ITCH decode</text>
+<rect x="450" y="285" width="200" height="80" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="550.0" y="312.5" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">pre_trade_risk_gateway</text>
+<text x="550.0" y="329.5" text-anchor="middle" font-size="12" fill="#2d333b">6 checks, 8-entry</text>
+<text x="550.0" y="346.5" text-anchor="middle" font-size="12" fill="#2d333b">order queue</text>
+<rect x="730" y="285" width="200" height="80" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="830.0" y="312.5" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">outbound_tx_generator</text>
+<text x="830.0" y="329.5" text-anchor="middle" font-size="12" fill="#2d333b">IPv4/UDP/OUCH 'O'</text>
+<text x="830.0" y="346.5" text-anchor="middle" font-size="12" fill="#2d333b">one frame at a time</text>
+<rect x="110" y="420" width="200" height="80" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="210.0" y="447.5" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">order_book_array</text>
+<text x="210.0" y="464.5" text-anchor="middle" font-size="12" fill="#2d333b">5 assets x 2 sides</text>
+<text x="210.0" y="481.5" text-anchor="middle" font-size="12" fill="#2d333b">x 16 levels</text>
+<rect x="450" y="420" width="200" height="80" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="550.0" y="447.5" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">alpha_engine_core</text>
+<text x="550.0" y="464.5" text-anchor="middle" font-size="12" fill="#2d333b">EMA mean reversion</text>
+<text x="550.0" y="481.5" text-anchor="middle" font-size="12" fill="#2d333b">or pair spread</text>
+<rect x="730" y="420" width="200" height="80" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="830.0" y="456.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">portfolio_state</text>
+<text x="830.0" y="473.0" text-anchor="middle" font-size="12" fill="#2d333b">cash and positions</text>
+<path d="M210,242 L210,285" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<path d="M830,285 L830,242" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<path d="M210,365 L210,420" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<text x="218" y="397" text-anchor="start" font-size="12" fill="#2d333b">book update</text>
+<path d="M310,460 L450,460" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<text x="380" y="452" text-anchor="middle" font-size="12" fill="#2d333b">top of book</text>
+<path d="M550,420 L550,365" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<text x="558" y="397" text-anchor="start" font-size="12" fill="#2d333b">orders</text>
+<path d="M310,325 L450,325" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<text x="380" y="306" text-anchor="middle" font-size="12" fill="#2d333b">frame_open</text>
+<text x="380" y="346" text-anchor="middle" font-size="12" fill="#2d333b">good / bad</text>
+<path d="M650,325 L730,325" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<text x="690" y="317" text-anchor="middle" font-size="12" fill="#2d333b">approved</text>
+<path d="M830,365 L830,420" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<text x="838" y="397" text-anchor="start" font-size="12" fill="#2d333b">orders taken</text>
+<path d="M730,460 L650,460" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
+<text x="690" y="452" text-anchor="middle" font-size="12" fill="#2d333b">positions</text>
+<text x="110" y="532" text-anchor="start" font-size="12" fill="#2d333b">timestamp_counter (also core_clk) stamps each update in the parser.</text>
+<text x="110" y="550" text-anchor="start" font-size="12" fill="#2d333b">The TX generator subtracts the stamp to write the latency trailer.</text>
+</svg>
