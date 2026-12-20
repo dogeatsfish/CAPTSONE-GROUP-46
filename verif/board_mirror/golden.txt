@@ -1,6 +1,6 @@
 # board_mirror golden: OUCH orders as the software decodes them
 # (verif/tools/ouch_decode.cpp, protocol::from_ouch). Written by
-# verif/tools/board_mirror.sh golden; stimulus described in meta.txt.
+# verif/tools/board_mirror.py golden; stimulus described in meta.txt.
 # in=<index of the last ITCH frame sent before the order started>
 in=1 O ref=1 side=S qty=15 sym=MSFT px=3.5400
 in=3 O ref=2 side=S qty=15 sym=MSFT px=3.5400

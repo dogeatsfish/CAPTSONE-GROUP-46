@@ -7,14 +7,17 @@
 // verif/board_mirror/ (frames.hex, lens.hex, gaps.hex, from verif/tools/itch_dump.cpp), decodes
 // every OUCH frame at the TX pins into board_mirror_capture.txt, and compares it line by
 // line to verif/board_mirror/golden.txt (from verif/tools/ouch_decode.cpp). Regenerate that
-// after an intended change with verif/tools/board_mirror.sh golden.
+// after an intended change with verif/tools/board_mirror.py golden. The plusargs +FRAMES=,
+// +LENS=, +GAPS=, +GOLDEN= and +CAPTURE= change the files. +NO_GOLDEN=1 skips the golden file
+// and check M7, for a stimulus that has none (see "long run" in verif/tools/board_mirror.py).
 //
 // It differs from the board in two ways.
 //   Pacing. Gaps between frames are capped, then the bench idles while the token bucket is
 //   empty or an alpha cooldown runs, until the software's real gap is used up.
 //   Reset. The real reset timers run, about 22 ms before the first frame.
 // Tests
-//   M1  every ITCH message reaches the order book, one per frame
+//   M1  every ITCH message reaches the order book, one per frame. A stimulus that starts after
+//       record 0 opens with Cancels for orders it never added, and the parser ignores those.
 //   M2  no frame_bad pulses. M3 no back-pressure, no FIFO overflow, no full-queue drop
 //   M4  every OUCH frame decodes cleanly, UserRefNum increases, quantity and latency in range
 //   M5  OUCH frames equal gateway approvals, no rate-limit drop, no cooldown block after a gap
@@ -34,6 +37,14 @@ module commontrader_board_mirror_tb
   // Sizes of the frame arrays
   localparam int MAX_BYTES  = 1048576;
   localparam int MAX_FRAMES = 8192;
+
+  // ITCH fields in a frame. The Ethernet, IPv4, UDP and MoldUDP64 headers and the message length
+  // come first. The order reference sits at the same place in an Add and a Cancel.
+  localparam int         ITCH_TYPE_BYTE = 64;   // message type
+  localparam int         ITCH_REF_BYTE  = 75;   // first byte of the order reference
+  localparam int         ITCH_REF_BYTES = 8;    // length of the order reference
+  localparam logic [7:0] ITCH_ADD_ORDER = "A";
+  localparam logic [7:0] ITCH_CANCEL    = "X";
 
   // Files, each can be overridden with a plusarg such as +FRAMES=
   string frames_file  = "verif/board_mirror/frames.hex";
@@ -335,6 +346,30 @@ module commontrader_board_mirror_tb
     $fclose(fd);
   endtask
 
+  // Counts the Cancels for orders the stimulus never added. The parser ignores them, so they do
+  // not reach the book. Only a stimulus that starts after record 0 has any.
+  function automatic int count_unknown_cancels();
+    bit          added [longint unsigned];  // order references added so far
+    logic [63:0] order_ref;
+    int          offset;
+    int          unknown;
+    offset  = 0;
+    unknown = 0;
+    for (int unsigned frame = 0; frame < frame_count; frame++) begin
+      order_ref = '0;
+      for (int unsigned idx = 0; idx < ITCH_REF_BYTES; idx++) begin
+        order_ref = {order_ref[55:0], frame_bytes[offset + ITCH_REF_BYTE + idx]};
+      end
+      if (frame_bytes[offset + ITCH_TYPE_BYTE] == ITCH_ADD_ORDER) begin
+        added[order_ref] = 1'b1;
+      end else if (frame_bytes[offset + ITCH_TYPE_BYTE] == ITCH_CANCEL && !added.exists(order_ref)) begin
+        unknown++;
+      end
+      offset += int'(frame_lens[frame]);
+    end
+    return unknown;
+  endfunction
+
   // Main. Loads the files, replays every frame, then runs the checks M1 to M7.
   initial begin
     int     offset;
@@ -343,13 +378,17 @@ module commontrader_board_mirror_tb
     longint waited;
     longint stretch_cyc;
     int     golden_bad_count;
+    int     no_golden;
+    int     unknown_cancels;
     cooldown_stretch_cyc = 0;
+    no_golden = 0;
 
     void'($value$plusargs("FRAMES=%s",  frames_file));
     void'($value$plusargs("LENS=%s",    lens_file));
     void'($value$plusargs("GAPS=%s",    gaps_file));
     void'($value$plusargs("GOLDEN=%s",  golden_file));
     void'($value$plusargs("CAPTURE=%s", capture_file));
+    void'($value$plusargs("NO_GOLDEN=%d", no_golden));
 
     for (int idx = 0; idx < MAX_FRAMES; idx++) begin
       frame_lens[idx] = 16'd0;
@@ -365,12 +404,20 @@ module commontrader_board_mirror_tb
         break;
       end
     end
-    load_golden();
+    if (no_golden == 0) begin
+      load_golden();
+    end
+    unknown_cancels = count_unknown_cancels();
 
     $display("\n==============================================================");
     $display(" CommonTrader board mirror (default parameters)");
     $display("   frames = %0d, source = %s", frame_count, frames_file);
-    $display("   golden = %0d orders, %s", golden.size(), golden_file);
+    if (no_golden == 0) begin
+      $display("   golden = %0d orders, %s", golden.size(), golden_file);
+    end
+    if (unknown_cancels > 0) begin
+      $display("   %0d Cancels for orders added before this stimulus, the book never sees them", unknown_cancels);
+    end
     $display("==============================================================");
 
     // Bound the latency by the wire time of the longest frame, 8 ns per byte with preamble and FCS
@@ -386,7 +433,7 @@ module commontrader_board_mirror_tb
     end
 
     if (frame_count == 0) begin
-      $display("  [FAIL] no frames loaded -- run verif/tools/board_mirror.sh");
+      $display("  [FAIL] no frames loaded -- run verif/tools/board_mirror.py");
       $display("  commontrader_board_mirror_tb : 1 checks, 1 failures");
       $display("  RESULT: 1 FAILURE(S)");
       $finish;
@@ -453,7 +500,7 @@ module commontrader_board_mirror_tb
     $display("  capture written to %s\n", capture_file);
 
     // M1 to M5. The counters of the whole run, each against its expected value
-    check_int("M1 ITCH messages accepted by the book",   book_msg_count,             frame_count);
+    check_int("M1 ITCH messages accepted by the book",   book_msg_count,             frame_count - unknown_cancels);
     check_int("M2 frame_bad pulses",                     frame_bad_count,            0);
     check_int("M3 RX CDC FIFO back-pressure cycles",     rx_fifo_stall_count,        0);
     check_int("M3 TX CDC FIFO overflow",                 int'(dut.tx_fifo_overflow), 0);
@@ -473,22 +520,26 @@ module commontrader_board_mirror_tb
     end
 
     // M7. The decoded orders match golden.txt, line for line
-    golden_bad_count = 0;
-    for (int idx = 0; idx < got_lines.size() || idx < golden.size(); idx++) begin
-      string golden_line, got_line;
-      golden_line = (idx < golden.size())    ? golden[idx]    : "<none>";
-      got_line    = (idx < got_lines.size()) ? got_lines[idx] : "<none>";
-      if (golden_line != got_line) begin
-        if (golden_bad_count < 10) begin
-          $display("  [FAIL] M7 order %0d: got \"%s\", golden \"%s\"", idx + 1, got_line, golden_line);
+    if (no_golden != 0) begin
+      $display("  [info] +NO_GOLDEN=1, golden comparison (M7) skipped");
+    end else begin
+      golden_bad_count = 0;
+      for (int idx = 0; idx < got_lines.size() || idx < golden.size(); idx++) begin
+        string golden_line, got_line;
+        golden_line = (idx < golden.size())    ? golden[idx]    : "<none>";
+        got_line    = (idx < got_lines.size()) ? got_lines[idx] : "<none>";
+        if (golden_line != got_line) begin
+          if (golden_bad_count < 10) begin
+            $display("  [FAIL] M7 order %0d: got \"%s\", golden \"%s\"", idx + 1, got_line, golden_line);
+          end
+          golden_bad_count++;
         end
-        golden_bad_count++;
       end
-    end
-    check_int("M7 order count vs golden",                got_lines.size(),           golden.size());
-    check_int("M7 orders that differ from golden",       golden_bad_count,           0);
-    if (golden_bad_count != 0) begin
-      $display("  (intended change? regenerate with verif/tools/board_mirror.sh golden)");
+      check_int("M7 order count vs golden",                got_lines.size(),           golden.size());
+      check_int("M7 orders that differ from golden",       golden_bad_count,           0);
+      if (golden_bad_count != 0) begin
+        $display("  (intended change? regenerate with verif/tools/board_mirror.py golden)");
+      end
     end
 
     $display("\n==============================================================");
@@ -502,9 +553,16 @@ module commontrader_board_mirror_tb
     $finish;
   end
 
-  // Watchdog
+  // Watchdog. 500 ms, plus 0.6 ms for every frame beyond 1000 so a long stimulus has time.
+  // A long run needs about 0.45 ms per frame, because the bench waits for the token bucket.
   initial begin
-    #500_000_000;
+    longint limit_ns;
+    #1;  // frame_count is known after the files load at time 0
+    limit_ns = 500_000_000;
+    if (frame_count > 1000) begin
+      limit_ns += longint'(frame_count - 1000) * 600_000;
+    end
+    #(limit_ns);
     $display("  [FAIL] watchdog timeout");
     $display("  commontrader_board_mirror_tb : %0d checks, %0d failures", checks, errors + 1);
     $display("  RESULT: TIMEOUT");

@@ -39,7 +39,7 @@
 // stretch a capped gap until the risk gateway's token bucket has refilled (see
 // the bench header).
 //
-// Build: verif/tools/board_mirror.sh (g++ is not in Git Bash, so on Windows the
+// Build: verif/tools/board_mirror.py (g++ is not in Git Bash, so on Windows the
 // script compiles in WSL). It links this file with protocol.cpp, include paths
 // sw/engine/network/include and sw/engine/shared/include.
 //==============================================================================

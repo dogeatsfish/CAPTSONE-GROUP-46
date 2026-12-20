@@ -57,7 +57,7 @@ If the push changes `rtl/` or `vivado/constraints/`, also run these two ([`vivad
 | 4    | `python vivado/scripts/run_lint.py`                            | about 2 min  |
 | 5    | a Vivado build, then `python vivado/scripts/check_warnings.py` | about 40 min |
 
-A new bitstream is only needed for a board session or a release. Before a release, also sweep the random benches with `python verif/run_tb.py --sim verilator --seeds 1 20`.
+If it changes the chip's decision path, also run `python verif/tools/board_mirror.py prove`, about 2 minutes ([Profit](#profit)). A new bitstream is only needed for a board session or a release. Before a release, also sweep the random benches with `python verif/run_tb.py --sim verilator --seeds 1 20`.
 
 ## Two simulators
 
@@ -223,11 +223,42 @@ For `replay`, `tools/csv_to_itch.py` turns the SW's market-data CSV into Etherne
 For `board_mirror`, `tools/` compiles the SW's own `protocol.cpp` into an encoder and a decoder. The encoder makes the checked-in input frames. The decoder checks the chip's output against `board_mirror/golden.txt`. On Windows these build in WSL.
 
 ```bash
-WSL_DISTRO=Ubuntu-24.04 ./verif/tools/board_mirror.sh stimulus   # rebuild the input
-WSL_DISTRO=Ubuntu-24.04 ./verif/tools/board_mirror.sh golden     # accept a new golden
+WSL_DISTRO=Ubuntu-24.04 python verif/tools/board_mirror.py stimulus   # rebuild the input
+WSL_DISTRO=Ubuntu-24.04 python verif/tools/board_mirror.py golden     # accept a new golden
 ```
 
 When the chip's output changes on purpose (strategy, risk limits, TX format), the golden check fails. Confirm the new orders are right, run `golden`, then rerun the bench.
+
+## Profit
+
+Two modes of `tools/board_mirror.py` show what the board's orders would earn in the SW's exchange, without a board. Both fill the orders in the SW's own order book and account code, compiled read-only, so the numbers are the ones an online run with the board would give. The market data never reacts to the board's orders, and the board never hears about its fills (TODO "The board's own trades are missing from the feed").
+
+`pnl` prices the orders of the last `board_mirror` run. `model` gets the orders from `tools/board_model.py`, a Python copy of the chip's decision path, and prices the whole 61,348-record file in about 15 seconds.
+
+```bash
+CAPTURE=verif/build/verilator/board_mirror/board_mirror_capture.txt python verif/tools/board_mirror.py pnl
+python verif/tools/board_mirror.py model                  # the whole file
+python verif/tools/board_mirror.py model --count 5000     # the first 5,000 records
+BIN=<file.bin> python verif/tools/board_mirror.py model   # another data file
+```
+
+Each prints three results, because the SW's exchange can treat the unfilled part of an order in three ways.
+
+| Result                     | The unfilled part              | Use it for                                                                                                                         |
+| -------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| auto-fill                  | fills at the order's own price | what the UI shows (`ONLINE_AUTO_FILL` in `sw/service/config/config.py`). Optimistic, the board can sell to one bid again and again |
+| book fills only            | stays in the book              | what the engine gives with auto-fill off. Later board orders trade with it, and those self-trades distort the profit               |
+| book fills, rest cancelled | is cancelled                   | the closest to a real market. Each quote is used once                                                                              |
+
+### Proving the model
+
+The model copies the default strategy with the build's parameters, and it must give exactly the chip's orders. After a change to the decision path (parser, order book, alpha engine, risk gateway, portfolio, TX generator, or their parameters in `commontrader_top.sv`), rerun this proof. It runs the bench on 2,000 records from the market open, the burstiest part of the file, then has `model-check` compare the chip's orders with the model's, line by line. It takes about 2 minutes, and it fails if the bench fails or any order differs.
+
+```bash
+python verif/tools/board_mirror.py prove
+```
+
+If the orders differ, fix `board_model.py` until they match. A student's own alpha engine is not in the model, so price its orders with `pnl` after a bench run. Longer bench runs are slow, because the bench waits for the rate limiter between records. 5,000 records from the start of the file take about 30 minutes.
 
 ## Writing a new bench
 

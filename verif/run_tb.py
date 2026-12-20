@@ -30,7 +30,7 @@ Everything generated goes under verif/build/ (gitignored):
                              without source changes only relinks)
     logs/<sim>/<bench>.log   simulator output of the last run
     replay/replay_*.hex      stimulus for the replay bench
-    tools/                   board_mirror.sh binaries
+    tools/                   board_mirror.py binaries
     crv/<sim>/<bench>/       seed-sweep work dirs
     coverage/                --coverage output: dat/<bench>.dat, merged.dat,
                              merged.info, annotated/, summary.txt, unhit.txt
