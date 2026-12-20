@@ -1,0 +1,94 @@
+name: Hardware CI
+
+# Runs every testbench on Verilator (verif/run_tb.py). xsim stays a manual run
+# before a push, because it needs a Vivado install.
+on:
+  pull_request:
+    paths:
+      - "rtl/**"
+      - "verif/**"
+      - "sw/engine/network/**"
+      - "sw/data_pipeline/data/synthetic_mbo_stream.csv"
+      - ".github/workflows/hardware-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "rtl/**"
+      - "verif/**"
+      - "sw/engine/network/**"
+      - "sw/data_pipeline/data/synthetic_mbo_stream.csv"
+      - ".github/workflows/hardware-ci.yml"
+  workflow_dispatch:
+
+# A newer push to the same branch/PR cancels the run it supersedes.
+concurrency:
+  group: hardware-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERILATOR_VERSION: "5.054"
+
+jobs:
+  verilator:
+    name: Testbenches (Verilator)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      # apt has Verilator 5.020, too old for the RTL. Build the pinned version
+      # once and keep it in the cache.
+      - name: Restore Verilator
+        id: verilator-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/verilator-${{ env.VERILATOR_VERSION }}
+          key: verilator-${{ env.VERILATOR_VERSION }}-ubuntu-24.04
+
+      - name: Build Verilator
+        if: steps.verilator-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git make autoconf g++ flex bison help2man perl python3 libfl2 libfl-dev zlib1g-dev
+          git clone --depth 1 --branch v$VERILATOR_VERSION https://github.com/verilator/verilator ~/verilator-src
+          cd ~/verilator-src
+          autoconf
+          ./configure --prefix=$HOME/verilator-$VERILATOR_VERSION
+          make -j"$(nproc)"
+          make install
+
+      # Fast solver for randomize(). run_tb.py finds it in ~/z3venv/bin.
+      - name: Install dv-solve
+        run: |
+          python3 -m venv ~/z3venv
+          ~/z3venv/bin/pip install dv-solve
+
+      # ccache keeps compiled bench objects between runs, so only changed code is
+      # compiled again. The key changes every commit and the newest cache is restored.
+      - name: Install ccache
+        run: sudo apt-get install -y ccache || (sudo apt-get update && sudo apt-get install -y ccache)
+
+      - name: Restore the compile cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.sha }}
+          restore-keys: ccache-
+
+      # The runner has 4 cores, so 4 benches run at a time.
+      - name: Run the testbenches
+        env:
+          OBJCACHE: ccache
+          CCACHE_MAXSIZE: 500M
+        run: python3 verif/run_tb.py --sim verilator -j 4
+
+      - name: Show the compile cache hit rate
+        if: always()
+        run: ccache --show-stats
+
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verilator-logs
+          path: verif/build/logs/verilator/

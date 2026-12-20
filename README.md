@@ -1,141 +1,77 @@
 # CommonTrader
 
-FPGA-based high-frequency trading teaching platform.
-ECE 498A/B Capstone — Group 2026.46
-Target: AMD Artix-7 XC7A200T (Alinx AX7A200B)
+CommonTrader is an FPGA trading platform for teaching high-frequency trading. A host computer streams market data over Ethernet. The FPGA keeps an order book, runs a trading strategy, checks every order against risk limits and sends orders back. Students write the strategy (`rtl/alpha_engine/`).
 
-## Repository Structure
+It is the ECE 498A/B capstone of Group 2026.46. The board is an Alinx AX7A200B (AMD Artix-7 XC7A200T).
 
-| Path | Contents |
-|---|---|
-| `rtl/` | SystemVerilog sources, one directory per subsystem |
-| `rtl/common/` | Shared interface definitions and parameters |
-| `tb/` | Testbenches (mirrors `rtl/`) |
-| `sim/` | Simulation harness — see [`sim/README.md`](sim/README.md) for the verification flow |
-| `vivado/` | Tcl build scripts and XDC constraints |
-| `sw/` | Market simulation, matching engine, FastAPI backend, React UI |
-| `docs/` | Design documents and reference material |
-
-## Important
-
-**Do not commit Vivado project files.** The project is regenerated from the Tcl
-scripts in `vivado/`. Only sources, constraints, and build scripts are tracked.
-
-## Board Status LEDs
-
-The four carrier-board user LEDs (BANK15, 3.3V) indicate the following system statuses:
-
-| LED | Pin | Name | Description |
-|---|---|---|---|
-| **LED1** | `L13` | Heartbeat | Blinks at ~1Hz when the core clock is running and MMCM is locked. |
-| **LED2** | `M13` | Kill Switch | Lights up solid when the hardware kill switch (KEY1, `L19`) is pressed. |
-| **LED3** | `K14` | Order Dropped | Flashes for ~100ms whenever an order is dropped by the Pre-Trade Risk Gateway. |
-| **LED4** | `K13` | TX Overflow | Latches ON if the outbound TX FIFO overflows. Cleared only by a hard reset. |
-
-## Getting Started
-
-```bash
-git clone <repo-url>
-cd commontrader
+```text
+  market simulator (sw/)                FPGA board (rtl/)
+ +-----------------------+   ITCH    +----------------------------------------+
+ | historical / synthetic | -------> | parse -> order book -> strategy ->     |
+ | market data, matching  |  UDP over | risk checks -> order out               |
+ | engine, FastAPI, UI    | <------- |   all in hardware                      |
+ +-----------------------+   OUCH    +----------------------------------------+
 ```
 
-Lint the RTL locally before pushing:
+## Repository
+
+Each folder has a README that explains it.
+
+| Path               | Contents                                                                                                                                         |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `rtl/`             | the SystemVerilog design, one folder per block. [`rtl/README.md`](rtl/README.md) covers how it works, the wire format, keys and LEDs, and timing |
+| `verif/`           | the testbenches and the scripts that run them ([`verif/README.md`](verif/README.md))                                                             |
+| `vivado/`          | the constraints and the bitstream build ([`vivado/README.md`](vivado/README.md))                                                                 |
+| `setup/`           | network setup scripts. [`setup/README.md`](setup/README.md) covers running on the board                                                          |
+| `sw/`              | market simulation, matching engine, FastAPI backend, React UI ([`sw/docs/`](sw/docs/README.md))                                                  |
+| `TODO.md`          | known problems and planned work, each with an owner                                                                                              |
+| `VERILOG_STYLE.md` | how RTL and testbench SystemVerilog is written                                                                                                   |
+
+## Quick start
+
+Simulate the hardware after every change to `rtl/` or `verif/`. The script runs in any terminal.
 
 ```bash
-verilator --lint-only -Wall -Irtl/common rtl/**/*.sv
+python verif/run_tb.py --sim verilator   # about 1 minute, needs Verilator (setup in verif/README.md)
+python verif/run_tb.py                   # the same benches on xsim, about 10 minutes, needs Vivado 2025.2
 ```
 
-### Running the engine + FastAPI service
+GitHub runs the Verilator suite on every pull request that touches `rtl/` or `verif/`. What to run before a push is in [`verif/README.md`](verif/README.md).
 
-The backend runs natively: the C++ matching engine is compiled into a Python
-extension module that the FastAPI service imports.
+To build the bitstream, follow [`vivado/README.md`](vivado/README.md). To run on the board, follow [`setup/README.md`](setup/README.md).
+
+### Running the software
+
+The backend runs natively. The C++ matching engine is compiled into a Python extension module, and the FastAPI service imports it.
 
 ```bash
-cd sw/engine && make pymodule          # builds engine_sim*.so (needs g++ + pybind11)
+cd sw/engine && make pymodule          # builds engine_sim*.so (needs g++ and pybind11)
 cd ../service/src && uvicorn app:app --port 8000
 ```
 
-The API is then at `http://127.0.0.1:8000`, which is exactly what
-`sw/ui/vite.config.js`'s dev-server proxy targets -- run the UI natively
-(`npm run dev` in `sw/ui/`) alongside it.
+The API is then at `http://127.0.0.1:8000`. The dev-server proxy in `sw/ui/vite.config.js` points at that address, so run the UI natively next to it with `npm run dev` in `sw/ui/`.
 
-Or skip doing both by hand: `sw/dev.sh` builds + starts the backend, waits
-for it to actually answer, then starts the UI dev server -- with a clear
-error message (and the backend's logs) if any step fails instead of a silent
-hang. Stopping it (Ctrl-C) tears the backend back down too.
+`sw/dev.sh` does both steps for you. It builds and starts the backend, waits until the backend answers, then starts the UI dev server. If a step fails, it prints an error and the backend's logs. Ctrl-C stops the backend too.
 
 ```bash
 cd sw && ./dev.sh          # macOS, Linux, or WSL2
 ```
 
-Native Windows isn't supported for the backend: `sw/engine/Makefile` only
-compiles the online/hardware path off `Windows_NT`, and the engine needs
-`g++`. Use WSL2 (with `networkingMode=mirrored` in `.wslconfig` if you also
-want to reach the board) and run `dev.sh` from there.
+The backend does not run on native Windows. `sw/engine/Makefile` leaves the online and hardware path out on `Windows_NT`, and the engine needs `g++`. Use WSL2 and run `dev.sh` there. To reach the board from WSL2, also set `networkingMode=mirrored` in `.wslconfig`.
 
-**Testing against the real board?** Run `sw/dev.sh` on macOS, Linux, or WSL2
-and work through [`docs/connection-test.md`](docs/connection-test.md) first --
-the host NIC needs a static IP and a static ARP entry before anything reaches
-the board. For the full cold-start sequence (bitstream → link → board →
-software), see [`docs/board-test-checklist.md`](docs/board-test-checklist.md).
+Before you test against the real board, work through [`setup/README.md`](setup/README.md). The host's network card needs a static IP and a static ARP entry before anything reaches the board.
 
-## Subsystem Owners
+## Working on the repo
 
-| Subsystem | Owner |
-|---|---|
-| RX MAC Core | |
-| Cut-through Stream Parser | |
-| Order Book Array | |
-| Alpha Engine Core | |
-| Pre-Trade Risk Gateway | |
-| Outbound TX Generator | |
-| Market Simulation | |
-| Matching Engine | |
-| FastAPI Backend | |
-| UI | |
+- `main` is protected. Branch as `yourname/what-youre-doing`, open a pull request, get one approval, merge, then delete the branch. If you touched `sw/`, the software CI check must pass too.
+- Keep branches small and short-lived.
+- `rtl/common/ct_pkg.sv` and `rtl/top/commontrader_top.sv` are shared by everyone. Call out changes to them in the pull request.
+- Don't commit Vivado project or run files (`vivado/*.xpr`, run folders, reports). They're gitignored.
+- If you're stuck, ask in the group chat before you run anything with `--force` in it.
 
-## Branching
-
-- `main` is always buildable and is protected.
-- Branch off `main`: `name/short-description`
-- Open a PR, get one approval, merge, delete the branch.
-- Keep branches short-lived.
-
-## Branching and Pull Requests
-
-`main` is protected — you can't push to it directly. All work goes through a branch and a pull request.
-
-**1. Start from the latest `main`:**
 ```bash
-git checkout main
-git pull
-```
-
-**2. Make your branch:**
-```bash
+git checkout main && git pull
 git checkout -b yourname/what-youre-doing
+# ... work, git add, git commit ...
+git push -u origin yourname/what-youre-doing      # then open the PR from the printed link
 ```
-
-**3. Work, and commit as you go:**
-```bash
-git add .
-git commit -m "What you did"
-```
-
-**4. Push:**
-```bash
-git push -u origin yourname/what-youre-doing
-```
-
-**5. Open the PR** — click the link the push prints, or use the banner on GitHub. Wait for the green CI check and one approval, then **Merge** and **Delete branch**.
-
-**6. Clean up:**
-```bash
-git checkout main
-git pull
-```
-
-### Notes
-- Keep branches and PRs small and short-lived.
-- `rtl/common/ct_pkg.sv` and `rtl/top/commontrader_top.sv` are shared by everyone — flag any changes to them in your PR description.
-- Stuck? Ask in the group chat before running anything with `--force` in it.
