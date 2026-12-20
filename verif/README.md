@@ -1,0 +1,300 @@
+# Verification
+
+`verif/` holds the testbenches (`tb/`) and `run_tb.py`, the one script that runs them on either simulator from any terminal. Run the Verilator suite after every change to `rtl/` or `verif/tb/`:
+
+```bash
+python verif/run_tb.py --sim verilator
+```
+
+Use `python3` where `python` is not found.
+
+## Usage
+
+```bash
+python verif/run_tb.py --sim verilator              # all 15 benches, about 1 min (3 the first time)
+python verif/run_tb.py --sim verilator parser       # one bench
+python verif/run_tb.py                              # all 15 on xsim, about 10 min
+python verif/run_tb.py --list                       # bench names
+python verif/run_tb.py parser -v                    # also print the simulator output
+python verif/run_tb.py parser --gui                 # xsim: open the waveform viewer
+python verif/run_tb.py --clean                      # empty verif/build
+```
+
+`--quick` skips `board_mirror`, and `-j N` runs N benches at once. A plusarg is a run-time option written `+NAME=value`, and the script passes it to every bench. `--clean-all` also deletes the WSL build caches, so the next Verilator run rebuilds everything. `--help` lists the rest.
+
+## Reading the output
+
+```text
+  bench               checks   fails    time   result
+  --------------------------------------------------------
+  risk_gateway           199       0     20s   pass   SVA 18/20
+  --------------------------------------------------------
+
+PASSED: 1 of 1 benches, 199 checks, 20s wall
+Logs: verif/build/logs/verilator/
+```
+
+A bench passes when its last line is `N checks, 0 failures` and its log has no `[SVA-FAIL]`. A bench with no summary line fails. `SVA 18/20` counts the cover points of the [assertion checkers](#assertions-sva). The bench has 20, and 18 of them happened at least once. It is information only and never fails a bench.
+
+Logs are in `verif/build/logs/<simulator>/`. Everything generated goes to `verif/build/`, which is gitignored.
+
+GitHub runs the Verilator suite on every pull request that touches `rtl/` or `verif/` (`.github/workflows/hardware-ci.yml`).
+
+### Before a push
+
+Day to day, run only the Verilator suite. Once before a push, run these three.
+
+| Step | Command                                                                    | Time                  |
+| ---- | -------------------------------------------------------------------------- | --------------------- |
+| 1    | `python verif/run_tb.py` (xsim)                                            | about 10 min          |
+| 2    | `python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle` | 1 min, 3 to 4 cold    |
+| 3    | `python verif/mutate.py`                                                   | 3 min cached, 11 cold |
+
+If the push changes `rtl/` or `vivado/constraints/`, also run these two ([`vivado/README.md`](../vivado/README.md), sections 2 and 4). Simulation cannot see a timing miss.
+
+| Step | Command                                                        | Time         |
+| ---- | -------------------------------------------------------------- | ------------ |
+| 4    | `python vivado/scripts/run_lint.py`                            | about 2 min  |
+| 5    | a Vivado build, then `python vivado/scripts/check_warnings.py` | about 40 min |
+
+A new bitstream is only needed for a board session or a release. Before a release, also sweep the random benches with `python verif/run_tb.py --sim verilator --seeds 1 20`.
+
+## Two simulators
+
+|            | xsim (Vivado 2025.2)                                  | Verilator (5.054 or newer)              |
+| ---------- | ----------------------------------------------------- | --------------------------------------- |
+| Use it for | the reference run before a push, waveforms, `--synth` | everyday work                           |
+| Full run   | about 10 min (6 of them `board_mirror`)               | about 1 min                             |
+| Rebuilds   | everything, every run                                 | only what changed                       |
+| Runs       | on Windows directly                                   | in WSL. The script re-runs itself there |
+
+The directed benches give the same check counts on both. The two random benches draw different numbers on each simulator, so their counts differ.
+
+Verilator differs from xsim in two ways.
+
+- It has no X value. `clk_rst_gen` runs with `+verilator+rand+reset+1` because two reset flops have no initial value.
+- `randomize()` uses an external solver. That is `dv-solve` if the script finds it (seconds), otherwise z3 (minutes).
+
+### Verilator setup (once)
+
+On Windows, Verilator lives in WSL Ubuntu 24.04. The version in `apt` is too old, so build it from source. The build takes about 15 minutes.
+
+```bash
+sudo apt install git make autoconf g++ flex bison help2man perl python3 python3-venv ccache libfl2 libfl-dev zlib1g-dev z3
+git clone https://github.com/verilator/verilator ~/verilator-src
+cd ~/verilator-src && git checkout v5.054
+autoconf && ./configure --prefix=$HOME/verilator-5.054 && make -j2 && make install
+python3 -m venv ~/z3venv && ~/z3venv/bin/pip install dv-solve
+```
+
+The script finds Verilator in `VERILATOR`, on `PATH` or in `~/verilator-*/bin`. It finds the solver in `VERILATOR_SOLVER`, on `PATH` or in `~/z3venv/bin`. `WSL_DISTRO` picks the distro.
+
+## Layout
+
+```text
+verif/
+  run_tb.py            runs the benches, reads the summary lines, exits 1 on any failure
+  mutate.py            mutation testing (below), mutants listed in mutants.txt
+  filelists/<bench>.f  source files for each bench, in compile order
+  tb/                  testbenches: <block>/, sva/ (assertions), common/ (shared code)
+  tools/               benches.txt (bench list, also read by the Vivado Tcl),
+                       csv_to_itch.py, and the board_mirror tools
+  board_mirror/        checked-in input frames and golden orders
+  build/               everything generated (gitignored)
+```
+
+## The benches
+
+This table lists the 15 benches with their xsim times on a 4-core laptop.
+
+| Bench              | What it checks                                                                                                     | Time       |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------ | ---------- |
+| `clk_rst_gen`      | reset debounce and sequencing, PHY reset, MMCM lock loss, link-flap watchdog (real ms timers)                      | 48 s       |
+| `cdc_fifo`         | Gray-pointer FIFO, full and empty corners                                                                          | 15 s       |
+| `rx_mac`, `tx_mac` | RGMII in and out, preamble, header, FCS, CRC errors, EtherType filter, runts, underrun                             | 17 s, 13 s |
+| `parser`           | ITCH decode, order table, UDP checksum, packet filter, latency                                                     | 16 s       |
+| `order_book`       | directed book updates, top-of-book strobes, depth corners                                                          | 17 s       |
+| `order_book_crv`   | random book traffic against an independent reference book                                                          | 18 s       |
+| `alpha_engine`     | strategy decisions                                                                                                 | 17 s       |
+| `portfolio_state`  | cash, positions, cost basis, profit                                                                                | 13 s       |
+| `risk_gateway`     | all five checks, order queue, frame verdicts, blacklist, token refunds                                             | 29 s       |
+| `tx_gen`           | OUCH bytes, IPv4/UDP wrapping                                                                                      | 14 s       |
+| `integration`      | whole chip with hand-built packets: bad and good frames, counters and LEDs, latency (T11 prints the `[LAT]` table) | 22 s       |
+| `replay`           | whole chip, 400 events of the SW's market data against a Python model                                              | 23 s       |
+| `integration_crv`  | whole chip, random traffic and error frames, every output frame decoded                                            | 30 s       |
+| `board_mirror`     | whole chip as built, fed exactly what the SW sends, decoded with the SW's own code against a golden file           | 6 min      |
+
+The chip-level benches except `board_mirror` set `SIM_FAST_TIMERS`, which shrinks the millisecond reset timers to microseconds.
+
+`replay`, `integration_crv` and `board_mirror` check every order's 2-byte latency trailer against the frame that caused it (`lat_tracker` in `tb/common/ct_tb_pkg.sv`). An order 12 or more cycles late fails.
+
+### Real Xilinx primitives
+
+Benches normally use stand-ins for IDDR, IDELAYE2, ODDR and the MMCM. `--synth` (or `SYNTH=1`) uses Vivado's models instead, with a core clock made from the RX clock. Run it before a board test, or after you touch a clock or pin block. It works on xsim only and takes about 20 minutes.
+
+```bash
+python verif/run_tb.py --synth integration board_mirror
+```
+
+## Random benches and seeds
+
+`order_book_crv` and `integration_crv` are constrained-random (CRV) benches. They draw random stimulus within rules and check the chip against a reference model. Both use `randomize()` and covergroups, and they fail if a required bin is empty. They build the rare bins on purpose at the end, so coverage does not depend on the seed. The reference book is written separately from the RTL, so an RTL bug can't be copied into it.
+
+A seed is the number that fixes a random run. Random benches print their seed first. Use it to rerun one case, or sweep a range of seeds.
+
+```bash
+python verif/run_tb.py order_book_crv +SEED=3237998081   # reproduce one seed
+python verif/run_tb.py --sim verilator --seeds 1 100     # sweep, doesn't stop at a failure
+```
+
+A seed gives a different stream on each simulator. Reproduce a failure on the simulator that found it. On xsim, `--seeds` also merges coverage and lists any bin no seed reached.
+
+This table lists the plusargs each bench reads, with the defaults.
+
+| Bench                    | Plusargs (default)                                                                                                                                                    |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `order_book_crv`         | `+SEED`, `+NTXN` (2000 transactions)                                                                                                                                  |
+| `integration_crv`        | `+SEED`, `+NPKT_A` (80), `+NPKT_B` (20), `+NPKT_C` (30) packets per phase, `+ERR_PCT` (20) % error frames, `+REPLACE_PCT` (10), `+STALE_REFS` (1), `+SHARED_PCT` (20) |
+| `replay`, `board_mirror` | stimulus and golden file paths (set by the script)                                                                                                                    |
+
+## Coverage
+
+Coverage shows which RTL lines, branches, expression terms and port bits the benches exercised. It runs on Verilator only.
+
+```bash
+python verif/run_tb.py --sim verilator --coverage                           # line and branch
+python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle    # also expressions and port toggles
+```
+
+The script merges the runs into `verif/build/coverage/`. `summary*.txt` holds the per-file tables, `unhit*.txt` lists every miss as `file:line  source`, and `annotated/` holds the marked-up sources. All four kinds are at 100 %: line 1476, branch 1645, expression 664 terms, port toggle 2887 bits. `--coverage-kinds` skips `board_mirror` unless you name it.
+
+Leave a line out of coverage only when no input can reach it. Wrap it and give the reason:
+
+```systemverilog
+// unreachable: the FSM encoding has no state 7
+// verilator coverage_off
+default: state <= IDLE;
+// verilator coverage_on
+```
+
+## Mutation testing
+
+A mutant is the RTL with one line broken on purpose. A good bench fails on it. `verif/mutants.txt` lists 155 mutants and the benches that should catch each. `verif/mutate.py` applies each mutant to a copy (never to `rtl/`) and runs those benches on Verilator.
+
+```bash
+python verif/mutate.py                          # all of them
+python verif/mutate.py t_kill_unlatched ps_step # chosen mutants
+python verif/mutate.py --check                  # check the list only
+```
+
+This table lists the results a mutant can get.
+
+| Result                      | Meaning                                                           |
+| --------------------------- | ----------------------------------------------------------------- |
+| `CAUGHT`                    | a bench failed. The goal                                          |
+| `SURVIVED (line ran)`       | the line ran but no check noticed, which is a checking gap        |
+| `SURVIVED (line never ran)` | no bench reached the line, which is a stimulus gap                |
+| `EQUIVALENT`                | survived, with a reason in the list why it can't change behaviour |
+| `BROKEN`, `STALE`           | didn't build, or its `find` text no longer matches                |
+
+The score is caught / (mutants − broken − equivalent). Today 152 are caught and 3 are equivalent, so the score is 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it.
+
+## Assertions (SVA)
+
+SVA is SystemVerilog Assertions, small checkers that watch signals in every bench. Each `tb/sva/<module>_sva.sv` holds a checker and a `bind`, so every instance of the module is checked in every bench that lists the file. The RTL doesn't change. A failure prints `[SVA-FAIL] <module>.<property>`. A cover point counts how often a situation occurred, and the counts print as `[SVA-COVER]` at the end.
+
+| Checker                  | Checks                                                                                                                   |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `cdc_fifo`               | no write when full, no read when empty, Gray pointers move one bit                                                       |
+| `rx_mac_core`            | bad-frame bit only on the last beat, valid only while streaming                                                          |
+| `cut_through_parser`     | spacing between messages, output holds until taken, frame verdicts well-formed, checksum flags match their byte compares |
+| `order_book_array`       | output holds until taken, `book_busy` 8 cycles or fewer, `tob_updated` only after a store                                |
+| `alpha_engine_core`      | an order exactly 4 cycles after its trigger, never without one                                                           |
+| `pre_trade_risk_gateway` | output holds, queue of 8 or fewer, nothing out once killed, bucket within its limit                                      |
+| `outbound_tx_generator`  | one 77-byte frame per trade                                                                                              |
+| `clk_rst_gen`            | RX reset releases after core reset, each on its own clock                                                                |
+
+## Stimulus generators
+
+Two benches read stimulus that a tool makes from the software's data.
+
+For `replay`, `tools/csv_to_itch.py` turns the SW's market-data CSV into Ethernet frames (8 ITCH messages per frame) plus the expected top of book after each frame. `run_tb.py` regenerates them before each run. `--sw-compat` sends one message per frame with locate 1, as the SW does.
+
+For `board_mirror`, `tools/` compiles the SW's own `protocol.cpp` into an encoder and a decoder. The encoder makes the checked-in input frames. The decoder checks the chip's output against `board_mirror/golden.txt`. On Windows these build in WSL.
+
+```bash
+WSL_DISTRO=Ubuntu-24.04 ./verif/tools/board_mirror.sh stimulus   # rebuild the input
+WSL_DISTRO=Ubuntu-24.04 ./verif/tools/board_mirror.sh golden     # accept a new golden
+```
+
+When the chip's output changes on purpose (strategy, risk limits, TX format), the golden check fails. Confirm the new orders are right, run `golden`, then rerun the bench.
+
+## Writing a new bench
+
+1. Write `tb/<block>/<name>_tb.sv`, ending with exactly one `$display("  <name>_tb : %0d checks, %0d failures", checks, errors);`
+2. Write `filelists/<bench>.f` with the sources in compile order, the SVA file of each RTL module, and the testbench last.
+3. Add one line each to `BENCH_TOP` and `BENCH_ORDER` in `tools/benches.txt`.
+4. Run it on Verilator, and add a mutant that the new checks catch.
+
+## xsim pitfalls (2025.2)
+
+Each of these cost time once. Run a new bench on both simulators.
+
+- Drive stimulus mid-cycle with blocking assignments (`@(negedge clk); #2; d = v;`), not `d <= v` on the active edge.
+- Sample single-cycle pulses on the opposite edge, or they read as 0.
+- Use `int` counters, not `logic` flags, between processes.
+- Mask `byte` before widening (`{24'h0, b & 8'hFF}`), because it is signed.
+- `dist` weights are ignored if the variable is in any other constraint.
+- `insert()`/`delete(i)` on a queue of packed structs can leave a stale element. Rebuild with `push_back`.
+- `get_inst_coverage(covered, total)` crashes. Use the no-argument form.
+- `repeat (int'(mem[i]))` segfaults xelab. Assign to an `int` first.
+- `default disable iff` is unsupported.
+- `$past` works only inside a property, with a literal count. Elsewhere keep a registered copy.
+- A function call passed directly as a task argument inside a loop never leaves the loop. Assign it to a variable first.
+- `wait (int'(dut.enum_signal) == N)` never wakes. Mirror the enum into an `int` with an `always` block and wait on that.
+- `release` of a net driven by a submodule takes effect only when the driver next changes. Force the idle value before `release`.
+- Two processes that act on the same clock edge can run in a different order than on Verilator. Don't set a value on the edge where another process samples it.
+
+## Vivado GUI
+
+`run_tb.py` is faster for pass and fail. For waveforms in the Vivado project, use the Tcl console. Keep the braces, because the path has a space.
+
+```tcl
+source {<repo>/vivado/scripts/create_sim_sets.tcl}   ;# one sim set per bench; re-run after adding a bench
+source {<repo>/vivado/scripts/run_bench.tcl}         ;# once per session
+run_bench sim_order_book_crv {SEED=42}               ;# run one bench to the end
+run_all_bench                                        ;# every bench, pass/fail table
+```
+
+## Requirements
+
+This table lists what proves each requirement of the design report. FS numbers are functional requirements and NF numbers are non-functional. "SW" rows are outside `verif/`, and their status comes from [`TODO.md`](../TODO.md).
+
+| ID    | Requirement                            | Proved by                                                                                                                           |
+| ----- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| FS-1  | cut-through decoding, no frame buffer  | `integration` T11: the book update follows the last message byte, before the FCS. The parser has no frame buffer                    |
+| FS-2  | fields to the book within 1 cycle      | `parser` P-i to P-l (per message type). Restated as 2 cycles for an Add (`rtl/README.md`)                                           |
+| FS-3  | 1 Gb/s line rate, no buffering delay   | `rx_mac` T9 and `integration_crv` phase B, frames at the minimum gap. The RX path has no back-pressure                              |
+| FS-4  | data integrity error on the last cycle | `rx_mac` T2, T5, T6. `integration` T9 to T9d. `integration_crv` B1 to B4                                                            |
+| FS-5  | timestamps of 5 ns or better           | core clock tick 4.44 ns. `integration` T5, `lat_tracker`                                                                            |
+| FS-6  | 5 assets, zero-wait access             | `order_book` T8 and T9, `order_book_crv`                                                                                            |
+| FS-7  | two strategies, 4 cycles               | `alpha_engine` A and B (EMA and pairs), A6 to A8. SVA `alpha_engine_core`                                                           |
+| FS-8  | sandbox interface                      | the `alpha_engine_core` port list is fixed. Checking a user's engine against it is not built (TODO "Compile API is synthesis-only") |
+| FS-9  | reconfigure the sandbox live           | not built (TODO "Compile API is synthesis-only")                                                                                    |
+| FS-10 | host control, execution freeze         | kill switch: `integration` T10, `risk_gateway` T7. Host control not built (TODO "PCIe register file and OUCH ingress")              |
+| FS-11 | risk limits and bad-data suppression   | `risk_gateway` T1 to T11, `integration` T9                                                                                          |
+| FS-12 | latency in every order                 | `integration` T5 and T11, `lat_tracker` in `replay`, `integration_crv`, `board_mirror`                                              |
+| FS-13 | order in a standard protocol           | `tx_gen`, `integration` T3 and T4, `board_mirror` (the SW's decoder)                                                                |
+| FS-14 | market event simulator                 | SW                                                                                                                                  |
+| FS-15 | database logging                       | SW, partly built (TODO "Database tables not populated")                                                                             |
+| FS-16 | HDL code submission                    | SW, synthesis only (TODO "Compile API is synthesis-only")                                                                           |
+| FS-17 | C/C++ through HLS                      | not built                                                                                                                           |
+| FS-18 | live order book and PnL in the UI      | SW, ladder and blotter not built (TODO "UI: depth ladder and order blotter")                                                        |
+| FS-19 | latency histogram in the UI            | not built (TODO "Latency trailer is ignored")                                                                                       |
+| FS-20 | browser code editor                    | SW                                                                                                                                  |
+| FS-21 | HLS in the editor                      | not built                                                                                                                           |
+| FS-22 | OUCH ingress over PCIe                 | not built (TODO "PCIe register file and OUCH ingress")                                                                              |
+| FS-23 | portfolio state for the engine         | `portfolio_state` T1 to T12, `alpha_engine` D1                                                                                      |
+| NF-2  | free Vivado edition                    | every build. No paid IP                                                                                                             |
+| NF-3  | under 80 % of the device               | utilization report, last build 7.8 % (`vivado/README.md`)                                                                           |
+| NF-4  | timing closed                          | `vivado/scripts/check_warnings.py` (WNS and WHS)                                                                                    |
