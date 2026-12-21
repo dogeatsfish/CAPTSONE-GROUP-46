@@ -10,8 +10,11 @@
     python verif/run_tb.py parser -v                also stream the simulator output
     python verif/run_tb.py parser --gui             xsim waveform window (xsim only)
     python verif/run_tb.py --synth integration      xsim with the real Xilinx primitives
-    python verif/run_tb.py --seeds 1 20             seed sweep of the random benches
+    python verif/run_tb.py --seeds 1 20             seed sweep of the random benches (-j sets
+                                                  how many seeds run at once on Verilator)
     python verif/run_tb.py --random-seeds 3         3 random seeds per random bench, printed for replay
+    python verif/run_tb.py --sim verilator --random-seeds 16 -j 4
+                                                  16 seeds, 4 runs at once (Verilator only)
     python verif/run_tb.py --sim verilator --coverage   line, branch and SVA cover
                                                   coverage of rtl/ (Verilator only)
     python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle
@@ -66,6 +69,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 IS_WIN = os.name == "nt"
@@ -1261,80 +1265,127 @@ def seeds_label(seeds):
     return " ".join(str(s) for s in seeds)
 
 
+def run_one_seed(ctx, b, t, wd, wd_show, exe, s, plusargs):
+    """One seed of one built bench. Returns (printed line, failure entry or None)."""
+    logp = os.path.join(wd, "run_seed%d.log" % s)
+    with open(logp, "w", encoding="utf-8") as logf:
+        if ctx.sim == "xsim":
+            toks = plusarg_tokens(["SEED=%d" % s] + plusargs)
+            toks += ["-cov_db_name", "seed%d" % s, "-runall"]
+            rc = ctx.xsim.run(t, wd, toks, logf, log_name="run_seed%d.xsim.log" % s)
+        else:
+            plus = verilator_solver()[1] + ["+SEED=%d" % s] + plusargs
+            env = dict(os.environ)
+            env.update(verilator_solver()[0])
+            rc = run_step(verilator_run_cmd(exe, b, plus), wd, logf, env=env)
+    text = read_text(logp)
+    sums = SUMMARY_RE.findall(text)
+    cov = COV_TOTAL_RE.findall(text)
+    if not sums:
+        line = ("  seed %-4d %-17s NO SUMMARY (crash/timeout? see %s/run_seed%d.log)"
+                % (s, b, wd_show, s))
+        return line, (s, "seed %d  %s  NO-SUMMARY" % (s, b), b)
+    summary = "%s checks, %s failures" % sums[-1]
+    if cov:
+        summary += ", coverage " + cov[-1]
+    f = int(sums[-1][1])
+    sva_f = sum(1 for ln in text.splitlines() if SVA_FAIL_RE.search(ln))
+    if sva_f:
+        summary += ", %d SVA failures" % sva_f
+        f += sva_f
+    if rc != 0:
+        summary += ", exit code %d" % rc
+        f += 1
+    if f:
+        line = "  seed %-4d %-17s %s  (%s)" % (s, b, paint("FAIL", 31), summary)
+        return line, (s, "seed %d  %s  (%s)" % (s, b, summary), b)
+    return "  seed %-4d %-17s %s    (%s)" % (s, b, paint("ok", 32), summary), None
+
+
+def wait_result(fut):
+    """fut.result() that still sees Ctrl-C on Windows, where a bare wait ignores it before Python 3.14."""
+    while True:
+        try:
+            return fut.result(timeout=0.5)
+        except FutureTimeout:
+            pass
+
+
 def run_seeds(args, top, crv, seeds):
-    benches = args.benches or list(crv)
+    benches = list(dict.fromkeys(args.benches or crv))   # a bench named twice runs once
     fails_list = []
     runs = 0
     say("CRV regression: seeds %s, benches: %s (%s)" % (seeds_label(seeds), " ".join(benches), args.sim))
     if args.plusargs:
         say("extra plusargs: " + " ".join(args.plusargs))
+    # xsim runs of one bench share its work dir (xsim.dir, coverage db), so they
+    # go one at a time. Verilator runs only read the work dir, so they overlap.
+    par = args.jobs if args.sim == "verilator" else 1
+    if par < args.jobs:
+        say("note: xsim runs the seeds one at a time (they share the work folder), -j %d ignored" % args.jobs)
+    elif par > 1:
+        say("%d seeds at a time" % par)
     say()
-    ctx = make_ctx(args, top, crv)
-    ctx.jobs = 1
-    ctx.cc_jobs = max(1, os.cpu_count() or 2)
+    ctx = make_ctx(args, top, crv)         # same Verilator -j as the suite, so its object files and ccache hit
     if args.sim == "verilator":
         warn = verilator_solver()[2]
         if warn:
             say(warn)
-    for b in benches:
-        t = top[b]
-        wd = os.path.join(REPO, "verif", "build", "crv", args.sim, b)
-        wd_show = "verif/build/crv/%s/%s" % (args.sim, b)
-        fresh_workdir(wd)
-        say(">>> building %s (%s) ..." % (b, t))
-        exe = None
-        with open(os.path.join(wd, "build.log"), "w", encoding="utf-8") as logf:
-            if args.sim == "xsim":
-                ok = ctx.xsim.compile(b, t, wd, logf) == 0
-            else:
-                rc, exe = verilator_build(ctx.vexe, b, t, ctx.cc_jobs, logf)
-                ok = rc == 0
-        if not ok:
-            say("    BUILD FAILED -- see %s/build.log (xvlog.log, xelab.log)" % wd_show)
-            for s in seeds:
-                fails_list.append((s, "seed %d  %s  BUILD-ERROR" % (s, b), b))
-            continue
-        for s in seeds:
-            runs += 1
-            logp = os.path.join(wd, "run_seed%d.log" % s)
-            with open(logp, "w", encoding="utf-8") as logf:
+    wds = {}
+    for b in benches:                      # every bench gets a fresh work dir before any build starts
+        wds[b] = os.path.join(REPO, "verif", "build", "crv", args.sim, b)
+        fresh_workdir(wds[b])
+        say(">>> building %s (%s) ..." % (b, top[b]))
+
+    def build_one(b):
+        """Build one bench. Returns (built ok, Verilator executable or None)."""
+        with open(os.path.join(wds[b], "build.log"), "w", encoding="utf-8") as logf:
+            try:
                 if args.sim == "xsim":
-                    toks = plusarg_tokens(["SEED=%d" % s] + args.plusargs)
-                    toks += ["-cov_db_name", "seed%d" % s, "-runall"]
-                    rc = ctx.xsim.run(t, wd, toks, logf, log_name="run_seed%d.xsim.log" % s)
-                else:
-                    plus = verilator_solver()[1] + ["+SEED=%d" % s] + args.plusargs
-                    env = dict(os.environ)
-                    env.update(verilator_solver()[0])
-                    rc = run_step(verilator_run_cmd(exe, b, plus), wd, logf, env=env)
-            text = read_text(logp)
-            sums = SUMMARY_RE.findall(text)
-            cov = COV_TOTAL_RE.findall(text)
-            if not sums:
-                say("  seed %-4d %-17s NO SUMMARY (crash/timeout? see %s/run_seed%d.log)"
-                    % (s, b, wd_show, s))
-                fails_list.append((s, "seed %d  %s  NO-SUMMARY" % (s, b), b))
+                    return ctx.xsim.compile(b, top[b], wds[b], logf) == 0, None
+                rc, exe = verilator_build(ctx.vexe, b, top[b], ctx.cc_jobs, logf)
+                return rc == 0, exe
+            except Exception as e:         # a crashed build shows as BUILD FAILED, not a traceback
+                logf.write("\nbuild crashed: %s: %s\n" % (type(e).__name__, e))
+                return False, None
+
+    # all builds first, then all runs, so slow runs of one bench overlap runs of another
+    pool = ThreadPoolExecutor(max_workers=par)
+    try:
+        build_futs = [pool.submit(build_one, b) for b in benches]
+        built = dict(zip(benches, [wait_result(f) for f in build_futs]))
+        futs = {}
+        for b in benches:
+            if built[b][0]:
+                futs[b] = [pool.submit(run_one_seed, ctx, b, top[b], wds[b],
+                                       "verif/build/crv/%s/%s" % (args.sim, b), built[b][1],
+                                       s, args.plusargs) for s in seeds]
+        for b in benches:                  # printed in bench then seed order, not finishing order
+            wd_show = "verif/build/crv/%s/%s" % (args.sim, b)
+            if not built[b][0]:
+                say("    BUILD FAILED -- see %s/build.log (xvlog.log, xelab.log)" % wd_show)
+                for s in seeds:
+                    fails_list.append((s, "seed %d  %s  BUILD-ERROR" % (s, b), b))
                 continue
-            summary = "%s checks, %s failures" % sums[-1]
-            if cov:
-                summary += ", coverage " + cov[-1]
-            f = int(sums[-1][1])
-            sva_f = sum(1 for ln in text.splitlines() if SVA_FAIL_RE.search(ln))
-            if sva_f:
-                summary += ", %d SVA failures" % sva_f
-                f += sva_f
-            if rc != 0:
-                summary += ", exit code %d" % rc
-                f += 1
-            if f:
-                say("  seed %-4d %-17s %s  (%s)" % (s, b, paint("FAIL", 31), summary))
-                fails_list.append((s, "seed %d  %s  (%s)" % (s, b, summary), b))
-            else:
-                say("  seed %-4d %-17s %s    (%s)" % (s, b, paint("ok", 32), summary))
-        if args.sim == "xsim":
-            merge_coverage(ctx, wd, wd_show, seeds)
-        else:
-            say("  merged coverage: not available on Verilator (use --sim xsim)")
+            for s, fut in zip(seeds, futs[b]):
+                try:
+                    line, fail = wait_result(fut)
+                except Exception as e:     # a crashed run shows as LOST and the sweep goes on
+                    line = "  seed %-4d %-17s %s  (%s: %s)" % (s, b, paint("LOST", 31), type(e).__name__, e)
+                    fail = (s, "seed %d  %s  LOST" % (s, b), b)
+                runs += 1
+                say(line)
+                if fail:
+                    fails_list.append(fail)
+            if args.sim == "xsim":
+                merge_coverage(ctx, wds[b], wd_show, seeds)
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)   # Ctrl-C drops the queued runs at once
+        raise
+    finally:
+        pool.shutdown(wait=True)
+    if args.sim == "verilator":
+        say("  merged coverage across seeds: xsim only. Each run still checks its own covergroups.")
     say()
     say(paint("-" * 24 + " CRV REGRESSION SUMMARY " + "-" * 24, 90))
     say("seeds %s  benches: %s  (%d runs, %s)" % (seeds_label(seeds), " ".join(benches), runs, args.sim))
@@ -1478,8 +1529,9 @@ def parse_args(argv):
                     help="also stream the simulator output")
     ap.add_argument("--quick", action="store_true", help="skip the slow benches")
     ap.add_argument("-j", "--jobs", type=jobs_type, default=None, metavar="N",
-                    help="benches at once (1 to %d); default 1 on xsim, "
-                         "automatic (cpus/2, at most %d) on Verilator" % (MAX_JOBS, MAX_JOBS))
+                    help="benches at once, and in a seed sweep seeds at once "
+                         "(Verilator only, xsim runs one seed at a time) (1 to %d); "
+                         "default 1 on xsim, automatic (cpus/2, at most %d) on Verilator" % (MAX_JOBS, MAX_JOBS))
     ap.add_argument("--gui", action="store_true", help="xsim waveform GUI (one bench)")
     ap.add_argument("--synth", action="store_true",
                     help="xsim with the real Xilinx primitives (env SYNTH=1 too)")

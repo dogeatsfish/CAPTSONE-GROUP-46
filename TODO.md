@@ -60,8 +60,9 @@ When you finish an item, delete it. Code comments refer to an item by its title,
 - **Problem:** the risk gateway never checks an order's price against the market, and its value limit is too tight for the data.
   - Price. A quote of bid $0.001 against ask $20.80 makes the default engine sell at $0.001. On the market-data file it sends 144 sells below $3.00 (77 under one cent) and 128 buys above $4.20, while the stock trades near $3.50. Against that price those orders cost about $14,000, more than the engine's whole loss on the file (see "Bad quote rows in the market data"). A student's engine can make the same mistake.
   - Value. The limit is $100 per order (`MAX_ORDER_VAL`), which is 28 shares at $3.50. At the open the gateway drops 281 of 382 orders, and over the whole file it drops 7,253 and sends 5,514. A dropped order still starts the engine's cooldown.
+  - Empty and crossed books. An empty side of the book reads as price 0, and the engine uses it like a real quote. When the bid side empties, the mid drops to half the ask, so the engine buys at the ask. A book's first one-sided quote also starts the average at about half the price. Crossed quotes, with the bid above the ask, are traded too. `alpha_engine_crv` sends all three, and its model matches the RTL, so no check fails.
 - **Fix:** add a check that drops an order priced more than a set percentage from the market, such as the mid of the top of book. The gateway does not see the top of book today, so it has to be wired in. Choose the value limit from the data. Both stay parameters, so the host can change them once "PCIe register file and OUCH ingress" is done.
-  - Optional, to look into: a guard in the default engine, so it sells only when the bid is above its average and buys only when the ask is below it. That stops these orders where they start. The gateway check is still needed, because a student's engine can make the same mistake.
+  - Optional, to look into: a guard in the default engine, so it sells only when the bid is above its average and buys only when the ask is below it. That stops these orders where they start. The same guard can skip a pick whose book has an empty side or a bid above the ask. The gateway check is still needed, because a student's engine can make the same mistake.
 - **Check:** a new `risk_gateway` test drops a sell priced far below the market, with a mutant that removes the check. The golden file and the model (`verif/README.md`, "Profit") are updated with it.
 - **Owner:** HW.
 
@@ -149,6 +150,7 @@ When you finish an item, delete it. Code comments refer to an item by its title,
 - **Problem:** `sw/service/src/compile_manager.py` and `vivado/scripts/compile_alpha_engine.tcl` do out-of-context synthesis and a report only. There is no full bitstream, no partial reconfiguration and no JTAG flash.
 - **Fix:** add a full-chip flow, and check NF-3 (under 80 % utilization) in it. First elaborate `commontrader_top` with the user's engine, so a port mismatch fails early (FS-8).
 - **Check:** a student strategy reaches the board from the UI.
+- Optional, to look into: test a student's engine in simulation before the build. `alpha_engine_crv` could run it with only the checks on the port rules. That needs a filelist without the assertion checker and with the model checks off, because both expect the default engine's internal `picked_valid` and its 4-cycle latency.
 - **Owner:** SW.
 
 ### 14. UI keeps its own copy of the alpha engine

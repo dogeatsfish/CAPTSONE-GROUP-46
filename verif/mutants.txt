@@ -1310,3 +1310,223 @@ file: rtl/portfolio_state/portfolio_state.sv
 find: assets[p_asset[4]].net_position <= p4_pos - signed'(p_quantity[4]);
 replace: assets[p_asset[4]].net_position <= p4_pos;
 caught by: integration_crv S2 position after fill 2
+
+# alpha_engine, a several-asset strobe is decided for the highest asset, not the lowest
+name: ae_crv_pick_highest
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: for (int asset = NUM_ASSETS - 1; asset >= 0; asset--) begin
+replace: for (int asset = 0; asset < NUM_ASSETS; asset++) begin
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, after a several-asset strobe
+
+# alpha_engine, a busy book of any asset masks every strobe
+name: ae_crv_busy_any
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: if (tob_updated[asset] && !book_busy[asset]) begin
+replace: if (tob_updated[asset] && book_busy == '0) begin
+caught by: alpha_engine_crv M2 dut_ema predicted order missing, a strobe while another asset's book is busy
+
+# alpha_engine, a buy with negative cash is allowed
+name: ae_crv_cash_nonzero
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s2_has_cash    <= (s1_cash > 0);
+replace: s2_has_cash    <= (s1_cash != 0);
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, a buy with negative cash
+
+# alpha_engine, a short position leans the EMA signal like a huge long one
+name: ae_crv_inventory_unsigned
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: logic signed [31:0]       s0_inventory;
+replace: logic [31:0]              s0_inventory;
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, a sell from a short position
+
+# alpha_engine, a buy fires at exactly -THRESHOLD
+name: ae_crv_buy_thr
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: (strategy_signal < -THR)
+replace: (strategy_signal <= -THR)
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, a signal of exactly -THRESHOLD
+
+# alpha_engine, a pairs buy caused by PAIR_B takes the ask quantity of PAIR_B
+name: ae_crv_pairs_ask_qty
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s0_ask_qty       <= tob_ask_qty[order_asset];
+replace: s0_ask_qty       <= tob_ask_qty[picked_asset];
+caught by: alpha_engine_crv M2 dut_pairs predicted order missing, a pairs buy triggered by PAIR_B
+
+# alpha_engine, a sell goes out with no bid quantity
+name: ae_crv_bid_qty_ignored
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s2_bid_has_qty <= (s1_bid_qty != '0);
+replace: s2_bid_has_qty <= 1'b1;
+caught by: alpha_engine_crv K3 dut_ema order of quantity 0
+
+# alpha_engine, the order strobe stays high after a buy
+name: ae_crv_valid_held
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: m_axis_order_tvalid <= 1'b0;  // a one-cycle strobe
+replace: m_axis_order_tvalid <= m_axis_order_tvalid && m_axis_order_tuser;  // a one-cycle strobe
+caught by: alpha_engine_crv K1 dut_pairs tvalid high two cycles in a row
+
+# a mid-run reset leaves the pairs average primed
+name: rv_ae_spread_primed_no_reset
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: spread_primed       <= 1'b0;
+replace: // spread_primed left out of the reset
+caught by: alpha_engine_crv M2 dut_pairs order the model did not predict, the first leg pick after a mid-run reset (cp_reprime)
+
+# the mid is formed with a logical shift of a signed difference, wrong when the ask is below the bid
+name: rv_ae_mid_logical_shift
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: assign mid       = signed'(price_sum >> 1);
+replace: assign mid       = s0_mid_bid + ((s0_mid_ask - s0_mid_bid) >> 1);
+caught by: alpha_engine_crv M1 dut_ema order, a pick with the ask below the bid (x_shape_priming, x_shape_leg)
+
+# the inventory lean uses only the low 16 bits of the position
+name: rv_ae_inventory_16bit
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: + (s0_inventory >>> SKEW_SHIFT);
+replace: + (signed'(s0_inventory[15:0]) >>> SKEW_SHIFT);
+caught by: alpha_engine_crv M1 dut_ema order, a position past 16 bits signed (cp_wide_position)
+
+# the order quantity logic is 16 bits wide
+name: rv_ae_qty_16bit
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: automatic logic [QTY_W-1:0] available, qty;
+replace: automatic logic [15:0]       available, qty;
+caught by: alpha_engine_crv M1 order quantity, a side quantity past 16 bits with a low half below LOT_SIZE (cp_wide_qty)
+
+# the delta that moves the EMA average is 16 bits wide
+name: rv_ae_ema_delta_16bit
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: logic signed [WORK_W-1:0] s1_ema_delta;
+replace: logic signed [15:0]        s1_ema_delta;
+caught by: alpha_engine_crv M2 dut_ema predicted order missing, decisions after a mid past 16 bits signed from its average (cp_wide_move)
+
+# risk gateway, an order of exactly MAX_ORDER_VAL is dropped
+name: rg_crv_value_at_cap
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: > MAX_ORDER_VAL_W'(MAX_ORDER_VAL)
+replace: >= MAX_ORDER_VAL_W'(MAX_ORDER_VAL)
+caught by: risk_gateway_crv C1 output cycles that differ (D1 orders at the value cap)
+
+# risk gateway, an order pushed in the first open cycle after a bad frame is dropped as late
+name: rg_crv_late_open
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: push_ok & ~frame_open & last_bad
+replace: push_ok & last_bad
+caught by: risk_gateway_crv C1 output cycles that differ (D3 push in the first open cycle after a bad verdict)
+
+# risk gateway, frame_open no longer clears last_bad, so a push in the next good verdict cycle is dropped
+name: rg_crv_open_keeps_late
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: end else if (frame_open) begin
+replace: end else if (1'b0) begin
+caught by: risk_gateway_crv C1 output cycles that differ (D3 push in a good verdict cycle after a bad frame)
+
+# risk gateway, the rate check does not see a check refund of the same cycle
+name: rg_crv_refund_unseen
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: assign bucket_empty  = (token_bucket == '0) & (tokens_fast == '0);
+replace: assign bucket_empty  = (token_bucket == '0) & ~refill_pulse;
+caught by: risk_gateway_crv C1 output cycles that differ (D2 order that takes the refund of its cycle)
+
+# risk gateway, the kill clears the output register in the cycle it is pressed, one edge early
+name: rg_crv_kill_early
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (~rst_n || kill_switch_violation) begin\n      m_axis_tx_tvalid <= 1'b0;
+replace: if (~rst_n || kill_switch_violation || hw_kill_switch) begin\n      m_axis_tx_tvalid <= 1'b0;
+caught by: risk_gateway_crv C1 output cycles that differ (D6 order taken in the first latched cycle)
+
+# risk gateway, a full queue keeps an order when its head leaves in the same cycle
+name: rg_crv_full_at_pop
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: assign queue_full     = (wr_ptr[2:0] == rd_ptr[2:0]) & (wr_ptr[3] != rd_ptr[3]);
+replace: assign queue_full     = (wr_ptr[2:0] == rd_ptr[2:0]) & (wr_ptr[3] != rd_ptr[3]) & ~((rd_ptr != confirmed_ptr) & (~m_axis_tx_tvalid | m_axis_tx_tready));
+caught by: risk_gateway_crv C1 output cycles that differ (D4 order that meets a full queue as tready rises, kept by the mutant)
+
+# risk gateway, the blacklist entries past BLACKLIST_N are compared too
+name: rg_crv_unused_entries
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (entry < BLACKLIST_COUNT) begin : g_active
+replace: if (entry < 8) begin : g_active
+caught by: risk_gateway_crv C1 output cycles that differ (orders with the ticker of an entry not in use)
+
+# risk gateway, a refill and a check refund in the same cycle add one token
+name: rg_crv_two_adds
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: assign tokens_fast   = 2'(refill_pulse) + 2'(refund_pulse);
+replace: assign tokens_fast   = 2'(refill_pulse | refund_pulse);
+caught by: risk_gateway_crv C1 output cycles that differ (D2 second order after a refill and a refund)
+
+# risk gateway, a check refund no longer needs a valid order at stage [3]
+name: rv_rg_refund_ungated
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: = tvalid[3] & non_rate_limit_violation
+replace: = non_rate_limit_violation
+caught by: risk_gateway_crv C1 output cycles that differ (D2 order after a listed order held on the bus)
+
+# risk gateway, the max quantity check reads only the low 16 bits of quantity
+name: rv_rg_qty_low16
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: trade_in.quantity > MAX_QTY
+replace: trade_in.quantity[15:0] > MAX_QTY
+caught by: risk_gateway_crv C1 output cycles that differ (D1 quantity over the cap with its low half 0)
+
+# risk gateway, the product is cut to 32 bits
+name: rv_rg_product_32
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: product_m  <= price_q * quantity_q;
+replace: product_m  <= {32'd0, price_q * quantity_q};
+caught by: risk_gateway_crv C1 output cycles that differ (D1 order over the value cap in the high word alone)
+
+# risk gateway, the value check skips the bit just above the cap's width
+name: rv_rg_value_bit20
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: (|product_q[63:MAX_ORDER_VAL_W])
+replace: (|product_q[63:MAX_ORDER_VAL_W+1])
+caught by: risk_gateway_crv C1 output cycles that differ (D1 order over the value cap in bit 20 alone)
+
+# risk gateway, a kill pressed during reset wins over the reset
+name: rv_rg_kill_in_reset
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (~rst_n) begin\n      kill_switch_violation <= 0;
+replace: if (~rst_n && ~hw_kill_switch) begin\n      kill_switch_violation <= 0;
+caught by: risk_gateway_crv C1 output cycles that differ (D6 order after a kill pressed only while rst_n is low)
+
+# risk gateway, frame_open clears last_bad one cycle late
+name: rv_rg_late_clear_slip
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: logic        last_bad;
+replace: logic        frame_open_q;\n  logic        last_bad;
+find: end else if (frame_open) begin
+replace: end else if (frame_open_q) begin
+find: always_ff @(posedge core_clk) begin: Corrupt_Drop_Counter
+replace: always_ff @(posedge core_clk) begin\n    frame_open_q <= rst_n & frame_open;\n  end\n\n  always_ff @(posedge core_clk) begin: Corrupt_Drop_Counter
+caught by: risk_gateway_crv C1 output cycles that differ (D3 push in the good verdict cycle of a one-cycle frame after a bad one)

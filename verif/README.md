@@ -11,9 +11,9 @@ Use `python3` where `python` is not found.
 ## Usage
 
 ```bash
-python verif/run_tb.py --sim verilator              # all 15 benches, about 1 min (3 the first time)
+python verif/run_tb.py --sim verilator              # all 17 benches, about 2 min (9 the first time), estimate
 python verif/run_tb.py --sim verilator parser       # one bench
-python verif/run_tb.py                              # all 15 on xsim, about 10 min
+python verif/run_tb.py                              # all 17 on xsim, about 10 min
 python verif/run_tb.py --list                       # bench names
 python verif/run_tb.py parser -v                    # also print the simulator output
 python verif/run_tb.py parser --gui                 # xsim: open the waveform viewer
@@ -38,18 +38,18 @@ A bench passes when its last line is `N checks, 0 failures` and its log has no `
 
 Logs are in `verif/build/logs/<simulator>/`. Everything generated goes to `verif/build/`, which is gitignored.
 
-GitHub runs the Verilator suite on every pull request that touches `rtl/` or `verif/` (`.github/workflows/hardware-ci.yml`). It runs the benches with full [coverage](#coverage) and fails if any point is unhit. It also runs the random benches on 3 new [seeds](#random-benches-and-seeds) and checks that `mutants.txt` still matches the RTL.
+GitHub runs the Verilator suite on every pull request that touches `rtl/` or `verif/` (`.github/workflows/hardware-ci.yml`). It runs the benches with full [coverage](#coverage) and fails if any point is unhit. It also runs the random benches on 16 new [seeds](#random-benches-and-seeds) and checks that `mutants.txt` still matches the RTL. A nightly run (`hardware-nightly.yml`) tries 100 new seeds with longer runs, then runs every mutant.
 
 ### Before a push
 
 Day to day, run only the Verilator suite. Once before a push, run these four.
 
-| Step | Command                                                                    | Time                  |
-| ---- | -------------------------------------------------------------------------- | --------------------- |
-| 1    | `python verif/run_tb.py` (xsim)                                            | about 10 min          |
-| 2    | `python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle` | 1 min, 3 to 4 cold    |
-| 3    | `python verif/run_tb.py --sim verilator --random-seeds 20`                 | about 5 min, estimate |
-| 4    | `python verif/mutate.py`                                                   | 3 min cached, 11 cold |
+| Step | Command                                                                    | Time                                  |
+| ---- | -------------------------------------------------------------------------- | ------------------------------------- |
+| 1    | `python verif/run_tb.py` (xsim)                                            | about 10 min                          |
+| 2    | `python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle` | 1 min, 3 to 4 cold                    |
+| 3    | `python verif/run_tb.py --sim verilator --random-seeds 20`                 | about 5 min, estimate                 |
+| 4    | `python verif/mutate.py`                                                   | about 4 min cached, 13 cold, estimate |
 
 If the push changes `rtl/` or `vivado/constraints/`, also run these two ([`vivado/README.md`](../vivado/README.md), sections 2 and 4). Simulation cannot see a timing miss.
 
@@ -69,7 +69,7 @@ If it changes the chip's decision path, also run `python verif/tools/board_mirro
 | Rebuilds   | everything, every run                                 | only what changed                       |
 | Runs       | on Windows directly                                   | in WSL. The script re-runs itself there |
 
-The directed benches give the same check counts on both. The two random benches draw different numbers on each simulator, so their counts differ.
+The directed benches give the same check counts on both. The random benches draw different numbers on each simulator, so their counts differ.
 
 Verilator differs from xsim in two ways.
 
@@ -106,24 +106,26 @@ verif/
 
 ## The benches
 
-This table lists the 15 benches with their xsim times on a 4-core laptop.
+This table lists the 17 benches with their xsim times on a 4-core laptop.
 
-| Bench              | What it checks                                                                                                     | Time       |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------ | ---------- |
-| `clk_rst_gen`      | reset debounce and sequencing, PHY reset, MMCM lock loss, link-flap watchdog (real ms timers)                      | 48 s       |
-| `cdc_fifo`         | Gray-pointer FIFO, full and empty corners                                                                          | 15 s       |
-| `rx_mac`, `tx_mac` | RGMII in and out, preamble, header, FCS, CRC errors, EtherType filter, runts, underrun                             | 17 s, 13 s |
-| `parser`           | ITCH decode, order table, UDP checksum, packet filter, latency                                                     | 16 s       |
-| `order_book`       | directed book updates, top-of-book strobes, depth corners                                                          | 17 s       |
-| `order_book_crv`   | random book traffic against an independent reference book                                                          | 18 s       |
-| `alpha_engine`     | strategy decisions                                                                                                 | 17 s       |
-| `portfolio_state`  | cash, positions, cost basis, profit                                                                                | 13 s       |
-| `risk_gateway`     | all five checks, order queue, frame verdicts, blacklist, token refunds                                             | 29 s       |
-| `tx_gen`           | OUCH bytes, IPv4/UDP wrapping                                                                                      | 14 s       |
-| `integration`      | whole chip with hand-built packets: bad and good frames, counters and LEDs, latency (T11 prints the `[LAT]` table) | 22 s       |
-| `replay`           | whole chip, 400 events of the SW's market data against a Python model                                              | 23 s       |
-| `integration_crv`  | whole chip, random traffic and error frames, every output frame decoded, coverage of the chip's decisions          | 38 s       |
-| `board_mirror`     | whole chip as built, fed exactly what the SW sends, decoded with the SW's own code against a golden file           | 6 min      |
+| Bench              | What it checks                                                                                                     | Time         |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------ | ------------ |
+| `clk_rst_gen`      | reset debounce and sequencing, PHY reset, MMCM lock loss, link-flap watchdog (real ms timers)                      | 48 s         |
+| `cdc_fifo`         | Gray-pointer FIFO, full and empty corners                                                                          | 15 s         |
+| `rx_mac`, `tx_mac` | RGMII in and out, preamble, header, FCS, CRC errors, EtherType filter, runts, underrun                             | 17 s, 13 s   |
+| `parser`           | ITCH decode, order table, UDP checksum, packet filter, latency                                                     | 16 s         |
+| `order_book`       | directed book updates, top-of-book strobes, depth corners                                                          | 17 s         |
+| `order_book_crv`   | random book traffic against an independent reference book                                                          | 18 s         |
+| `alpha_engine`     | strategy decisions                                                                                                 | 17 s         |
+| `alpha_engine_crv` | both strategies on random quotes, positions and cash against an independent model, resets in mid-run               | not measured |
+| `portfolio_state`  | cash, positions, cost basis, profit                                                                                | 13 s         |
+| `risk_gateway`     | all five checks, order queue, frame verdicts, blacklist, token refunds                                             | 29 s         |
+| `risk_gateway_crv` | random orders, frame verdicts, back-pressure and kill presses against a cycle-exact model                          | not measured |
+| `tx_gen`           | OUCH bytes, IPv4/UDP wrapping                                                                                      | 14 s         |
+| `integration`      | whole chip with hand-built packets: bad and good frames, counters and LEDs, latency (T11 prints the `[LAT]` table) | 22 s         |
+| `replay`           | whole chip, 400 events of the SW's market data against a Python model                                              | 23 s         |
+| `integration_crv`  | whole chip, random traffic and error frames, every output frame decoded, coverage of the chip's decisions          | 38 s         |
+| `board_mirror`     | whole chip as built, fed exactly what the SW sends, decoded with the SW's own code against a golden file           | 6 min        |
 
 The chip-level benches except `board_mirror` set `SIM_FAST_TIMERS`, which shrinks the millisecond reset timers to microseconds.
 
@@ -139,9 +141,11 @@ python verif/run_tb.py --synth integration board_mirror
 
 ## Random benches and seeds
 
-`order_book_crv` and `integration_crv` are constrained-random (CRV) benches. They draw random stimulus within rules and check the chip against a reference model. Both use `randomize()` and covergroups, and they fail if a required bin is empty. They build the rare bins on purpose at the end, so coverage does not depend on the seed. The reference book is written separately from the RTL, so an RTL bug can't be copied into it.
+Four benches are constrained-random (CRV): `order_book_crv`, `alpha_engine_crv`, `risk_gateway_crv` and `integration_crv`. They draw random stimulus within rules and check the chip against a reference model. All four use `randomize()` and covergroups, and they fail if a required bin is empty. They build the rare bins on purpose at the end, so coverage does not depend on the seed. Each reference model is written separately from the RTL, so an RTL bug can't be copied into it.
 
-In `integration_crv`, three more covergroups record what the chip decided. They cover the strategy's buy, sell or no trade with the inventory it had, every gateway result, and each fill that takes a position through zero. Random traffic misses some of these bins. Phase S walks one asset's position through every sign change and sends orders over the value cap. Phase D fills the order queue, forces the token bucket empty, then presses and releases the kill switch. Max quantity and blacklist rejects can't happen in the built chip, so `risk_gateway` covers them, and check C7 makes sure they never occur here.
+`alpha_engine_crv` runs both strategies on the same random quotes, positions and cash, and checks every order cycle for cycle against its model. It also sends empty and crossed book sides, values too wide for 16 bits, and resets in the middle of a run. `risk_gateway_crv` steps a model of the gateway every cycle, so each order must leave in the predicted cycle. Between orders it holds the last order on the bus, as the alpha engine does, and it presses the kill switch during resets.
+
+In `integration_crv`, three more covergroups record what the chip decided. They cover the strategy's buy, sell or no trade with the inventory it had, every gateway result, and each fill that takes a position through zero. Random traffic misses some of these bins. Phase S walks one asset's position through every sign change and sends orders over the value cap. Phase D fills the order queue, forces the token bucket empty, then presses and releases the kill switch. Max quantity and blacklist rejects can't happen in the built chip, so `risk_gateway` and `risk_gateway_crv` cover them, and check C7 makes sure they never occur here.
 
 A seed is the number that fixes a random run. Random benches print their seed first. Use it to rerun one case, sweep a range of seeds, or try new ones.
 
@@ -151,7 +155,7 @@ python verif/run_tb.py --sim verilator --seeds 1 100     # sweep, doesn't stop a
 python verif/run_tb.py --sim verilator --random-seeds 3  # 3 new seeds for each random bench
 ```
 
-`--random-seeds` draws new seeds on every run and prints them before it starts. For each failure it prints the command that replays it. CI runs 3 after the Verilator suite, and you run 20 [before a push](#before-a-push), so each run tries seeds that no run has tried before.
+`--random-seeds` draws new seeds on every run and prints them before it starts. For each failure it prints the command that replays it. CI runs 16 after the Verilator suite, and you run 20 [before a push](#before-a-push), so each run tries seeds that no run has tried before.
 
 A seed gives a different stream on each simulator. Reproduce a failure on the simulator that found it. On xsim, `--seeds` and `--random-seeds` also merge coverage and list any bin no seed reached.
 
@@ -159,6 +163,8 @@ This table lists the plusargs each bench reads, with the defaults.
 
 | Bench                    | Plusargs (default)                                                                                                                                                    |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `alpha_engine_crv`       | `+SEED`, `+NUPD` (3000 top-of-book updates)                                                                                                                           |
+| `risk_gateway_crv`       | `+SEED`, `+NORD` (3000 orders)                                                                                                                                        |
 | `order_book_crv`         | `+SEED`, `+NTXN` (2000 transactions)                                                                                                                                  |
 | `integration_crv`        | `+SEED`, `+NPKT_A` (80), `+NPKT_B` (20), `+NPKT_C` (30) packets per phase, `+ERR_PCT` (20) % error frames, `+REPLACE_PCT` (10), `+STALE_REFS` (1), `+SHARED_PCT` (20) |
 | `replay`, `board_mirror` | stimulus and golden file paths (set by the script)                                                                                                                    |
@@ -185,7 +191,7 @@ default: state <= IDLE;
 
 ## Mutation testing
 
-A mutant is the RTL with one line broken on purpose. A good bench fails on it. `verif/mutants.txt` lists 164 mutants and the benches that should catch each. `verif/mutate.py` applies each mutant to a copy (never to `rtl/`) and runs those benches on Verilator.
+A mutant is the RTL with one line broken on purpose. A good bench fails on it. `verif/mutants.txt` lists 191 mutants and the benches that should catch each. `verif/mutate.py` applies each mutant to a copy (never to `rtl/`) and runs those benches on Verilator.
 
 ```bash
 python verif/mutate.py                          # all of them
@@ -203,7 +209,7 @@ This table lists the results a mutant can get.
 | `EQUIVALENT`                | survived, with a reason in the list why it can't change behaviour |
 | `BROKEN`, `STALE`           | didn't build, or its `find` text no longer matches                |
 
-The score is caught / (mutants − broken − equivalent). Today 161 are caught and 3 are equivalent, so the score is 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it.
+The score is caught / (mutants − broken − equivalent). Today 188 are caught and 3 are equivalent, so the score is 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it.
 
 ## Assertions (SVA)
 
@@ -315,11 +321,11 @@ This table lists what proves each requirement of the design report. FS numbers a
 | FS-4  | data integrity error on the last cycle | `rx_mac` T2, T5, T6. `integration` T9 to T9d. `integration_crv` B1 to B4                                                                            |
 | FS-5  | timestamps of 5 ns or better           | core clock tick 4.44 ns. `integration` T5, `lat_tracker`                                                                                            |
 | FS-6  | 5 assets, zero-wait access             | `order_book` T8 and T9, `order_book_crv`                                                                                                            |
-| FS-7  | two strategies, 4 cycles               | `alpha_engine` A and B (EMA and pairs), A6 to A8. SVA `alpha_engine_core`                                                                           |
+| FS-7  | two strategies, 4 cycles               | `alpha_engine` A and B (EMA and pairs), A6 to A8, `alpha_engine_crv`. SVA `alpha_engine_core`                                                       |
 | FS-8  | sandbox interface                      | the `alpha_engine_core` port list is fixed. Checking a user's engine against it is not built (TODO "Compile API is synthesis-only")                 |
 | FS-9  | reconfigure the sandbox live           | not built (TODO "Compile API is synthesis-only")                                                                                                    |
 | FS-10 | host control, execution freeze         | kill switch: `integration` T10, `risk_gateway` T7, `integration_crv` D1 and D2. Host control not built (TODO "PCIe register file and OUCH ingress") |
-| FS-11 | risk limits and bad-data suppression   | `risk_gateway` T1 to T11, `integration` T9, `integration_crv` S10 and B1 to B4                                                                      |
+| FS-11 | risk limits and bad-data suppression   | `risk_gateway` T1 to T11, `risk_gateway_crv`, `integration` T9, `integration_crv` S10 and B1 to B4                                                  |
 | FS-12 | latency in every order                 | `integration` T5 and T11, `lat_tracker` in `replay`, `integration_crv`, `board_mirror`                                                              |
 | FS-13 | order in a standard protocol           | `tx_gen`, `integration` T3 and T4, `board_mirror` (the SW's decoder)                                                                                |
 | FS-14 | market event simulator                 | SW                                                                                                                                                  |

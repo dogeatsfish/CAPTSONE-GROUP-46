@@ -1,0 +1,90 @@
+name: Hardware nightly
+
+# Long random runs and the full mutation run on Verilator. Scheduled runs happen on the default branch only.
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+env:
+  VERILATOR_VERSION: "5.054"
+
+jobs:
+  nightly:
+    name: Long random runs and mutants (Verilator)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      # apt has Verilator 5.020, too old for the RTL. Build the pinned version
+      # once and keep it in the cache.
+      - name: Restore Verilator
+        id: verilator-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/verilator-${{ env.VERILATOR_VERSION }}
+          key: verilator-${{ env.VERILATOR_VERSION }}-ubuntu-24.04
+
+      - name: Build Verilator
+        if: steps.verilator-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git make autoconf g++ flex bison help2man perl python3 libfl2 libfl-dev zlib1g-dev
+          git clone --depth 1 --branch v$VERILATOR_VERSION https://github.com/verilator/verilator ~/verilator-src
+          cd ~/verilator-src
+          autoconf
+          ./configure --prefix=$HOME/verilator-$VERILATOR_VERSION
+          make -j"$(nproc)"
+          make install
+
+      # Fast solver for randomize(). run_tb.py finds it in ~/z3venv/bin.
+      - name: Install dv-solve
+        run: |
+          python3 -m venv ~/z3venv
+          ~/z3venv/bin/pip install dv-solve
+
+      - name: Install ccache
+        run: sudo apt-get install -y ccache || (sudo apt-get update && sudo apt-get install -y ccache)
+
+      # The key has its own prefix, so the mutant builds never fill the cache that pull requests restore.
+      - name: Restore the compile cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: nightly-ccache-${{ github.sha }}
+          restore-keys: |
+            nightly-ccache-
+            ccache-
+
+      # Each bench reads only its own length plusargs and ignores the others.
+      - name: Run the random benches on 100 random seeds with long runs
+        env:
+          OBJCACHE: ccache
+          CCACHE_MAXSIZE: 1G
+        timeout-minutes: 70
+        run: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 +NTXN=20000 +NPKT_A=240 +NPKT_B=60 +NPKT_C=90 +NUPD=12000 +NORD=12000
+
+      # Runs even when the random runs failed.
+      - name: Run every mutant
+        if: ${{ !cancelled() }}
+        timeout-minutes: 70
+        env:
+          OBJCACHE: ccache
+          CCACHE_MAXSIZE: 1G
+        run: python3 verif/mutate.py -j 4
+
+      - name: Show the compile cache hit rate
+        if: always()
+        run: ccache --show-stats
+
+      # A step that hits its time limit counts as failed, so its logs are kept too.
+      - name: Keep the logs of a failed run
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-logs
+          path: |
+            verif/build/crv/verilator/*/*.log
+            verif/build/mutants/report.txt
+            verif/build/mutants/*/*.log

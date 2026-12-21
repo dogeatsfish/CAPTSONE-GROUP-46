@@ -1,7 +1,7 @@
 name: Hardware CI
 
 # Runs every testbench on Verilator with full coverage, then the random benches on
-# 3 new seeds (verif/run_tb.py). xsim stays a manual run before a push, because it
+# 16 new seeds (verif/run_tb.py). xsim stays a manual run before a push, because it
 # needs a Vivado install.
 on:
   pull_request:
@@ -98,11 +98,11 @@ jobs:
         run: python3 verif/run_tb.py --sim verilator board_mirror
 
       # The seeds are printed in the log, a failing one replays with +SEED.
-      - name: Run the random benches on 3 random seeds
+      - name: Run the random benches on 16 random seeds
         env:
           OBJCACHE: ccache
           CCACHE_MAXSIZE: 1G
-        run: python3 verif/run_tb.py --sim verilator --random-seeds 3
+        run: python3 verif/run_tb.py --sim verilator --random-seeds 16 -j 4
 
       # An RTL edit can leave a mutant's find text stale. This finds it without simulating.
       - name: Check the mutant list

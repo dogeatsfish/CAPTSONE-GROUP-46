@@ -27,7 +27,9 @@ declare -A BENCH_TOP=(
   [order_book]="order_book_array_tb"
   [order_book_crv]="order_book_crv_tb"
   [alpha_engine]="alpha_engine_core_tb"
+  [alpha_engine_crv]="alpha_engine_crv_tb"
   [risk_gateway]="tb_pre_trade_risk_gateway"
+  [risk_gateway_crv]="risk_gateway_crv_tb"
   [portfolio_state]="portfolio_state_tb"
   [tx_gen]="outbound_tx_generator_tb"
   [integration]="commontrader_top_tb"
@@ -47,7 +49,9 @@ BENCH_ORDER=(
   order_book
   order_book_crv
   alpha_engine
+  alpha_engine_crv
   risk_gateway
+  risk_gateway_crv
   portfolio_state
   tx_gen
   integration
@@ -62,4 +66,4 @@ BENCH_SLOW=(
 )
 
 # Constrained-random benches: the seed sweep (run_tb.py --seeds) runs these.
-BENCH_CRV=( order_book_crv integration_crv )
+BENCH_CRV=( order_book_crv alpha_engine_crv risk_gateway_crv integration_crv )
