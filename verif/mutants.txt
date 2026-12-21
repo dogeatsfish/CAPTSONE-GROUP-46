@@ -1479,7 +1479,7 @@ find: logic                     spread_primed;
 replace: logic                     spread_primed;\n  logic signed [WORK_W-1:0] spread_avg_late;\n  always_ff @(posedge core_clk) begin\n    spread_avg_late <= spread_avg;\n  end
 find: s0_spread_avg    <= spread_avg;
 replace: s0_spread_avg    <= spread_avg_late;
-caught by: alpha_engine_crv M1 or M2 dut_pairs, a leg pick MIN_GAP_CYCLES after a leg pick (cp_min_legs)
+caught by: alpha_engine_crv M2 dut_pairs predicted order missing, the buy of send_spread_min_gap, a PAIR_B pick MIN_GAP_CYCLES after a PAIR_A pick
 
 # alpha_engine, S0 reads the EMA average two cycles late, stale for a pick 4 cycles after a pick of the same asset
 name: ae_crv_ema_avg_two_late

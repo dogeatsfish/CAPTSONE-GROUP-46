@@ -2070,6 +2070,64 @@ module alpha_engine_crv_tb
              missing, filled);
   endtask
 
+  // A leg pick MIN_GAP_CYCLES after a leg pick, on every seed. A PAIR_A pick at THRESHOLD orders
+  // nothing and moves the pairs average. A PAIR_B pick then buys PAIR_A one past THRESHOLD, which
+  // the average from before the PAIR_A pick would leave short of it, so M2 sees a stale average.
+  task automatic send_spread_min_gap();
+    longint      mid;
+    bit          in_range;
+    int          tries;
+    int          gap;
+    int unsigned predicted_before;  // dut_pairs orders the model predicted before the two picks
+
+    // PAIR_B quotes its level, which primes the average if it is not yet
+    level[PAIR_A] = TOPUP_LEVEL;
+    level[PAIR_B] = TOPUP_LEVEL;
+    send_level_quote(PAIR_B, BOOK_GAP_CYCLES);
+
+    // Level quotes of PAIR_A pull the average in until the PAIR_A mid fits the price range
+    mid      = pairs_mid(SIGNAL_THRESHOLD, PAIR_A);
+    in_range = (mid >= longint'(LEVEL_MIN)) && (mid <= longint'(LEVEL_MAX));
+    tries    = 0;
+    while (!in_range && tries < MAX_TOPUP_TRIES) begin
+      send_level_quote(PAIR_A, BOOK_GAP_CYCLES);
+      mid      = pairs_mid(SIGNAL_THRESHOLD, PAIR_A);
+      in_range = (mid >= longint'(LEVEL_MIN)) && (mid <= longint'(LEVEL_MAX));
+      tries++;
+    end
+    if (!in_range) begin
+      $fatal(1, "send_spread_min_gap: the pairs average did not come into range");
+    end
+
+    // The PAIR_A pick, after every cooldown of PAIR_A, with quantity on both sides
+    predicted_before       = n_predicted[ENGINE_PAIRS];
+    gap                    = past_cooldown(PAIR_A, BOOK_GAP_CYCLES);
+    next_bid_price[PAIR_A] = PRICE_W'(mid);
+    next_ask_price[PAIR_A] = PRICE_W'(mid + 1);
+    next_bid_qty[PAIR_A]   = QTY_W'(TOPUP_QTY);
+    next_ask_qty[PAIR_A]   = QTY_W'(TOPUP_QTY);
+    next_timestamp[PAIR_A] = TIMESTAMP_W'(cycle);
+    send_update(NUM_ASSETS'(1) << PAIR_A, gap, BUSY_NONE, 0, 0, 0, 1'b0, 0);
+
+    // The PAIR_B pick MIN_GAP_CYCLES later, with cash for the buy
+    mid                           = pairs_mid(-SIGNAL_THRESHOLD - 1, PAIR_B);
+    next_bid_price[PAIR_B]        = PRICE_W'(mid);
+    next_ask_price[PAIR_B]        = PRICE_W'(mid + 1);
+    next_bid_qty[PAIR_B]          = QTY_W'(TOPUP_QTY);
+    next_ask_qty[PAIR_B]          = QTY_W'(TOPUP_QTY);
+    next_timestamp[PAIR_B]        = TIMESTAMP_W'(cycle);
+    next_portfolio                = portfolio;
+    next_portfolio.available_cash = TOPUP_CASH;
+    send_update(NUM_ASSETS'(1) << PAIR_B, MIN_GAP_CYCLES, BUSY_NONE, 0, 0, 0, 1'b1,
+                MIN_GAP_CYCLES);
+
+    // The model must predict the one buy, or the sequence tests nothing
+    if (n_predicted[ENGINE_PAIRS] != predicted_before + 1) begin
+      $fatal(1, "send_spread_min_gap: the model predicted %0d dut_pairs orders, not 1",
+             n_predicted[ENGINE_PAIRS] - predicted_before);
+    end
+  endtask
+
   // C1. One check per coverpoint and cross, passing at 100%
   task automatic cov_line(input string name, input real pct);
     check($sformatf("C1 coverage %-20s", name), pct >= 100.0, $sformatf("%5.1f%%", pct));
@@ -2194,11 +2252,13 @@ module alpha_engine_crv_tb
     repeat (RESET_CYCLES) @(negedge core_clk);
     core_rst_n = 1'b1;
 
-    // Random updates, the top-up, then idle cycles so the last orders are checked
+    // Random updates, the top-up, the stale average sequence, then idle cycles so the last
+    // orders are checked
     for (int unsigned update_count = 0; update_count < NUPD; update_count++) begin
       random_update();
     end
     topup();
+    send_spread_min_gap();
     for (int unsigned idle = 0; idle < DRAIN_CYCLES; idle++) begin
       run_cycle('0, 1'b0);
     end

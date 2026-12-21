@@ -523,7 +523,7 @@ def run_all(mutants, args):
             live[kind] = live.get(kind, 0) + 1
             print("  [%*d/%d]%s" % (nw, live["done"], len(mutants), line.rstrip()))
             sys.stdout.flush()
-        return res, line.rstrip()
+        return res, line.rstrip(), m, detail
 
     def progress():
         with _lock:
@@ -548,7 +548,7 @@ def run_all(mutants, args):
     finally:
         ex.shutdown(wait=True)
     counts = {}
-    for res, _ in results:
+    for res, _, _, _ in results:
         key = res.split(" ")[0]
         counts[key] = counts.get(key, 0) + 1
     caught = counts.get("CAUGHT", 0) + counts.get("TIMEOUT", 0)
@@ -561,10 +561,34 @@ def run_all(mutants, args):
         summary += "  (%d of the caught are timeouts)" % counts["TIMEOUT"]
     summary += "\nscore C/(N-B-E) = " + score
     print(summary)
+    report_problems(results, summary)
     with open(os.path.join(args.out, "report.txt"), "w", encoding="utf-8") as f:
-        f.write("\n".join(line for _, line in results) + "\n" + summary + "\n")
+        f.write("\n".join(line for _, line, _, _ in results) + "\n" + summary + "\n")
     bad = counts.get("SURVIVED", 0) + b + counts.get("STALE", 0)
     return 1 if bad else 0
+
+
+def report_problems(results, summary):
+    """List every mutant that survived, broke or went stale, and show them on the GitHub run page."""
+    rt = run_tb()
+    bad = [(res, m, detail) for res, _, m, detail in results
+           if res.split(" ")[0] in ("SURVIVED", "BROKEN", "STALE")]
+    rows = ["**Mutants:** " + summary.replace("\n", ", "), ""]
+    if bad:
+        print("\nneeds a look:")
+        rows += ["| Mutant | Result | Bench | Expected to be caught by | Detail |",
+                 "| --- | --- | --- | --- | --- |"]
+    for res, m, detail in bad:
+        print("  %s  %s  (%s) expected: %s%s" % (m.name, res, " ".join(m.benches),
+                                                m.caught_by or "not written down", "  " + detail if detail else ""))
+        rows.append("| %s | %s | %s | %s | %s |" % (m.name, res, " ".join(m.benches),
+                                                   rt.md_cell(m.caught_by), rt.md_cell(detail)))
+    sys.stdout.flush()
+    rt.gh_summary(rows)
+    for res, m, detail in bad[:rt.GH_NOTES_MAX]:
+        rt.gh_error("mutant %s %s" % (m.name, res.split(" ")[0]),
+                    "%s. Expected to be caught by %s. Replay: python verif/mutate.py %s"
+                    % (" ".join(m.benches), m.caught_by or "(not written down)", m.name))
 
 
 def fmt_secs(secs):

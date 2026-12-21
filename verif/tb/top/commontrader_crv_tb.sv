@@ -1466,6 +1466,13 @@ module commontrader_crv_tb
   localparam int RARE_PACKETS = int'(RARE_ASK_SIDE) + 1;          // packets of rare_packet_e
   localparam int ERROR_TYPES  = int'(E_PROTO) - int'(E_FCS) + 1;  // error types of a frame
 
+  // Fresh references the rare packets take. The two every-asset packets and the fill take one
+  // per order, the other packets RARE_MORE_REFS in all.
+  localparam int RARE_MORE_REFS = 9;   // four in RARE_FULL, one in RARE_DRAIN, two each in the rest
+  localparam int REF_MARGIN     = 8;   // spare references
+  localparam int RARE_REFS      = 2 * NUM_ASSETS + NUM_LEVELS + RARE_MORE_REFS + REF_MARGIN;
+  localparam int FREE_BATCH     = 16;  // Deletes per freeing packet, as many as phase B sends
+
   // One message of the rare packet under construction
   typedef struct {
     itch_e              t;
@@ -1617,7 +1624,28 @@ module commontrader_crv_tb
     int                 ask_refs [2];                // the two orders of the ask side
     int                 steps;                       // levels emptied so far
     logic [PRICE_W-1:0] best_price;                  // best level of the book being emptied
+    int                 target_refs [$];             // live orders a freeing packet may delete
+    int                 free_count;                  // Deletes in the freeing packet
     reduce_type = '{M_DELETE, M_EXEC, M_CANCEL};
+
+    // A long phase A leaves nearly every reference live. Packets of Deletes free enough first.
+    while (free_refs.size() < RARE_REFS) begin
+      targets(target_refs);
+      if (target_refs.size() == 0) begin
+        $fatal(1, "rare_topup: no live order to delete");
+      end
+      free_count = RARE_REFS - free_refs.size();
+      if (free_count > FREE_BATCH) begin
+        free_count = FREE_BATCH;
+      end
+      if (free_count > target_refs.size()) begin
+        free_count = target_refs.size();
+      end
+      for (int unsigned msg_idx = 0; msg_idx < free_count; msg_idx++) begin
+        rare_reduce(M_DELETE, target_refs[msg_idx], '0);
+      end
+      rare_send(DIRECTED_IFG, E_NONE, "A rare free");
+    end
 
     for (int unsigned packet = 0; packet < RARE_PACKETS + ERROR_TYPES; packet++) begin
       err = E_NONE;
@@ -1702,7 +1730,7 @@ module commontrader_crv_tb
         // book, which P1 checks.
         if (n_err[err] == 0 && (err == E_FCS || err == E_UDP_CSUM)) begin
           rare_add(RARE_ASSET, SIDE_BID, RARE_BID_PRICE, order_ref);
-        end else if (n_err[err] == 0) begin
+        end else if (n_err[err] == 0 && free_refs.size() > 0) begin
           rare_msgs.push_back(rare_msg(M_ADD, RARE_ASSET, SIDE_BID, free_refs[0], 0, RARE_QTY,
                                        RARE_BID_PRICE));
         end

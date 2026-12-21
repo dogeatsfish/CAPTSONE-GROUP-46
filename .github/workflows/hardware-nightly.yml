@@ -24,8 +24,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
-    # Six jobs on six machines at once. Each random bench gets 100 random seeds of long runs,
-    # 10 times its default length, and the mutants are split in two halves.
+    # Five jobs on five machines at once. Each random bench gets 100 random seeds of long runs,
+    # 10 times its default length, and one job runs every mutant (about 15 min, less than the
+    # slowest bench). mutate.py --shard K/N can split the mutants again if they grow.
     strategy:
       fail-fast: false
       matrix:
@@ -38,10 +39,8 @@ jobs:
             cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 risk_gateway_crv +NORD=30000
           - part: integration_crv
             cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 integration_crv +NPKT_A=800 +NPKT_B=200 +NPKT_C=300
-          - part: mutants-1
-            cmd: python3 verif/mutate.py -j 4 --shard 1/2
-          - part: mutants-2
-            cmd: python3 verif/mutate.py -j 4 --shard 2/2
+          - part: mutants
+            cmd: python3 verif/mutate.py -j 4
     steps:
       - uses: actions/checkout@v7
 

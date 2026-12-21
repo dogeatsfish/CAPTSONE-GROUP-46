@@ -130,6 +130,51 @@ def say(text=""):
         sys.stdout.flush()
 
 
+#------------------------------------------------------------------------------
+# What failed, in one line, and on the GitHub run page
+#------------------------------------------------------------------------------
+
+ERROR_LINE_RE = re.compile(r"%Fatal|%Error|\[FAIL\]|\[SVA-FAIL\]|RESULT: TIMEOUT")
+ERROR_LINE_MAX = 160             # characters of a log line shown as the error
+GH_NOTES_MAX = 10                # error notes per step, GitHub shows no more
+
+
+def first_error(text):
+    """The first line of a log that says what went wrong, squeezed and shortened, or ''."""
+    for ln in text.splitlines():
+        if ERROR_LINE_RE.search(ln):
+            ln = re.sub(r"^\s*\[\d+\]\s*", "", ln)      # Verilator's simulation time in front
+            return " ".join(ln.split())[:ERROR_LINE_MAX]
+    return ""
+
+
+def gh_error(title, message, path=None, line=None):
+    """An error note at the top of the GitHub run page. Does nothing outside GitHub Actions."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+
+    def esc(text, prop=False):           # the note format escapes these characters
+        text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        return text.replace(":", "%3A").replace(",", "%2C") if prop else text
+    where = ",file=%s" % esc(path, True) if path else ""
+    where += ",line=%s" % line if path and line else ""
+    say("::error title=%s%s::%s" % (esc(title, True), where, esc(message)))
+
+
+def gh_summary(lines):
+    """Markdown lines added to the job summary on the GitHub run page. Nothing outside it."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n\n")
+
+
+def md_cell(text):
+    """Text safe inside a Markdown table cell."""
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
 _color = False                   # ANSI colour on, set by setup_color()
 
 
@@ -760,7 +805,7 @@ def report_failure(name, res, quiet, sim):
     logtext = read_text(log_path(sim, name))
     if res.pre:
         lines = []                       # the generator report is the excerpt
-    elif res.status == "ERROR":
+    elif res.status in ("ERROR", "NOSUM"):   # a crash or timeout shows at the end of the log
         lines = logtext.splitlines()[-15:]
     elif res.status == "FAIL":
         lines = [ln for ln in logtext.splitlines() if EXCERPT_RE.search(ln)][:20]
@@ -852,12 +897,39 @@ def lint(args, top, order):
         say("  %s  (%s)" % (msg, ", ".join(found[msg])))
     for line in errors:
         say("  " + line)
+    for msg in sorted(found)[:GH_NOTES_MAX]:     # on GitHub, a note at the line of each warning
+        m = re.match(r"%Warning-(\w+): ([^:]+):(\d+):\d+: (.*)", msg)
+        if m:
+            gh_error("Verilator " + m.group(1), m.group(4), m.group(2), m.group(3))
+        else:
+            gh_error("Verilator warning", msg)
+    for line in errors[:GH_NOTES_MAX]:
+        gh_error("Verilator lint error", line)
     if found or errors:
+        gh_summary(["**Verilator lint FAILED:** %d warnings, %d errors. The first ones are marked on their lines."
+                    % (len(found), len(errors))])
         say(paint("FAILED", 31) + ": %d warning%s, %d error%s" % (len(found), "" if len(found) == 1 else "s",
                                                                 len(errors), "" if len(errors) == 1 else "s"))
         return 1
     say(paint("PASSED", 32) + ": no warnings")
     return 0
+
+
+def report_suite_on_github(sim, n, failed, misses):
+    """A failed suite run on the GitHub run page: a note and a summary row per failed bench."""
+    rows = ["**%s suite FAILED:** %d of %d benches failed" % (sim, len(failed), n), "",
+            "| Bench | Result | First error | Log |", "| --- | --- | --- | --- |"]
+    for nm, res in failed:
+        err = first_error(read_text(log_path(sim, nm))) or res.note or "no error line in the log"
+        word = result_text(nm, res)[0]
+        rows.append("| %s | %s | %s | verif/build/logs/%s/%s.log |" % (nm, word, md_cell(err), sim, nm))
+    for nm, res in failed[:GH_NOTES_MAX]:
+        gh_error("%s: %s" % (nm, result_text(nm, res)[0]),
+                 first_error(read_text(log_path(sim, nm))) or res.note or "see its log")
+    if misses:
+        rows += ["", "%d SVA cover points no bench hit: %s" % (len(misses), ", ".join(misses))]
+        gh_error("SVA cover points no bench hit", ", ".join(misses))
+    gh_summary(rows)
 
 
 def regression(args, top, order, slow, crv):
@@ -975,6 +1047,7 @@ def regression(args, top, order, slow, crv):
             % (len(misses), "" if len(misses) == 1 else "s"))
         for miss in misses:
             say("    " + miss)
+    report_suite_on_github(args.sim, n, failed, misses)
     if quick:
         say(quick)
     say("Logs: " + logdir)
@@ -1362,7 +1435,8 @@ def seeds_label(seeds):
 def run_one_seed(ctx, b, t, wd, wd_show, exe, s, plusargs, tag=None):
     """One seed of one built bench. Returns (printed line, failure entry or None).
 
-    tag starts the printed line, such as "[2/4 alpha_engine_crv] seed 37/100 1685736396"."""
+    tag starts the printed line, such as "[2/4 alpha_engine_crv] seed 37/100 1685736396".
+    A failure entry is (seed, text, bench, first error line of its log)."""
     head = "  " + (tag or "seed %-4d %-17s" % (s, b))
     logp = os.path.join(wd, "run_seed%d.log" % s)
     with open(logp, "w", encoding="utf-8") as logf:
@@ -1378,9 +1452,11 @@ def run_one_seed(ctx, b, t, wd, wd_show, exe, s, plusargs, tag=None):
     text = read_text(logp)
     sums = SUMMARY_RE.findall(text)
     cov = COV_TOTAL_RE.findall(text)
+    err = first_error(text)
     if not sums:
-        line = head + " NO SUMMARY (crash/timeout? see %s/run_seed%d.log)" % (wd_show, s)
-        return line, (s, "seed %d  %s  NO-SUMMARY" % (s, b), b)
+        err = err or "no summary line and no error line, a crash or timeout"
+        line = "%s %s  %s  (log %s/run_seed%d.log)" % (head, paint("NO SUMMARY", 31), err, wd_show, s)
+        return line, (s, "seed %d  %s  NO-SUMMARY" % (s, b), b, err)
     summary = "%s checks, %s failures" % sums[-1]
     if cov:
         summary += ", coverage " + cov[-1]
@@ -1393,8 +1469,8 @@ def run_one_seed(ctx, b, t, wd, wd_show, exe, s, plusargs, tag=None):
         summary += ", exit code %d" % rc
         f += 1
     if f:
-        line = "%s %s  (%s)" % (head, paint("FAIL", 31), summary)
-        return line, (s, "seed %d  %s  (%s)" % (s, b, summary), b)
+        line = "%s %s  (%s)%s" % (head, paint("FAIL", 31), summary, "  " + err if err else "")
+        return line, (s, "seed %d  %s  (%s)" % (s, b, summary), b, err or summary)
     return "%s %s    (%s)" % (head, paint("ok", 32), summary), None
 
 
@@ -1493,14 +1569,15 @@ def run_seeds(args, top, crv, seeds):
             if not built[b][0]:
                 say("    BUILD FAILED -- see %s/build.log (xvlog.log, xelab.log)" % wd_show)
                 for s in seeds:
-                    fails_list.append((s, "seed %d  %s  BUILD-ERROR" % (s, b), b))
+                    fails_list.append((s, "seed %d  %s  BUILD-ERROR" % (s, b), b,
+                                       "build failed, see %s/build.log" % wd_show))
                 continue
             for s, fut in zip(seeds, futs[b]):
                 try:
                     line, fail = wait_result(fut, progress)
                 except Exception as e:     # a crashed run shows as LOST and the sweep goes on
                     line = "  seed %-4d %-17s %s  (%s: %s)" % (s, b, paint("LOST", 31), type(e).__name__, e)
-                    fail = (s, "seed %d  %s  LOST" % (s, b), b)
+                    fail = (s, "seed %d  %s  LOST" % (s, b), b, "%s: %s" % (type(e).__name__, e))
                 runs += 1
                 say(line)
                 if fail:
@@ -1518,6 +1595,7 @@ def run_seeds(args, top, crv, seeds):
     say(paint("-" * 24 + " CRV REGRESSION SUMMARY " + "-" * 24, 90))
     say("%s  benches: %s  (%d runs, %s)" % (seeds_label(seeds), " ".join(benches), runs, args.sim))
     where = "logs in verif/build/crv/%s/<bench>/run_seed<N>.log" % args.sim
+    report_seeds_on_github(args, benches, seeds, fails_list)
     if not fails_list:
         say(paint("PASSED", 32) + ": all %d runs" % runs)
         say(where)
@@ -1527,16 +1605,58 @@ def run_seeds(args, top, crv, seeds):
     return 1
 
 
+def replay_cmd(args, bench, seed):
+    return " ".join(["python verif/run_tb.py --sim", args.sim, bench, "+SEED=%d" % seed] + args.plusargs)
+
+
+def failure_groups(fails_list):
+    """{(bench, first error): seeds}, in the order the failures came.
+
+    Errors that differ only in their numbers, such as a count or a time, are one group,
+    shown with the first one's text."""
+    groups, text_of = {}, {}
+    for s, _, b, err in fails_list:
+        key = (b, re.sub(r"\d+", "N", err))
+        text_of.setdefault(key, err)
+        groups.setdefault((b, text_of[key]), []).append(s)
+    return groups
+
+
 def report_seed_failures(args, fails_list):
-    """Print the failures, the failing seeds and one replay command per failing run."""
-    say(paint("FAILED", 31) + ": %d failure%s" % (len(fails_list), "" if len(fails_list) == 1 else "s"))
-    for _, text, _ in fails_list:
-        say("  " + text)
+    """Print the failures grouped by bench and first error, with one replay command a group.
+
+    A short list also prints each failing run, a long one only the groups."""
+    groups = failure_groups(fails_list)
+    say(paint("FAILED", 31) + ": %d failed run%s, %d different error%s"
+        % (len(fails_list), "" if len(fails_list) == 1 else "s", len(groups), "" if len(groups) == 1 else "s"))
+    if len(fails_list) <= SEEDS_SHOWN:
+        for _, text, _, _ in fails_list:
+            say("  " + text)
+        say()
+    for (b, err), ss in groups.items():
+        say("  %d seed%s of %s: %s" % (len(ss), "" if len(ss) == 1 else "s", b, err))
+        say("      replay the first: " + replay_cmd(args, b, ss[0]))
     say()
     say("failing seeds: " + " ".join(str(s) for s in sorted(set(f[0] for f in fails_list))))
-    say("replay:")
-    for s, _, b in fails_list:
-        say("  " + " ".join(["python verif/run_tb.py --sim", args.sim, b, "+SEED=%d" % s] + args.plusargs))
+
+
+def report_seeds_on_github(args, benches, seeds, fails_list):
+    """The seed sweep on the GitHub run page: a summary row a bench, a note a failure group."""
+    groups = failure_groups(fails_list)
+    label = seeds_label(seeds).replace(" (listed above)", "")
+    rows = ["**Random benches, %s:** %s" % (label, "FAILED" if fails_list else "all runs passed"),
+            "", "| Bench | Runs | Failed | First error | Replay the first |", "| --- | --- | --- | --- | --- |"]
+    for b in benches:
+        mine = [(err, ss) for (gb, err), ss in groups.items() if gb == b]
+        if not mine:
+            rows.append("| %s | %d | 0 | | |" % (b, len(seeds)))
+        for err, ss in mine:
+            rows.append("| %s | %d | %d | %s | `%s` |" % (b, len(seeds), len(ss), md_cell(err),
+                                                        replay_cmd(args, b, ss[0])))
+    gh_summary(rows)
+    for (b, err), ss in list(groups.items())[:GH_NOTES_MAX]:
+        gh_error("%s: %d of %d seeds failed" % (b, len(ss), len(seeds)),
+                 "%s. Replay: %s" % (err, replay_cmd(args, b, ss[0])))
 
 
 def merge_coverage(ctx, wd, wd_show, seeds):
