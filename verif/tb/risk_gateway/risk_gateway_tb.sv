@@ -816,7 +816,9 @@ module tb_pre_trade_risk_gateway;
     // first order is sampled the cycle before refill_pulse and the second with it.
     do begin
       @(negedge core_clk);
-    end while (dut.cycle_count != 18'(RATE_PERIOD - 2));  // cycle_count is 18 bits
+    // verilator lint_off WIDTHEXPAND  // xsim stops the loop at the wrong cycle with any cast here
+    end while (dut.cycle_count != RATE_PERIOD - 2);
+    // verilator lint_on WIDTHEXPAND
     drive_trade("TEST 10: One Cycle Before Refill (Fail)", 16'hA201, "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b0);
     drive_trade("TEST 10: Refill Cycle (Pass)",            16'hA202, "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b1);
     drive_trade("TEST 10: One Cycle After Refill (Fail)",  16'hA203, "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b0);
