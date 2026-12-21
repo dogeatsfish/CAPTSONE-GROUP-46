@@ -3,25 +3,28 @@
 //
 // Constrained-random bench of alpha_engine_core against a reference model of its strategies.
 //
-// Two engines see the same random top-of-book updates and portfolio states. dut_ema runs the
+// Three engines see the same random top-of-book updates and portfolio states. dut_ema runs the
 // EMA mean reversion strategy of the built chip and dut_pairs the pairs spread strategy, with
-// the chip's settings except a short RATE_LIMIT. Each asset's quotes drift around a level that
-// jumps past THRESHOLD now and then, and rarely to an end of the price range. A book side can be
-// empty as in the chip, and the quotes can cross. Some quantities, positions and signals need
-// the upper bits of the datapath. Strobes keep the engine's spacing rule, and some strobe
-// several assets at once. book_busy is high on one asset at a time as in the chip. Some strobes
-// come while their own book is busy, which the chip never does, to test the engine's mask.
-// Now and then both engines are reset mid-run, and the model drops any order in flight.
-// The directed bench alpha_engine_core_tb covers fixed corners.
+// the chip's settings except a short RATE_LIMIT. dut_skew runs the EMA strategy with a nonzero
+// SKEW_SHIFT, so the shift of the position's lean and its rounding show. Each asset's quotes
+// drift around a level that jumps past THRESHOLD now and then, and rarely to an end of the
+// price range. A book side can be empty as in the chip, and the quotes can cross. Some
+// quantities, positions and signals need the upper bits of the datapath. Strobes keep the
+// engine's spacing rule, and some strobe several assets at once. book_busy is high on one asset
+// at a time as in the chip. Some strobes come while their own book is busy, which the chip never
+// does, to test the engine's mask. Now and then every engine is reset mid-run, and the model
+// drops any order in flight. The directed bench alpha_engine_core_tb covers fixed corners.
 //
 // Checks of every order, and of every cycle the model predicts one for.
 //   M1  the order matches the model's direction, price, quantity, ticker and timestamp
 //   M2  an order comes in exactly the cycle the model predicts, and never otherwise
 //   K1  m_axis_order_tvalid is high for one cycle at a time
-//   K2  no X on any order field while m_axis_order_tvalid is high
+//   K2  no X on any order field while m_axis_order_tvalid is high, only on xsim as Verilator
+//       has no X
 //   K3  the order quantity is above 0
 // Checks at the end.
 //   M3  each engine had orders compared with the model
+//   M4  each engine held its depth read port at 0 in every cycle, as no strategy reads depth
 //   K4  each engine had orders checked against the contract
 //   C1  every coverage bin was hit (a top-up phase builds the rare ones)
 //
@@ -41,6 +44,7 @@ module alpha_engine_crv_tb
   // Knobs, overridable from the command line
   int unsigned SEED = 32'hA1FA0001;  // random seed
   int unsigned NUPD = 3000;          // random top-of-book updates
+  int plusarg_found;  // return of $value$plusargs, which the bench does not need
 
   // book_busy in a strobe cycle
   typedef enum int {
@@ -109,6 +113,14 @@ module alpha_engine_crv_tb
     SIGNAL_FULL_SELL   // the price range or more above 0
   } signal_size_e;
 
+  // Cycles from an engine's last order of an asset to a decision only the cooldown can stop
+  typedef enum int {
+    COOLDOWN_MIN_GAP,       // MIN_GAP_CYCLES, the cooldown that order has just started
+    COOLDOWN_LAST_BLOCKED,  // one less than COOLDOWN_CYCLES, the last strobe the cooldown stops
+    COOLDOWN_FIRST_OPEN,    // COOLDOWN_CYCLES, the first strobe the cooldown lets through
+    COOLDOWN_OTHER          // any other distance
+  } cooldown_e;
+
   // Engine settings of the built chip (commontrader_top), except RATE_LIMIT
   localparam int EMA_SHIFT  = 4;    // the engine default
   localparam int THRESHOLD  = 100;  // ENGINE_THRESHOLD
@@ -117,12 +129,19 @@ module alpha_engine_crv_tb
   localparam int PAIR_B     = 1;    // the engine default
   localparam int RATE_LIMIT = 48;   // see the engine instances
 
+  localparam int SKEW_ENGINE_SHIFT    = 3;  // SKEW_SHIFT of dut_skew, nonzero so the lean rounds
+  localparam longint SIGNAL_THRESHOLD = longint'(THRESHOLD);  // THRESHOLD in the 64-bit signal math
   localparam int ORDER_LATENCY_CYCLES = 4;  // cycles from a picked strobe to its order
 
-  // Engine index, also its STRATEGY_SEL
+  // Cycles from a strobe whose order goes out to the first strobe whose order of the same asset
+  // the cooldown lets through
+  localparam int COOLDOWN_CYCLES = RATE_LIMIT + ORDER_LATENCY_CYCLES;
+
+  // Engine index. dut_skew runs the EMA strategy, each other engine's index is its STRATEGY_SEL.
   localparam int ENGINE_EMA   = 0;  // EMA mean reversion, the built chip
   localparam int ENGINE_PAIRS = 1;  // pairs spread
-  localparam int NUM_ENGINES  = 2;
+  localparam int ENGINE_SKEW  = 2;  // EMA mean reversion with SKEW_ENGINE_SHIFT
+  localparam int NUM_ENGINES  = 3;
 
   // Stimulus
   localparam int MIN_GAP_CYCLES   = 4;                  // least strobe spacing the engine allows
@@ -156,14 +175,15 @@ module alpha_engine_crv_tb
   localparam int unsigned HIGH_START_MIN = 32'hC000_0000;  // lowest start of a high-priced asset
 
   // Top-up
-  localparam int     TOPUP_ASSET       = 2;                     // outside the pair, only dut_ema trades it
-  localparam int     STRONG_SIGNAL     = 3 * THRESHOLD;         // a top-up signal well past THRESHOLD
+  localparam int     TOPUP_ASSET       = 2;                     // not a leg, only the EMA engines trade it
+  localparam longint STRONG_SIGNAL     = 3 * THRESHOLD;         // a top-up signal well past THRESHOLD
   localparam int     TOPUP_QTY         = 2 * LOT_SIZE;          // top quantity of a top-up strobe
   localparam int     TOPUP_SMALL_QTY   = LOT_SIZE / 2;          // a top quantity below LOT_SIZE
   localparam int     TOPUP_POSITION    = LOT_SIZE / 4;          // size of a top-up position that is not flat
   localparam longint TOPUP_CASH        = INITIAL_CASH;          // cash of a top-up buy that needs some
   localparam int     TOPUP_BUSY_CYCLES = BOOK_BUSY_CYCLES / 2;  // book_busy cycles before a top-up strobe
   localparam int     MAX_TOPUP_TRIES   = 200;                   // strobes that may pull the pairs average in
+  localparam longint TOPUP_LEVEL       = 1_000_000;             // a leg level inside the price range
 
   // Scoreboard, coverage and run length
   localparam int NUM_SIGNS             = 3;         // -1, 0 and 1, an index is the sign plus 1
@@ -184,7 +204,7 @@ module alpha_engine_crv_tb
     rand int unsigned busy_before;  // busy cycles before the strobe
     rand int unsigned busy_after;   // busy cycles after a strobe the window covers
     rand bit          new_state;    // a new portfolio state during the gap
-    rand bit          mid_reset;    // a reset of both engines after the strobe
+    rand bit          mid_reset;    // a reset of every engine after the strobe
     rand int unsigned reset_delay;  // cycles from the strobe to the reset
 
     constraint c_asset     { asset     dist { [0:NUM_ASSETS-1] :/ 100 }; }
@@ -274,7 +294,7 @@ module alpha_engine_crv_tb
   initial core_clk = 1'b0;
   always #(CORE_PERIOD_NS/2.0) core_clk = ~core_clk;
 
-  // Inputs of both engines
+  // Inputs of every engine
   logic [PRICE_W-1:0]     tob_bid_price [NUM_ASSETS];
   logic [QTY_W-1:0]       tob_bid_qty   [NUM_ASSETS];
   logic [PRICE_W-1:0]     tob_ask_price [NUM_ASSETS];
@@ -297,6 +317,13 @@ module alpha_engine_crv_tb
   logic                    pairs_tvalid;
   logic [DEPTH_ADDR_W-1:0] pairs_rd_addr;  // tied off by the engine
   logic                    pairs_rd_en;
+
+  // Outputs of dut_skew
+  logic [TRADE_W-1:0]      skew_tdata;
+  logic                    skew_tuser;
+  logic                    skew_tvalid;
+  logic [DEPTH_ADDR_W-1:0] skew_rd_addr;  // tied off by the engine
+  logic                    skew_rd_en;
 
   // EMA mean reversion, the strategy of the built chip
   alpha_engine_core #(
@@ -356,9 +383,39 @@ module alpha_engine_crv_tb
     .m_axis_order_tvalid (pairs_tvalid)
   );
 
+  // EMA mean reversion with a nonzero SKEW_SHIFT, on the same inputs
+  alpha_engine_core #(
+    .EMA_SHIFT    (EMA_SHIFT),
+    .THRESHOLD    (THRESHOLD),
+    .STRATEGY_SEL (ENGINE_EMA),
+    .PAIR_A       (PAIR_A),
+    .PAIR_B       (PAIR_B),
+    .LOT_SIZE     (LOT_SIZE),
+    .SKEW_SHIFT   (SKEW_ENGINE_SHIFT),
+    .RATE_LIMIT   (RATE_LIMIT)  // short, as the chip's would leave a run almost without orders
+  ) dut_skew (
+    .core_clk            (core_clk),
+    .core_rst_n          (core_rst_n),
+    .tob_bid_price       (tob_bid_price),
+    .tob_bid_qty         (tob_bid_qty),
+    .tob_ask_price       (tob_ask_price),
+    .tob_ask_qty         (tob_ask_qty),
+    .tob_timestamp       (tob_timestamp),
+    .tob_updated         (tob_updated),
+    .book_busy           (book_busy),
+    .depth_rd_addr       (skew_rd_addr),
+    .depth_rd_en         (skew_rd_en),
+    .depth_rd_data       ('0),
+    .portfolio_state     (portfolio),
+    .m_axis_order_tdata  (skew_tdata),
+    .m_axis_order_tuser  (skew_tuser),
+    .m_axis_order_tvalid (skew_tvalid)
+  );
+
   // Scoreboard
-  int cycle             = 0;  // core cycles since reset, counted at each negedge
-  int last_strobe_cycle = 0;  // cycle of the latest strobe, 0 before the first
+  int cycle             = 0;   // core cycles since reset, counted at each negedge
+  int last_strobe_cycle = 0;   // cycle of the latest strobe, 0 before the first
+  int last_picked       = -1;  // asset picked at the latest strobe, -1 for none
 
   // Predicted orders, a ring per engine indexed by the cycle the order is due
   bit     prediction_valid [NUM_ENGINES][RING] = '{default: 1'b0};
@@ -370,8 +427,8 @@ module alpha_engine_crv_tb
   int unsigned fails_printed = 0;  // failure lines printed
   int unsigned fails_hidden  = 0;  // failures counted but not printed
 
-  // Reference model. Both engines update both strategies' state on every pick, so one copy
-  // serves both. Each engine has its own cooldowns.
+  // Reference model. Every engine updates both strategies' state on every pick, so one copy
+  // serves them all. Each engine has its own cooldowns.
   longint model_ema_avg       [NUM_ASSETS] = '{default: 0};     // EMA average per asset
   bit     model_ema_primed    [NUM_ASSETS] = '{default: 1'b0};  // the asset had its first pick
   longint model_mid           [NUM_ASSETS] = '{default: 0};     // last mid per asset
@@ -422,6 +479,11 @@ module alpha_engine_crv_tb
   bit hit_wide_position     [NUM_SIGNS]                          = '{default: 1'b0};
   bit hit_wide_qty                                               = 1'b0;
   bit hit_reset             [2]                                  = '{default: 1'b0};
+  bit hit_min_same_asset                                         = 1'b0;
+  bit hit_min_legs                                               = 1'b0;
+  bit hit_cooldown          [COOLDOWN_OTHER+1]                   = '{default: 1'b0};
+  bit hit_trigger           [2][OUTCOME_SEVERAL+1]               = '{default: 1'b0};
+  bit hit_skew_round        [AWAY_FROM_THRESHOLD+1]              = '{default: 1'b0};
 
   // Tallies for the summary
   int unsigned n_strobe_cycles    = 0;
@@ -437,6 +499,7 @@ module alpha_engine_crv_tb
   int unsigned n_seen      [NUM_ENGINES]                    = '{default: 0};  // orders sent
   int unsigned n_predicted [NUM_ENGINES]                    = '{default: 0};  // orders predicted
   int unsigned n_compared  [NUM_ENGINES]                    = '{default: 0};  // orders compared
+  int unsigned n_depth_bad [NUM_ENGINES]                    = '{default: 0};  // cycles reading depth
 
   // The random objects, created after the seed is set
   update_draw update_values;
@@ -446,7 +509,8 @@ module alpha_engine_crv_tb
 
   // Coverage of every strobe cycle
   covergroup cg_strobe with function sample(int strobed, busy_e busy, bit has_gap,
-                                            gap_e gap_kind, bit priming, int picked);
+                                            gap_e gap_kind, bit priming, int picked,
+                                            bit min_same_asset, bit min_legs);
     option.per_instance = 1;
 
     // Assets strobed in the cycle
@@ -470,6 +534,11 @@ module alpha_engine_crv_tb
     // The first pick of each asset, which primes its EMA average
     cp_priming : coverpoint picked iff (priming)
                                     { bins asset[] = {[0:NUM_ASSETS-1]}; }
+
+    // A pick MIN_GAP_CYCLES after a pick of the same asset, or of a leg after a leg. It reads
+    // state the pick before has only just written back.
+    cp_min_same_asset : coverpoint min_same_asset { bins same_asset = {1'b1}; }
+    cp_min_legs       : coverpoint min_legs       { bins legs       = {1'b1}; }
   endgroup
 
   // Coverage of every pick
@@ -502,13 +571,14 @@ module alpha_engine_crv_tb
     cp_reprime      : coverpoint reprime_open { bins open = {1'b1}; }
   endgroup
 
-  // Coverage of every decision the model predicts, both engines
+  // Coverage of every decision the model predicts, every engine
   covergroup cg_decision with function sample(int engine, decision_e decision,
                                               int position_sign, outcome_e outcome,
                                               bit capped_by_book, bit cash_decides,
                                               int cash_sign, threshold_e threshold,
                                               signal_size_e signal_size, int wide_position_sign,
-                                              bit wide_qty);
+                                              bit wide_qty, cooldown_e cooldown,
+                                              bit trigger_leg_b, bit lean_rounds_down);
     option.per_instance = 1;
 
     cp_decision  : coverpoint decision       { bins buy  = {DECISION_BUY};
@@ -556,7 +626,8 @@ module alpha_engine_crv_tb
     // Orders of each engine
     cp_engine    : coverpoint engine iff (outcome == OUTCOME_ISSUED)
                                              { bins ema   = {ENGINE_EMA};
-                                               bins pairs = {ENGINE_PAIRS}; }
+                                               bins pairs = {ENGINE_PAIRS};
+                                               bins skew  = {ENGINE_SKEW}; }
 
     // Orders whose signal is half the price range or more from 0, each engine on its own
     cp_ema_signal    : coverpoint signal_size
@@ -581,6 +652,32 @@ module alpha_engine_crv_tb
     // Orders from a side quantity past 16 bits whose low half is below LOT_SIZE
     cp_wide_qty      : coverpoint wide_qty iff (outcome == OUTCOME_ISSUED)
                          { bins wide = {1'b1}; }
+
+    // A decision only the cooldown can stop, at each distance from the engine's last order of
+    // the asset where an off-by-one cycle shows
+    cp_cooldown      : coverpoint cooldown
+                         { bins min_gap      = {COOLDOWN_MIN_GAP};
+                           bins last_blocked = {COOLDOWN_LAST_BLOCKED};
+                           bins first_open   = {COOLDOWN_FIRST_OPEN}; }
+
+    // The leg whose pick made a dut_pairs signal. A PAIR_B pick trades the other leg.
+    cp_trigger       : coverpoint trigger_leg_b
+                         iff (engine == ENGINE_PAIRS && decision != DECISION_NONE)
+                         { bins leg_a = {1'b0};
+                           bins leg_b = {1'b1}; }
+
+    // An order from each leg's pick, and one that the cooldown of PAIR_A alone stops
+    x_trigger_outcome : cross cp_trigger, cp_outcome {
+      ignore_bins no_qty  = binsof(cp_outcome.no_qty);
+      ignore_bins no_cash = binsof(cp_outcome.no_cash);
+    }
+
+    // A dut_skew signal at THRESHOLD or one past it, from a short position whose lean rounds down
+    cp_skew_round    : coverpoint threshold iff (engine == ENGINE_SKEW && lean_rounds_down)
+                         { bins at_buy    = {AT_BUY_THRESHOLD};
+                           bins past_buy  = {PAST_BUY_THRESHOLD};
+                           bins at_sell   = {AT_SELL_THRESHOLD};
+                           bins past_sell = {PAST_SELL_THRESHOLD}; }
   endgroup
 
   // Coverage of every mid-run reset
@@ -618,7 +715,17 @@ module alpha_engine_crv_tb
   endfunction
 
   function automatic string engine_name(input int engine);
-    return (engine == ENGINE_EMA) ? "dut_ema" : "dut_pairs";
+    case (engine)
+      ENGINE_EMA:   return "dut_ema";
+      ENGINE_PAIRS: return "dut_pairs";
+      ENGINE_SKEW:  return "dut_skew";
+      default:      return "?";
+    endcase
+  endfunction
+
+  // PAIR_A or PAIR_B
+  function automatic bit is_pair_leg(input int asset);
+    return (asset == PAIR_A) || (asset == PAIR_B);
   endfunction
 
   // An order as text
@@ -631,16 +738,16 @@ module alpha_engine_crv_tb
   // Where a signal sits against THRESHOLD. It counts only while an order on its side could go out.
   function automatic threshold_e threshold_bin(input longint signal, input bit buy_open,
                                                input bit sell_open);
-    if (signal == -THRESHOLD && buy_open) begin
+    if (signal == -SIGNAL_THRESHOLD && buy_open) begin
       return AT_BUY_THRESHOLD;
     end
-    if (signal == -THRESHOLD - 1 && buy_open) begin
+    if (signal == -SIGNAL_THRESHOLD - 1 && buy_open) begin
       return PAST_BUY_THRESHOLD;
     end
-    if (signal == THRESHOLD && sell_open) begin
+    if (signal == SIGNAL_THRESHOLD && sell_open) begin
       return AT_SELL_THRESHOLD;
     end
-    if (signal == THRESHOLD + 1 && sell_open) begin
+    if (signal == SIGNAL_THRESHOLD + 1 && sell_open) begin
       return PAST_SELL_THRESHOLD;
     end
     return AWAY_FROM_THRESHOLD;
@@ -682,14 +789,41 @@ module alpha_engine_crv_tb
     if (model_order_cycle[engine][asset] < 0) begin
       return 0;
     end
-    return model_order_cycle[engine][asset] + RATE_LIMIT + ORDER_LATENCY_CYCLES;
+    return model_order_cycle[engine][asset] + COOLDOWN_CYCLES;
   endfunction
 
-  // gap, or the cycles until the end of the asset's cooldown in an engine if that is longer
-  function automatic int past_cooldown(input int engine, input int asset, input int gap);
+  // gap, or the cycles until the end of every engine's cooldown of the asset if that is longer
+  function automatic int past_cooldown(input int asset, input int gap);
     int wait_cycles;
-    wait_cycles = cooldown_end(engine, asset) - cycle;
-    return (wait_cycles > gap) ? wait_cycles : gap;
+    int engine_wait;
+    wait_cycles = gap;
+    for (int unsigned engine = 0; engine < NUM_ENGINES; engine++) begin
+      engine_wait = cooldown_end(int'(engine), asset) - cycle;
+      if (engine_wait > wait_cycles) begin
+        wait_cycles = engine_wait;
+      end
+    end
+    return wait_cycles;
+  endfunction
+
+  // The cooldown class of a decision since_order cycles after the engine's last order of its asset
+  function automatic cooldown_e cooldown_bin(input int since_order);
+    case (since_order)
+      MIN_GAP_CYCLES:      return COOLDOWN_MIN_GAP;
+      COOLDOWN_CYCLES - 1: return COOLDOWN_LAST_BLOCKED;
+      COOLDOWN_CYCLES:     return COOLDOWN_FIRST_OPEN;
+      default:             return COOLDOWN_OTHER;
+    endcase
+  endfunction
+
+  // Cycles from an order to a decision of a cooldown class
+  function automatic int cooldown_gap(input cooldown_e cooldown);
+    case (cooldown)
+      COOLDOWN_MIN_GAP:      return MIN_GAP_CYCLES;
+      COOLDOWN_LAST_BLOCKED: return COOLDOWN_CYCLES - 1;
+      COOLDOWN_FIRST_OPEN:   return COOLDOWN_CYCLES;
+      default:               return COOLDOWN_CYCLES;
+    endcase
   endfunction
 
   // Count one failed check. The first MAX_PRINTED_FAILS are printed. A function, since xsim can
@@ -723,23 +857,32 @@ module alpha_engine_crv_tb
     bit               buy_open;
     bit               sell_open;
     bit               cash_decides;
+    bit               cooldown_decides;
     bit               capped_by_book;
     bit               wide_qty;
     bit               wide_position;
+    bit               has_order;
+    bit               trigger_leg_b;
+    bit               lean_rounds_down;
     int               position_sign;
     int               wide_position_sign;
     int               cash_sign;
+    int               since_order;
     int               reasons;
+    cooldown_e        cooldown;
     trade_t           order;
     int               slot;
 
+    // The decision's inputs, and the engine's last order of the asset before this pick
     position    = longint'(portfolio.assets[order_asset].net_position);
     cash        = portfolio.available_cash;
+    has_order   = (model_order_cycle[engine][order_asset] >= 0);
+    since_order = cycle - model_order_cycle[engine][order_asset];
     cooldown_ok = (cycle >= cooldown_end(engine, order_asset));
 
-    if (signal < -THRESHOLD) begin
+    if (signal < -SIGNAL_THRESHOLD) begin
       decision = DECISION_BUY;
-    end else if (signal > THRESHOLD) begin
+    end else if (signal > SIGNAL_THRESHOLD) begin
       decision = DECISION_SELL;
     end else begin
       decision = DECISION_NONE;
@@ -788,19 +931,25 @@ module alpha_engine_crv_tb
     end
 
     // Coverage values. A wide quantity has a low half below LOT_SIZE, so a cut to 16 bits shows.
+    // A lean rounds down from a short position that the shift does not divide exactly.
     threshold          = threshold_bin(signal, buy_open, sell_open);
     signal_size        = signal_size_of(signal);
     cash_decides       = is_buy && !no_qty && cooldown_ok;
+    cooldown_decides   = has_order && (decision != DECISION_NONE) && !no_qty && !no_cash;
+    cooldown           = cooldown_decides ? cooldown_bin(since_order) : COOLDOWN_OTHER;
     low_half_qty       = side_qty % QTY_W'(WIDE_UNSIGNED);
     wide_qty           = (side_qty >= QTY_W'(WIDE_UNSIGNED)) && (low_half_qty < QTY_W'(LOT_SIZE));
     wide_position      = (magnitude(position) >= longint'(WIDE_SIGNED));
     position_sign      = sign_of(position);
     wide_position_sign = wide_position ? position_sign : 0;
     cash_sign          = sign_of(cash);
+    trigger_leg_b      = (picked == PAIR_B);
+    lean_rounds_down   = (position < 0) && (position % (longint'(1) << SKEW_ENGINE_SHIFT) != 0);
 
     // Coverage, the bins the top-up reads, and the tallies
     cov_decision.sample(engine, decision, position_sign, outcome, capped_by_book, cash_decides,
-                        cash_sign, threshold, signal_size, wide_position_sign, wide_qty);
+                        cash_sign, threshold, signal_size, wide_position_sign, wide_qty,
+                        cooldown, trigger_leg_b, lean_rounds_down);
     hit_decision_position[decision][position_sign + 1] = 1'b1;
     if (decision != DECISION_NONE) begin
       hit_outcome[decision][outcome] = 1'b1;
@@ -817,7 +966,14 @@ module alpha_engine_crv_tb
     if (cash_decides) begin
       hit_cash[cash_sign + 1] = 1'b1;
     end
+    if (engine == ENGINE_PAIRS && decision != DECISION_NONE) begin
+      hit_trigger[trigger_leg_b][outcome] = 1'b1;
+    end
+    if (engine == ENGINE_SKEW && lean_rounds_down) begin
+      hit_skew_round[threshold] = 1'b1;
+    end
     hit_threshold[threshold] = 1'b1;
+    hit_cooldown[cooldown]   = 1'b1;
     n_decision[engine][decision]++;
     n_outcome[engine][outcome]++;
   endtask
@@ -866,6 +1022,7 @@ module alpha_engine_crv_tb
     bit     ema_was_primed;
     longint position;
     longint ema_signal;
+    longint skew_signal;
     bit     is_leg;
     longint leg_a_mid;
     longint leg_b_mid;
@@ -886,16 +1043,19 @@ module alpha_engine_crv_tb
       model_ema_primed[picked] = 1'b1;
     end
 
-    // The traded asset's position leans the signal, a long one toward a sell
-    position   = longint'(portfolio.assets[picked].net_position);
-    ema_signal = 0;
+    // The traded asset's position leans the signal, a long one toward a sell. Each EMA engine
+    // shifts the position by its own SKEW_SHIFT, rounding down.
+    position    = longint'(portfolio.assets[picked].net_position);
+    ema_signal  = 0;
+    skew_signal = 0;
     if (ema_was_primed) begin
-      ema_signal = ema_delta + floor_shift(position, SKEW_SHIFT);
+      ema_signal  = ema_delta + floor_shift(position, SKEW_SHIFT);
+      skew_signal = ema_delta + floor_shift(position, SKEW_ENGINE_SHIFT);
     end
 
     // Pairs spread, the picked leg's new mid against the other leg's last mid. A leg not yet
     // picked counts as mid 0. The first leg pick primes the average, which then moves as above.
-    is_leg            = (picked == PAIR_A) || (picked == PAIR_B);
+    is_leg            = is_pair_leg(picked);
     leg_a_mid         = (picked == PAIR_A) ? mid : model_mid[PAIR_A];
     leg_b_mid         = (picked == PAIR_B) ? mid : model_mid[PAIR_B];
     spread_was_primed = model_spread_primed;
@@ -913,9 +1073,10 @@ module alpha_engine_crv_tb
     // Coverage of the pick, with the state from before it
     cover_pick(picked, ema_was_primed, ema_delta, is_leg, spread_was_primed);
 
-    // The EMA engine trades the picked asset, the pairs engine always PAIR_A
+    // The EMA engines trade the picked asset, the pairs engine always PAIR_A
     predict(ENGINE_EMA,   picked, picked, ema_signal);
     predict(ENGINE_PAIRS, picked, PAIR_A, pairs_signal);
+    predict(ENGINE_SKEW,  picked, picked, skew_signal);
   endtask
 
   // The model's view of a strobe cycle. The engine picks the lowest strobed asset whose book
@@ -928,6 +1089,9 @@ module alpha_engine_crv_tb
     gap_e  gap_kind;
     bit    priming;
     int    distance;
+    bit    min_gap;
+    bit    min_same_asset;
+    bit    min_legs;
 
     picked = -1;
     for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
@@ -970,9 +1134,17 @@ module alpha_engine_crv_tb
       priming = !model_ema_primed[picked];
     end
 
+    // A pick MIN_GAP_CYCLES after the last pick reads state that pick has only just written back
+    min_gap        = has_gap && (gap_kind == GAP_MIN) && (picked >= 0) && (last_picked >= 0);
+    min_same_asset = min_gap && (picked == last_picked);
+    min_legs       = min_gap && is_pair_leg(picked) && is_pair_leg(last_picked);
+    last_picked    = picked;
+
     // Coverage, the bins the top-up reads, and the tallies
-    cov_strobe.sample(strobed, busy, has_gap, gap_kind, priming, picked);
+    cov_strobe.sample(strobed, busy, has_gap, gap_kind, priming, picked, min_same_asset, min_legs);
     hit_strobe_busy[strobed > 1][busy] = 1'b1;
+    hit_min_same_asset                 = hit_min_same_asset || min_same_asset;
+    hit_min_legs                       = hit_min_legs || min_legs;
     if (has_gap) begin
       hit_gap[gap_kind] = 1'b1;
     end
@@ -992,10 +1164,12 @@ module alpha_engine_crv_tb
     end
   endtask
 
-  // M and K checks of one engine's order port in the current cycle. The K checks hold for any
-  // strategy, the M checks compare with the model.
+  // M and K checks of one engine's ports in the current cycle. The K checks hold for any
+  // strategy, the M checks compare with the model. M4 counts cycles here and checks at the end.
   task automatic check_engine(input int engine, input logic tvalid,
-                              input logic [TRADE_W-1:0] tdata, input logic tuser);
+                              input logic [TRADE_W-1:0] tdata, input logic tuser,
+                              input logic depth_rd_en,
+                              input logic [DEPTH_ADDR_W-1:0] depth_rd_addr);
     int     slot;
     bit     predicted;
     logic   predicted_dir;
@@ -1009,6 +1183,11 @@ module alpha_engine_crv_tb
     order                          = trade_t'(tdata);
     prediction_valid[engine][slot] = 1'b0;
 
+    // M4. Neither strategy reads depth, so the read port stays at 0
+    if (depth_rd_en !== 1'b0 || depth_rd_addr !== '0) begin
+      n_depth_bad[engine]++;
+    end
+
     // An X on tvalid counts as an order, so K2 sees it
     if (tvalid !== 1'b0) begin
       n_seen[engine]++;
@@ -1019,12 +1198,14 @@ module alpha_engine_crv_tb
         fail($sformatf("K1 %s tvalid high two cycles in a row", engine_name(engine)));
       end
 
-      // K2. Only a four-state simulator can see an X
+      // K2. Only a four-state simulator can see an X, so Verilator leaves it out
+`ifndef VERILATOR
       checks++;
       if ($isunknown(tvalid) || $isunknown(tuser) || $isunknown(tdata)) begin
         fail($sformatf("K2 %s order with an X, tvalid %b, tuser %b, tdata %h",
                        engine_name(engine), tvalid, tuser, tdata));
       end
+`endif
 
       // K3. Never an order of no shares
       checks++;
@@ -1066,34 +1247,53 @@ module alpha_engine_crv_tb
     return busy;
   endfunction
 
-  // One core cycle. Checks the orders the engines show in it, then drives the inputs the next
-  // posedge takes and lets the model see them. strobe names the assets whose next_* values go
-  // out, and new_state sends next_portfolio.
-  task automatic run_cycle(input logic [NUM_ASSETS-1:0] strobe, input bit new_state);
-    @(negedge core_clk);
-    cycle++;
-    check_engine(ENGINE_EMA,   ema_tvalid,   ema_tdata,   ema_tuser);
-    check_engine(ENGINE_PAIRS, pairs_tvalid, pairs_tdata, pairs_tuser);
+  // A cycle asked of the cycle process by run_cycle
+  logic [NUM_ASSETS-1:0] cycle_strobe    = '0;    // assets whose next_* values go out
+  bit                    cycle_new_state = 1'b0;  // next_portfolio goes out
+  bit                    cycle_asked     = 1'b0;  // run_cycle waits for this cycle
+  event                  cycle_done;              // the cycle process has run the cycle
 
-    busy_prev_cycle = book_busy;
-    book_busy       = busy_at(cycle);
-    tob_updated     = strobe;
-    for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
-      if (strobe[asset]) begin
-        tob_bid_price[asset] = next_bid_price[asset];
-        tob_bid_qty[asset]   = next_bid_qty[asset];
-        tob_ask_price[asset] = next_ask_price[asset];
-        tob_ask_qty[asset]   = next_ask_qty[asset];
-        tob_timestamp[asset] = next_timestamp[asset];
-      end
-    end
-    if (new_state) begin
-      portfolio = next_portfolio;
-    end
-    if (strobe != '0) begin
-      model_strobe();
-    end
+  // One core cycle, run by the cycle process below. strobe names the assets whose next_* values
+  // go out, and new_state sends next_portfolio. The work is in one process, not here, as the
+  // simulator copies a task into each of its callers and this way keeps one copy of the work.
+  task automatic run_cycle(input logic [NUM_ASSETS-1:0] strobe, input bit new_state);
+    cycle_strobe    = strobe;
+    cycle_new_state = new_state;
+    cycle_asked     = 1'b1;
+    @(cycle_done);
   endtask
+
+  // The cycle process. At each negedge run_cycle asked for, it checks the orders the engines
+  // show, then drives the inputs the next posedge takes and lets the model see them.
+  always @(negedge core_clk) begin
+    if (cycle_asked) begin
+      cycle_asked = 1'b0;
+      cycle++;
+      check_engine(ENGINE_EMA,   ema_tvalid,   ema_tdata,   ema_tuser,   ema_rd_en,   ema_rd_addr);
+      check_engine(ENGINE_PAIRS, pairs_tvalid, pairs_tdata, pairs_tuser, pairs_rd_en, pairs_rd_addr);
+      check_engine(ENGINE_SKEW,  skew_tvalid,  skew_tdata,  skew_tuser,  skew_rd_en,  skew_rd_addr);
+
+      busy_prev_cycle = book_busy;
+      book_busy       = busy_at(cycle);
+      tob_updated     = cycle_strobe;
+      for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
+        if (cycle_strobe[asset]) begin
+          tob_bid_price[asset] = next_bid_price[asset];
+          tob_bid_qty[asset]   = next_bid_qty[asset];
+          tob_ask_price[asset] = next_ask_price[asset];
+          tob_ask_qty[asset]   = next_ask_qty[asset];
+          tob_timestamp[asset] = next_timestamp[asset];
+        end
+      end
+      if (cycle_new_state) begin
+        portfolio = next_portfolio;
+      end
+      if (cycle_strobe != '0) begin
+        model_strobe();
+      end
+      -> cycle_done;
+    end
+  end
 
   // The model forgets what a reset clears in the engines and drops every predicted order. The
   // top of book and the portfolio state stay.
@@ -1107,7 +1307,7 @@ module alpha_engine_crv_tb
     prediction_valid    = '{default: 1'b0};
   endfunction
 
-  // A mid-run reset of both engines, delay cycles after the latest strobe. The checks keep
+  // A mid-run reset of every engine, delay cycles after the latest strobe. The checks keep
   // running, so an order while core_rst_n is low, or one from a strobe before it, fails M2.
   task automatic reset_engines(input int delay);
     bit dropped;
@@ -1124,7 +1324,7 @@ module alpha_engine_crv_tb
       end
     end
 
-    // Reset both engines and the model in the same cycle, and count it
+    // Reset every engine and the model in the same cycle, and count it
     core_rst_n = 1'b0;
     model_reset();
     cov_reset.sample(dropped);
@@ -1202,7 +1402,7 @@ module alpha_engine_crv_tb
 
   // Draw the starting price level of an asset
   task automatic draw_level(input int asset);
-    if (!level_values.randomize()) begin
+    if (level_values.randomize() == 0) begin
       $fatal(1, "level_draw randomize() failed");
     end
     level[asset] = longint'(level_values.level);
@@ -1238,7 +1438,7 @@ module alpha_engine_crv_tb
     longint center;
     shape_e shape;
 
-    if (!quote_values.randomize()) begin
+    if (quote_values.randomize() == 0) begin
       $fatal(1, "quote_draw randomize() failed");
     end
 
@@ -1281,7 +1481,7 @@ module alpha_engine_crv_tb
     longint position;
     longint cash;
 
-    if (!state_values.randomize()) begin
+    if (state_values.randomize() == 0) begin
       $fatal(1, "state_draw randomize() failed");
     end
 
@@ -1304,7 +1504,7 @@ module alpha_engine_crv_tb
 
     next_portfolio                                    = portfolio;
     next_portfolio.available_cash                     = cash;
-    next_portfolio.assets[asset].net_position         = position;
+    next_portfolio.assets[asset].net_position         = 32'(position);
     next_portfolio.assets[asset].total_position_value = {$urandom, $urandom};
     next_portfolio.assets[asset].realized_pnl         = {$urandom, $urandom};
     next_portfolio.assets[asset].avg_entry_price      = $urandom;
@@ -1317,7 +1517,7 @@ module alpha_engine_crv_tb
     int                    state_at;
     int                    other_asset;
 
-    if (!update_values.randomize()) begin
+    if (update_values.randomize() == 0) begin
       $fatal(1, "update_draw randomize() failed");
     end
     gap = int'(update_values.gap);
@@ -1398,7 +1598,8 @@ module alpha_engine_crv_tb
   endtask
 
   // A strobe of TOPUP_ASSET whose mid gives dut_ema exactly the signal asked for. position and
-  // cash go out with it. With open_cooldown it waits until the asset's cooldown is over.
+  // cash go out with it. With open_cooldown it waits until every engine's cooldown of the asset
+  // is over.
   task automatic send_signal(input longint signal, input logic [QTY_W-1:0] bid_qty,
                              input logic [QTY_W-1:0] ask_qty, input longint position,
                              input longint cash, input int gap, input bit open_cooldown);
@@ -1418,46 +1619,63 @@ module alpha_engine_crv_tb
     next_timestamp[TOPUP_ASSET] = TIMESTAMP_W'(cycle);
 
     next_portfolio                                  = portfolio;
-    next_portfolio.assets[TOPUP_ASSET].net_position = position;
+    next_portfolio.assets[TOPUP_ASSET].net_position = 32'(position);
     next_portfolio.available_cash                   = cash;
 
-    strobe_gap = open_cooldown ? past_cooldown(ENGINE_EMA, TOPUP_ASSET, gap) : gap;
+    strobe_gap = open_cooldown ? past_cooldown(TOPUP_ASSET, gap) : gap;
     send_update(NUM_ASSETS'(1) << TOPUP_ASSET, strobe_gap, BUSY_NONE, 0, 0, 0, 1'b1, strobe_gap);
   endtask
 
-  // PAIR_A mid that puts the spread the given signal away from its average
-  function automatic longint pairs_mid(input longint signal);
+  // The mid of leg that puts the spread the given signal away from its average
+  function automatic longint pairs_mid(input longint signal, input int leg);
+    if (leg == PAIR_B) begin
+      return model_mid[PAIR_A] - model_spread_avg - signal;
+    end
     return signal + model_mid[PAIR_B] + model_spread_avg;
   endfunction
 
-  // An order of PAIR_A by dut_pairs with the given signal, with cash for a buy. Level quotes of
-  // PAIR_A first prime the spread average and pull it in until the price the order needs fits
-  // the price range.
-  task automatic send_pairs_order(input longint signal);
-    longint mid;
-    bit     in_range;
-    int     tries;
-    int     gap;
+  // A dut_pairs order of PAIR_A with the given signal, made by a pick of leg, with cash for a buy.
+  // For a PAIR_B pick, PAIR_A first quotes its level with quantity on both sides. Level quotes
+  // of leg then prime the spread average and pull it in until the mid the order needs fits the
+  // price range. With open_cooldown it waits until the cooldowns of PAIR_A are over.
+  task automatic send_pairs_order(input longint signal, input int leg, input bit open_cooldown);
+    longint           mid;
+    bit               in_range;
+    int               tries;
+    int               gap;
+    logic [QTY_W-1:0] leg_qty;
 
-    mid      = pairs_mid(signal);
+    // Both legs quote a level well inside the price range, so the pull-in ends soon
+    level[PAIR_A] = TOPUP_LEVEL;
+    level[PAIR_B] = TOPUP_LEVEL;
+    if (leg == PAIR_B) begin
+      send_level_quote(PAIR_A, BOOK_GAP_CYCLES);
+    end
+    mid      = pairs_mid(signal, leg);
     in_range = (mid >= longint'(LEVEL_MIN)) && (mid <= longint'(LEVEL_MAX));
     tries    = 0;
     while ((!model_spread_primed || !in_range) && tries < MAX_TOPUP_TRIES) begin
-      send_level_quote(PAIR_A, BOOK_GAP_CYCLES);
-      mid      = pairs_mid(signal);
+      send_level_quote(leg, BOOK_GAP_CYCLES);
+      mid      = pairs_mid(signal, leg);
       in_range = (mid >= longint'(LEVEL_MIN)) && (mid <= longint'(LEVEL_MAX));
       tries++;
     end
 
-    next_bid_price[PAIR_A]        = PRICE_W'(mid);
-    next_ask_price[PAIR_A]        = PRICE_W'(mid + 1);
-    next_bid_qty[PAIR_A]          = QTY_W'(TOPUP_QTY);
-    next_ask_qty[PAIR_A]          = QTY_W'(TOPUP_QTY);
-    next_timestamp[PAIR_A]        = TIMESTAMP_W'(cycle);
+    // PAIR_B shows less than PAIR_A, so a quantity read from the wrong leg shows
+    leg_qty = (leg == PAIR_B) ? QTY_W'(TOPUP_SMALL_QTY) : QTY_W'(TOPUP_QTY);
+    gap     = BOOK_GAP_CYCLES;
+    if (open_cooldown) begin
+      gap = past_cooldown(PAIR_A, BOOK_GAP_CYCLES);
+    end
+
+    next_bid_price[leg]           = PRICE_W'(mid);
+    next_ask_price[leg]           = PRICE_W'(mid + 1);
+    next_bid_qty[leg]             = leg_qty;
+    next_ask_qty[leg]             = leg_qty;
+    next_timestamp[leg]           = TIMESTAMP_W'(cycle);
     next_portfolio                = portfolio;
     next_portfolio.available_cash = TOPUP_CASH;
-    gap                           = past_cooldown(ENGINE_PAIRS, PAIR_A, BOOK_GAP_CYCLES);
-    send_update(NUM_ASSETS'(1) << PAIR_A, gap, BUSY_NONE, 0, 0, 0, 1'b1, gap);
+    send_update(NUM_ASSETS'(1) << leg, gap, BUSY_NONE, 0, 0, 0, 1'b1, gap);
   endtask
 
   // The top-up signal of a decision
@@ -1473,10 +1691,10 @@ module alpha_engine_crv_tb
   // The signal of a threshold bin
   function automatic longint threshold_signal(input threshold_e threshold);
     case (threshold)
-      AT_BUY_THRESHOLD:    return -THRESHOLD;
-      PAST_BUY_THRESHOLD:  return -THRESHOLD - 1;
-      AT_SELL_THRESHOLD:   return THRESHOLD;
-      PAST_SELL_THRESHOLD: return THRESHOLD + 1;
+      AT_BUY_THRESHOLD:    return -SIGNAL_THRESHOLD;
+      PAST_BUY_THRESHOLD:  return -SIGNAL_THRESHOLD - 1;
+      AT_SELL_THRESHOLD:   return SIGNAL_THRESHOLD;
+      PAST_SELL_THRESHOLD: return SIGNAL_THRESHOLD + 1;
       default:             return 0;
     endcase
   endfunction
@@ -1576,7 +1794,7 @@ module alpha_engine_crv_tb
     send_level_quote(first_asset, BOOK_GAP_CYCLES);
     level[PAIR_B] = leg_b_level;
     send_level_quote(PAIR_B, BOOK_GAP_CYCLES);
-    send_pairs_order(signal);
+    send_pairs_order(signal, PAIR_A, 1'b1);
   endtask
 
   // Coverage top-up. Each bin the random run missed gets a short directed sequence that hits
@@ -1591,6 +1809,7 @@ module alpha_engine_crv_tb
     int               gap;
     int               delay;
     int               unprimed;
+    int               leg;
     logic [QTY_W-1:0] ask_qty;
     bit               sell_no_cash;
 
@@ -1683,16 +1902,72 @@ module alpha_engine_crv_tb
       end
     end
 
-    // An order of each engine
-    if (!hit_engine_order[ENGINE_EMA]) begin
-      missing++;
-      send_signal(-STRONG_SIGNAL, TOPUP_QTY, TOPUP_QTY, 0, TOPUP_CASH, BOOK_GAP_CYCLES, 1'b1);
-      filled += int'(hit_engine_order[ENGINE_EMA]);
+    // An order of each engine. With no position a buy is an order of both EMA engines.
+    for (int unsigned engine = 0; engine < NUM_ENGINES; engine++) begin
+      if (!hit_engine_order[engine]) begin
+        missing++;
+        if (engine == ENGINE_PAIRS) begin
+          send_pairs_order(STRONG_SIGNAL, PAIR_A, 1'b1);
+        end else begin
+          send_signal(-STRONG_SIGNAL, TOPUP_QTY, TOPUP_QTY, 0, TOPUP_CASH, BOOK_GAP_CYCLES, 1'b1);
+        end
+        filled += int'(hit_engine_order[engine]);
+      end
     end
-    if (!hit_engine_order[ENGINE_PAIRS]) begin
+
+    // Two picks MIN_GAP_CYCLES apart of the same asset, and of a leg after a leg
+    if (!hit_min_same_asset) begin
       missing++;
-      send_pairs_order(STRONG_SIGNAL);
-      filled += int'(hit_engine_order[ENGINE_PAIRS]);
+      send_level_quote(TOPUP_ASSET, BOOK_GAP_CYCLES);
+      send_level_quote(TOPUP_ASSET, MIN_GAP_CYCLES);
+      filled += int'(hit_min_same_asset);
+    end
+    if (!hit_min_legs) begin
+      missing++;
+      send_level_quote(PAIR_A, BOOK_GAP_CYCLES);
+      send_level_quote(PAIR_B, MIN_GAP_CYCLES);
+      filled += int'(hit_min_legs);
+    end
+
+    // A buy after an order of the same asset, MIN_GAP_CYCLES later and at each edge of the
+    // cooldown, with every other condition of the order met
+    for (int unsigned bin = COOLDOWN_MIN_GAP; bin <= COOLDOWN_FIRST_OPEN; bin++) begin
+      if (!hit_cooldown[bin]) begin
+        missing++;
+        gap = cooldown_gap(cooldown_e'(bin));
+        send_signal(-STRONG_SIGNAL, TOPUP_QTY, TOPUP_QTY, 0, TOPUP_CASH, BOOK_GAP_CYCLES, 1'b1);
+        send_signal(-STRONG_SIGNAL, TOPUP_QTY, TOPUP_QTY, 0, TOPUP_CASH, gap, 1'b0);
+        filled += int'(hit_cooldown[bin]);
+      end
+    end
+
+    // A dut_pairs buy made by each leg's pick, and one that the cooldown of PAIR_A stops
+    for (int unsigned leg_b = 0; leg_b < 2; leg_b++) begin
+      leg = (leg_b == 1) ? PAIR_B : PAIR_A;
+      if (!hit_trigger[leg_b][OUTCOME_ISSUED]) begin
+        missing++;
+        send_pairs_order(-STRONG_SIGNAL, leg, 1'b1);
+        filled += int'(hit_trigger[leg_b][OUTCOME_ISSUED]);
+      end
+      if (!hit_trigger[leg_b][OUTCOME_COOLDOWN]) begin
+        missing++;
+        send_pairs_order(-STRONG_SIGNAL, leg, 1'b1);
+        send_pairs_order(-STRONG_SIGNAL, leg, 1'b0);
+        filled += int'(hit_trigger[leg_b][OUTCOME_COOLDOWN]);
+      end
+    end
+
+    // A dut_skew signal at THRESHOLD or one past it, from a short position whose lean rounds
+    // down. dut_ema leans by the whole position, so its signal differs by the rest.
+    position = -longint'(TOPUP_POSITION);
+    for (int unsigned bin = AT_BUY_THRESHOLD; bin <= PAST_SELL_THRESHOLD; bin++) begin
+      if (!hit_skew_round[bin]) begin
+        missing++;
+        signal = threshold_signal(threshold_e'(bin));
+        signal = signal + position - floor_shift(position, SKEW_ENGINE_SHIFT);
+        send_signal(signal, TOPUP_QTY, TOPUP_QTY, position, TOPUP_CASH, BOOK_GAP_CYCLES, 1'b1);
+        filled += int'(hit_skew_round[bin]);
+      end
     end
 
     // An order from a side quantity past 16 bits whose low half is below LOT_SIZE
@@ -1719,7 +1994,7 @@ module alpha_engine_crv_tb
       missing++;
       prime_topup_asset();
       average = model_ema_avg[TOPUP_ASSET];
-      send_signal(WIDE_UNSIGNED, TOPUP_QTY, TOPUP_QTY, 0, TOPUP_CASH, BOOK_GAP_CYCLES, 1'b1);
+      send_signal(longint'(WIDE_UNSIGNED), TOPUP_QTY, TOPUP_QTY, 0, TOPUP_CASH, BOOK_GAP_CYCLES, 1'b1);
       for (int unsigned back = 0; back < 2; back++) begin
         signal = average - model_ema_avg[TOPUP_ASSET];
         send_signal(signal, TOPUP_QTY, TOPUP_QTY, 0, TOPUP_CASH, BOOK_GAP_CYCLES, 1'b1);
@@ -1777,7 +2052,7 @@ module alpha_engine_crv_tb
       end
     end
 
-    // An order of each signal size class from each engine
+    // An order of each signal size class from dut_ema and dut_pairs
     for (int unsigned size = SIGNAL_HALF_BUY; size <= SIGNAL_FULL_SELL; size++) begin
       if (!hit_signal_size[ENGINE_EMA][size]) begin
         missing++;
@@ -1809,6 +2084,8 @@ module alpha_engine_crv_tb
     cov_line("x_strobed_busy",      cov_strobe.x_strobed_busy.get_inst_coverage());
     cov_line("cp_gap",              cov_strobe.cp_gap.get_inst_coverage());
     cov_line("cp_priming",          cov_strobe.cp_priming.get_inst_coverage());
+    cov_line("cp_min_same_asset",   cov_strobe.cp_min_same_asset.get_inst_coverage());
+    cov_line("cp_min_legs",         cov_strobe.cp_min_legs.get_inst_coverage());
     cov_line("cp_shape",            cov_pick.cp_shape.get_inst_coverage());
     cov_line("cp_priming_pick",     cov_pick.cp_priming_pick.get_inst_coverage());
     cov_line("cp_leg",              cov_pick.cp_leg.get_inst_coverage());
@@ -1830,10 +2107,30 @@ module alpha_engine_crv_tb
     cov_line("cp_pairs_signal",     cov_decision.cp_pairs_signal.get_inst_coverage());
     cov_line("cp_wide_position",    cov_decision.cp_wide_position.get_inst_coverage());
     cov_line("cp_wide_qty",         cov_decision.cp_wide_qty.get_inst_coverage());
+    cov_line("cp_cooldown",         cov_decision.cp_cooldown.get_inst_coverage());
+    cov_line("cp_trigger",          cov_decision.cp_trigger.get_inst_coverage());
+    cov_line("x_trigger_outcome",   cov_decision.x_trigger_outcome.get_inst_coverage());
+    cov_line("cp_skew_round",       cov_decision.cp_skew_round.get_inst_coverage());
     cov_line("cp_dropped",          cov_reset.cp_dropped.get_inst_coverage());
     total = cov_strobe.get_inst_coverage() + cov_pick.get_inst_coverage();
     total = total + cov_decision.get_inst_coverage() + cov_reset.get_inst_coverage();
     $display("  coverage total: %0.1f%%", total / NUM_COVERGROUPS);
+  endtask
+
+  // M3, M4 and K4 of each engine
+  task automatic check_end();
+    string name;
+    string label;
+
+    for (int unsigned engine = 0; engine < NUM_ENGINES; engine++) begin
+      name  = engine_name(engine);
+      label = $sformatf("M3 %s orders compared with the model", name);
+      check_min(label, int'(n_compared[engine]), 1);
+      label = $sformatf("M4 %s cycles with the depth port not at 0", name);
+      check_int(label, int'(n_depth_bad[engine]), 0);
+      label = $sformatf("K4 %s orders checked against the contract", name);
+      check_min(label, int'(n_seen[engine]), 1);
+    end
   endtask
 
   // What the run reached
@@ -1865,8 +2162,8 @@ module alpha_engine_crv_tb
 
   // Main
   initial begin
-    void'($value$plusargs("SEED=%d", SEED));
-    void'($value$plusargs("NUPD=%d", NUPD));
+    plusarg_found = $value$plusargs("SEED=%d", SEED);
+    plusarg_found = $value$plusargs("NUPD=%d", NUPD);
     process::self().srandom(SEED);  // seeds the random objects, which must be created after it
     update_values = new();
     quote_values  = new();
@@ -1909,10 +2206,7 @@ module alpha_engine_crv_tb
     report_stimulus();
 
     $display("\n  end of run:");
-    check_min("M3 dut_ema orders compared with the model",   int'(n_compared[ENGINE_EMA]),   1);
-    check_min("M3 dut_pairs orders compared with the model", int'(n_compared[ENGINE_PAIRS]), 1);
-    check_min("K4 dut_ema orders checked against the contract",   int'(n_seen[ENGINE_EMA]),   1);
-    check_min("K4 dut_pairs orders checked against the contract", int'(n_seen[ENGINE_PAIRS]), 1);
+    check_end();
     if (fails_hidden > 0) begin
       $display("  %0d more failures were counted but not printed", fails_hidden);
     end
@@ -1934,7 +2228,7 @@ module alpha_engine_crv_tb
   // Watchdog, scaled by the update count
   initial begin
     #1;  // the main block has read +NUPD by now
-    #((real'(NUPD) * MAX_GAP_CYCLES + WATCHDOG_SPARE_CYCLES) * CORE_PERIOD_NS);
+    repeat (NUPD * MAX_GAP_CYCLES + WATCHDOG_SPARE_CYCLES) @(negedge core_clk);
     $display("  [FAIL] watchdog timeout");
     $display("  alpha_engine_crv_tb : %0d checks, %0d failures", checks, errors + 1);
     $display("  RESULT: TIMEOUT");

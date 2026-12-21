@@ -42,6 +42,7 @@ module commontrader_replay_tb
   string frames_path = "verif/build/replay/replay_frames.hex";  // every frame, byte by byte
   string lens_path   = "verif/build/replay/replay_lens.hex";    // length of each frame in bytes
   string tob_path    = "verif/build/replay/replay_tob.hex";     // reference top of book per frame
+  int plusarg_found;  // return of $value$plusargs, which the bench does not need
 
   logic [7:0]   frame_bytes [0:MAX_BYTES-1];
   logic [15:0]  frame_lens  [0:MAX_FRAMES-1];
@@ -110,7 +111,8 @@ module commontrader_replay_tb
     .led_heartbeat_n  (led_heartbeat_n),
     .led_kill_n       (led_kill_n),
     .led_drop_n       (led_drop_n),
-    .led_overflow_n   (led_overflow_n)
+    .led_overflow_n   (led_overflow_n),
+    .led_rx_bad       ()
   );
 
   assign order_drop_count = dut.order_drop_count;
@@ -191,7 +193,7 @@ module commontrader_replay_tb
         end
         last_userref = o.userref;
         checks++;
-        if (o.latency < LAT_MIN || o.latency > lat_max_held) begin
+        if (int'(o.latency) < LAT_MIN || int'(o.latency) > lat_max_held) begin
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
                                    o.latency, LAT_MIN, lat_max_held));
         end
@@ -293,9 +295,9 @@ module commontrader_replay_tb
     int      exp_wrap;
     realtime start_time;
 
-    void'($value$plusargs("FRAMES=%s", frames_path));
-    void'($value$plusargs("LENS=%s",   lens_path));
-    void'($value$plusargs("TOB=%s",    tob_path));
+    plusarg_found = $value$plusargs("FRAMES=%s", frames_path);
+    plusarg_found = $value$plusargs("LENS=%s",   lens_path);
+    plusarg_found = $value$plusargs("TOB=%s",    tob_path);
 
     for (int i = 0; i < MAX_FRAMES; i++) begin
       frame_lens[i] = 16'd0;

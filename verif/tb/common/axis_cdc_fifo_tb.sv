@@ -24,7 +24,7 @@
 //   T8  a write while full and a read while empty never reach the inner FIFO
 //
 // Runs for a few microseconds of simulated time. A watchdog stops it at 500 us.
-// See TODO.md, "250 MHz and leaner CDC FIFOs".
+// See TODO.md, "Speed up the chip".
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -68,7 +68,8 @@ module axis_cdc_fifo_tb
     .s_axis_tlast(rx_s_tlast), .s_axis_tready(rx_s_tready),
     .m_axis_aclk(clk_fast), .m_axis_aresetn(rst_n),
     .m_axis_tdata(rx_m_tdata), .m_axis_tvalid(rx_m_tvalid),
-    .m_axis_tlast(rx_m_tlast), .m_axis_tready(rx_m_tready)
+    .m_axis_tlast(rx_m_tlast), .m_axis_tready(rx_m_tready),
+    .s_axis_almost_full ()
   );
 
   // TX crossing, fast to slow

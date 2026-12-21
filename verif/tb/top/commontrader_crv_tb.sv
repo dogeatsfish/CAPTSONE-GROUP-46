@@ -12,7 +12,8 @@
 // Phases
 //   S  directed start while every book is empty and every position flat. It walks one asset's
 //      position through every sign change and sends orders over the value cap from another
-//   A  mixed random traffic, gaps and error frames, then a top-up of empty bins
+//   A  mixed random traffic, gaps and error frames, then a top-up of empty bins and a fixed
+//      sequence of rare messages and packets, so no bin or C6 count depends on the seed
 //   B  minimum inter-frame gap, packets of 19-byte Deletes
 //   C  one asset's best bid flips far above the pool on every message, with a resting ask, so
 //      the engine fires on most updates whatever phases A and B left behind (ENGINE_RATE_LIMIT
@@ -51,6 +52,7 @@ module commontrader_crv_tb
   int unsigned REPLACE_PCT = 10;  // weight of Replace among the message types
   int unsigned STALE_REFS  = 1;   // 1 targets orders evicted from the book
   int unsigned SHARED_PCT  = 20;  // percent of Adds that join a live order's price
+  int plusarg_found;  // return of $value$plusargs, which the bench does not need
 
   localparam int      REF_POOL    = 1024;   // references 1 to REF_POOL-1, the parser table's depth
   localparam int      PRICE_TICKS = 20;     // more than NUM_LEVELS, so books can fill and evict
@@ -261,7 +263,8 @@ module commontrader_crv_tb
     .led_heartbeat_n  (led_heartbeat_n),
     .led_kill_n       (led_kill_n),
     .led_drop_n       (led_drop_n),
-    .led_overflow_n   (led_overflow_n)
+    .led_overflow_n   (led_overflow_n),
+    .led_rx_bad       ()
   );
 
   assign order_drop_count = dut.order_drop_count;
@@ -917,8 +920,10 @@ module commontrader_crv_tb
     forever begin
       wait (tob_q.size() > 0);
       s = tob_q.pop_front();
-      if ($realtime < s.due) begin
-        #(s.due - $realtime);
+      // The first falling core edge at or after the due time, long before the next packet
+      // can reach the book
+      while ($realtime < s.due) begin
+        @(negedge dut.core_clk);
       end
       for (int a = 0; a < NUM_ASSETS; a++) begin
         checks++;
@@ -981,7 +986,7 @@ module commontrader_crv_tb
         checks++;
         lat_hi = LAT_MAX + int'(real'(max_frame_bytes) * 8.0 / CORE_PERIOD_NS) + 1
                  + LAT_QUEUE_TICKS;
-        if (o.latency < LAT_MIN || o.latency > lat_hi) begin
+        if (int'(o.latency) < LAT_MIN || int'(o.latency) > lat_hi) begin
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
                                    o.latency, LAT_MIN, lat_hi));
         end
@@ -990,11 +995,11 @@ module commontrader_crv_tb
         if (lat_msg != "") begin
           errs.push_back(lat_msg);
         end
-        if (o.latency < lat_min) begin
-          lat_min = o.latency;
+        if (32'(o.latency) < lat_min) begin
+          lat_min = 32'(o.latency);
         end
-        if (o.latency > lat_max) begin
-          lat_max = o.latency;
+        if (32'(o.latency) > lat_max) begin
+          lat_max = 32'(o.latency);
         end
         if (o.side == 8'h42) begin
           n_side_buy++;
@@ -1140,7 +1145,7 @@ module commontrader_crv_tb
     bit                 use_shared;
 
     emitted = 1'b0;
-    if (!msg_gen.randomize()) begin
+    if (msg_gen.randomize() == 0) begin
       $fatal(1, "msg_kind randomize() failed");
     end
     t = (mode == MODE_DEL) ? M_DELETE : (mode == MODE_ADD) ? M_ADD : msg_gen.t;
@@ -1187,7 +1192,7 @@ module commontrader_crv_tb
           for (int ss = 0; ss < 2; ss++) begin
             if (ref_books[aa][ss].depth() == NUM_LEVELS) begin
               a = aa;
-              s = ss;
+              s = bit'(ss);
             end
           end
         end
@@ -1201,7 +1206,7 @@ module commontrader_crv_tb
       end
       free_prices(a, s, fp);
       shared_prices(a, s, shared_list);
-      if (!shared_gen.randomize()) begin
+      if (shared_gen.randomize() == 0) begin
         $fatal(1, "shared_kind randomize() failed");
       end
       use_shared = shared_gen.shared && shared_list.size() > 0 && !msg_gen.worst && topup_type < 0;
@@ -1230,7 +1235,7 @@ module commontrader_crv_tb
         return;
       end
       pick_gen.n_pick = fp.size();
-      if (!pick_gen.randomize()) begin
+      if (pick_gen.randomize() == 0) begin
         $fatal(1, "pick_body randomize() failed");
       end
       tick_price = fp[pick_gen.pick];
@@ -1252,7 +1257,7 @@ module commontrader_crv_tb
     end
 
     pick_gen.n_pick = target_refs.size();
-    if (!pick_gen.randomize()) begin
+    if (pick_gen.randomize() == 0) begin
       $fatal(1, "pick_body randomize() failed");
     end
     r     = target_refs[pick_gen.pick];
@@ -1273,7 +1278,7 @@ module commontrader_crv_tb
       M_EXEC, M_CANCEL: begin
         reduce_gen.how = msg_gen.how;
         reduce_gen.cur = order_shares[r];
-        if (!reduce_gen.randomize()) begin
+        if (reduce_gen.randomize() == 0) begin
           $fatal(1, "reduce_amt randomize() failed");
         end
         if (t == M_EXEC) begin
@@ -1291,7 +1296,7 @@ module commontrader_crv_tb
       default: begin  // M_REPLACE
         free_prices(a, s, fp);
         shared_prices(a, s, shared_list);
-        if (!shared_gen.randomize()) begin
+        if (shared_gen.randomize() == 0) begin
           $fatal(1, "shared_kind randomize() failed");
         end
         if (shared_gen.shared && shared_list.size() > 0) begin
@@ -1302,7 +1307,7 @@ module commontrader_crv_tb
           return;
         end
         pick_gen.n_pick = fp.size();
-        if (!pick_gen.randomize()) begin
+        if (pick_gen.randomize() == 0) begin
           $fatal(1, "pick_body randomize() failed");
         end
         tick_price = fp[pick_gen.pick];
@@ -1435,6 +1440,275 @@ module commontrader_crv_tb
         topup_type  = -1;
         topup_asset = -1;
         topup_worst = 1'b0;
+      end
+    end
+  endtask
+
+  // Rare messages after the top-up. Fresh prices that no random message uses. A bid above the
+  // pool or an ask below it is the best of its book, so its Add always makes a level.
+  localparam int                 RARE_ASSET     = 3;                // asset of the rare book work
+  localparam logic [PRICE_W-1:0] RARE_BID_PRICE = PRICE_W'(PRICE_BASE + PRICE_STEP * PRICE_TICKS + 1);
+  localparam logic [PRICE_W-1:0] RARE_ASK_PRICE = PRICE_W'(PRICE_BASE - PRICE_STEP + 1);
+  localparam logic [QTY_W-1:0]   RARE_QTY       = QTY_W'(100);      // shares of each rare order
+  localparam int                 LONG_IFG       = 100;              // a gap in the long bin of cp_ifg
+  localparam int                 REDUCE_TYPES   = 3;                // Delete, Execute and Cancel
+
+  // The rare packets, sent in this order
+  typedef enum int {
+    RARE_BID_ASSETS,  // an Add and a Delete on the bid side of every asset
+    RARE_ASK_ASSETS,  // the same on the ask side
+    RARE_FILL,        // fills the bid book of RARE_ASSET with orders of its own
+    RARE_FULL,        // works on that full book
+    RARE_DRAIN,       // empties it a level at a time
+    RARE_ASK_SIDE     // each reduce size on the ask side
+  } rare_packet_e;
+
+  localparam int RARE_PACKETS = int'(RARE_ASK_SIDE) + 1;          // packets of rare_packet_e
+  localparam int ERROR_TYPES  = int'(E_PROTO) - int'(E_FCS) + 1;  // error types of a frame
+
+  // One message of the rare packet under construction
+  typedef struct {
+    itch_e              t;
+    int                 asset;
+    logic               side;
+    int                 order_ref;
+    int                 new_ref;    // the new order of a Replace
+    logic [QTY_W-1:0]   shares;     // of an Add or a Replace, or taken by an Execute or a Cancel
+    logic [PRICE_W-1:0] price;      // of an Add or a Replace
+  } rare_msg_t;
+
+  rare_msg_t rare_msgs [$];  // the rare packet under construction
+
+  function automatic rare_msg_t rare_msg(input itch_e t, input int a, input logic s,
+                                         input int order_ref, input int new_ref,
+                                         input logic [QTY_W-1:0] shares,
+                                         input logic [PRICE_W-1:0] price);
+    rare_msg_t msg;
+    msg.t         = t;
+    msg.asset     = a;
+    msg.side      = s;
+    msg.order_ref = order_ref;
+    msg.new_ref   = new_ref;
+    msg.shares    = shares;
+    msg.price     = price;
+    return msg;
+  endfunction
+
+  // Counts and samples one rare message as gen_message does for a random one, and queues it
+  // for the packet
+  function automatic void rare_note(input rare_msg_t msg, input reduce_e how, input int depth,
+                                    input book_out_e bo);
+    n_type[msg.t]++;
+    x_note(msg.t, depth, bo);
+    cov_msg.sample(msg.t, how, msg.side, msg.asset, depth, bo);
+    rare_msgs.push_back(msg);
+  endfunction
+
+  // The live order at a price of book (a, s), 0 if there is none
+  function automatic int ref_at(input int a, input logic s, input logic [PRICE_W-1:0] price);
+    foreach (live_refs[i]) begin
+      if (order_asset[live_refs[i]] == a && order_side[live_refs[i]] == s &&
+          order_price[live_refs[i]] == price) begin
+        return live_refs[i];
+      end
+    end
+    return 0;
+  endfunction
+
+  // One rare Add of RARE_QTY shares
+  task automatic rare_add(input int a, input logic s, input logic [PRICE_W-1:0] price,
+                          output int order_ref);
+    int        idx;
+    int        depth;
+    book_out_e bo;
+    order_ref = alloc_ref();
+    if (order_ref == 0) begin
+      $fatal(1, "reference pool exhausted");
+    end
+    depth = ref_books[a][s].depth();
+    bo    = ref_books[a][s].add(price, RARE_QTY, idx);
+    if (bo == ADD_AGG) begin
+      n_agg++;
+    end
+    ref_born(order_ref, a, s, price, RARE_QTY);
+    rare_note(rare_msg(M_ADD, a, s, order_ref, 0, RARE_QTY, price), R_PARTIAL, depth, bo);
+  endtask
+
+  // One rare Delete, or an Execute or Cancel of n shares
+  task automatic rare_reduce(input itch_e t, input int order_ref, input logic [QTY_W-1:0] n);
+    int               a;
+    logic             s;
+    int               depth;
+    logic [QTY_W-1:0] remaining;  // shares of the order before the message
+    reduce_e          how;
+    book_out_e        bo;
+    a         = order_asset[order_ref];
+    s         = order_side[order_ref];
+    depth     = ref_books[a][s].depth();
+    remaining = order_shares[order_ref];
+    how       = (n < remaining) ? R_PARTIAL : (n == remaining) ? R_EXACT : R_OVER;
+    bo        = reduce_order(order_ref, (t == M_DELETE) ? remaining : n);
+    rare_note(rare_msg(t, a, s, order_ref, 0, n, '0), how, depth, bo);
+  endtask
+
+  // One rare Replace of a live order by a new one at a new price
+  task automatic rare_replace(input int order_ref, input logic [PRICE_W-1:0] price);
+    int        a;
+    logic      s;
+    int        new_ref;
+    int        idx;
+    int        depth;
+    book_out_e bo;
+    a       = order_asset[order_ref];
+    s       = order_side[order_ref];
+    new_ref = alloc_ref();
+    if (new_ref == 0) begin
+      $fatal(1, "reference pool exhausted");
+    end
+    void'(reduce_order(order_ref, order_shares[order_ref]));
+    depth = ref_books[a][s].depth();
+    bo    = ref_books[a][s].add(price, RARE_QTY, idx);
+    if (bo == ADD_AGG) begin
+      n_agg++;
+    end
+    ref_born(new_ref, a, s, price, RARE_QTY);
+    rare_note(rare_msg(M_REPLACE, a, s, order_ref, new_ref, RARE_QTY, price), R_PARTIAL, depth, bo);
+  endtask
+
+  // Builds the rare packet and sends it with the faults of err, sampled like a random one. The
+  // simulator copies a task into each caller, so the packet is built in this one place.
+  task automatic rare_send(input int ifg, input err_e err, input string tag);
+    rare_msg_t msg;
+    build_encap();
+    foreach (rare_msgs[i]) begin
+      msg = rare_msgs[i];
+      case (msg.t)
+        M_ADD:     itch_add(msg.asset, msg.order_ref, msg.side, msg.shares, msg.price);
+        M_DELETE:  itch_delete(msg.asset, msg.order_ref);
+        M_EXEC:    itch_exec(msg.asset, msg.order_ref, msg.shares);
+        M_CANCEL:  itch_cancel(msg.asset, msg.order_ref, msg.shares);
+        M_REPLACE: itch_replace(msg.asset, msg.order_ref, msg.new_ref, msg.shares, msg.price);
+        default:   $fatal(1, "rare_send: no such message type");
+      endcase
+    end
+    finalize_packet(rare_msgs.size(), err);
+    send_packet(ifg, err);
+    queue_tob_check(tag);
+    n_err[err]++;
+    cov_pkt.sample(PH_A, err, rare_msgs.size(), ifg);
+    rare_msgs.delete();
+  endtask
+
+  // Rare top-up after phase A. Random traffic only makes these likely, so a fixed sequence
+  // reaches them on every seed. They are the cg_msg bins, the C6 counts, and the cg_pkt bins of
+  // dense packets and of every gap in phase A. Then a one-Add packet of each error type phase A
+  // did not send.
+  task automatic rare_topup();
+    itch_e              reduce_type [REDUCE_TYPES];  // the reducing types, in turn
+    rare_packet_e       packet_kind;
+    err_e               err;                         // faults of the packet
+    int                 ifg;                         // gap after the packet
+    string              tag;                         // names the packet in a failure
+    logic               side;                        // side of an every-asset packet
+    logic [PRICE_W-1:0] price;                       // price of the next Add
+    int                 order_ref;
+    int                 fill_refs [NUM_LEVELS];      // orders of the full book, worst first
+    int                 drop_ref;                    // the order the full book drops
+    int                 ask_refs [2];                // the two orders of the ask side
+    int                 steps;                       // levels emptied so far
+    logic [PRICE_W-1:0] best_price;                  // best level of the book being emptied
+    reduce_type = '{M_DELETE, M_EXEC, M_CANCEL};
+
+    for (int unsigned packet = 0; packet < RARE_PACKETS + ERROR_TYPES; packet++) begin
+      err = E_NONE;
+      ifg = DIRECTED_IFG;
+      if (packet < RARE_PACKETS) begin
+        packet_kind = rare_packet_e'(packet);
+        tag         = $sformatf("A rare %s", packet_kind.name());
+        case (packet_kind)
+          // Every asset on one side. Each order is deleted again in its packet.
+          RARE_BID_ASSETS, RARE_ASK_ASSETS: begin
+            side  = (packet_kind == RARE_BID_ASSETS) ? SIDE_BID : SIDE_ASK;
+            price = (packet_kind == RARE_BID_ASSETS) ? RARE_BID_PRICE : RARE_ASK_PRICE;
+            for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
+              rare_add(asset, side, price, order_ref);
+              rare_reduce(M_DELETE, order_ref, '0);
+            end
+            ifg = (side == SIDE_BID) ? MIN_IFG : DIRECTED_IFG;
+          end
+
+          // Better and better bids, so the book holds only these orders and is full
+          RARE_FILL: begin
+            for (int unsigned level = 0; level < NUM_LEVELS; level++) begin
+              price = RARE_BID_PRICE + PRICE_W'(1 + level);
+              rare_add(RARE_ASSET, SIDE_BID, price, fill_refs[level]);
+            end
+            ifg = LONG_IFG;
+          end
+
+          // A drop, an eviction, two misses, an aggregate whose level outlives its first order,
+          // each reduce size and a Replace
+          RARE_FULL: begin
+            rare_add(RARE_ASSET, SIDE_BID, RARE_BID_PRICE, drop_ref);
+            rare_add(RARE_ASSET, SIDE_BID, RARE_BID_PRICE + PRICE_W'(1 + NUM_LEVELS), order_ref);
+            rare_reduce(M_DELETE, fill_refs[0], '0);
+            rare_reduce(M_DELETE, drop_ref, '0);
+            rare_add(RARE_ASSET, SIDE_BID, order_price[fill_refs[1]], order_ref);
+            rare_reduce(M_DELETE, fill_refs[1], '0);
+            rare_reduce(M_EXEC, fill_refs[2], RARE_QTY - 1);
+            rare_reduce(M_CANCEL, fill_refs[3], RARE_QTY);
+            rare_reduce(M_EXEC, fill_refs[4], RARE_QTY + 1);
+            rare_replace(fill_refs[5], RARE_BID_PRICE + PRICE_W'(2 + NUM_LEVELS));
+            ifg = MIN_IFG;
+          end
+
+          // Each reducing type in turn meets the book deep and shallow. Then an Add into the
+          // empty book, deleted again.
+          RARE_DRAIN: begin
+            steps = 0;
+            while (ref_books[RARE_ASSET][SIDE_BID].depth() > 0 && steps < 2 * NUM_LEVELS) begin
+              best_price = ref_books[RARE_ASSET][SIDE_BID].level(0).level_price;
+              order_ref  = ref_at(RARE_ASSET, SIDE_BID, best_price);
+              if (order_ref == 0) begin
+                $fatal(1, "rare_topup: a level of the rare book has no live order");
+              end
+              rare_reduce(reduce_type[steps % REDUCE_TYPES], order_ref, order_shares[order_ref]);
+              steps++;
+            end
+            rare_add(RARE_ASSET, SIDE_BID, RARE_BID_PRICE, order_ref);
+            rare_reduce(M_DELETE, order_ref, '0);
+            ifg = DIRECTED_IFG;
+          end
+
+          // Each reduce size of an Execute or a Cancel on the ask side
+          RARE_ASK_SIDE: begin
+            rare_add(RARE_ASSET, SIDE_ASK, RARE_ASK_PRICE, ask_refs[0]);
+            rare_add(RARE_ASSET, SIDE_ASK, RARE_ASK_PRICE - PRICE_W'(1), ask_refs[1]);
+            rare_reduce(M_EXEC, ask_refs[0], RARE_QTY - 1);
+            rare_reduce(M_CANCEL, ask_refs[0], QTY_W'(1));
+            rare_reduce(M_CANCEL, ask_refs[1], RARE_QTY + 1);
+            ifg = DIRECTED_IFG;
+          end
+
+          default: begin
+            ifg = DIRECTED_IFG;  // no other packet
+          end
+        endcase
+      end else begin
+        err = err_e'(int'(E_FCS) + packet - RARE_PACKETS);
+        tag = $sformatf("A rare %s frame", err.name());
+
+        // A frame that reaches the book changes the model. A filtered one must not change the
+        // book, which P1 checks.
+        if (n_err[err] == 0 && (err == E_FCS || err == E_UDP_CSUM)) begin
+          rare_add(RARE_ASSET, SIDE_BID, RARE_BID_PRICE, order_ref);
+        end else if (n_err[err] == 0) begin
+          rare_msgs.push_back(rare_msg(M_ADD, RARE_ASSET, SIDE_BID, free_refs[0], 0, RARE_QTY,
+                                       RARE_BID_PRICE));
+        end
+      end
+      if (rare_msgs.size() > 0) begin
+        rare_send(ifg, err, tag);
       end
     end
   endtask
@@ -1708,14 +1982,14 @@ module commontrader_crv_tb
     int                 drops_before_c;
     int                 drops_in_c;
 
-    void'($value$plusargs("SEED=%d",        SEED));
-    void'($value$plusargs("NPKT_A=%d",      N_PKT_A));
-    void'($value$plusargs("NPKT_B=%d",      N_PKT_B));
-    void'($value$plusargs("NPKT_C=%d",      N_PKT_C));
-    void'($value$plusargs("ERR_PCT=%d",     ERR_PCT));
-    void'($value$plusargs("REPLACE_PCT=%d", REPLACE_PCT));
-    void'($value$plusargs("STALE_REFS=%d",  STALE_REFS));
-    void'($value$plusargs("SHARED_PCT=%d",  SHARED_PCT));
+    plusarg_found = $value$plusargs("SEED=%d",        SEED);
+    plusarg_found = $value$plusargs("NPKT_A=%d",      N_PKT_A);
+    plusarg_found = $value$plusargs("NPKT_B=%d",      N_PKT_B);
+    plusarg_found = $value$plusargs("NPKT_C=%d",      N_PKT_C);
+    plusarg_found = $value$plusargs("ERR_PCT=%d",     ERR_PCT);
+    plusarg_found = $value$plusargs("REPLACE_PCT=%d", REPLACE_PCT);
+    plusarg_found = $value$plusargs("STALE_REFS=%d",  STALE_REFS);
+    plusarg_found = $value$plusargs("SHARED_PCT=%d",  SHARED_PCT);
     if (SHARED_PCT > 100) begin
       SHARED_PCT = 100;
     end
@@ -1753,7 +2027,7 @@ module commontrader_crv_tb
     end
     for (int a = 0; a < NUM_ASSETS; a++) begin
       for (int s = 0; s < 2; s++) begin
-        ref_books[a][s] = new(s);
+        ref_books[a][s] = new(bit'(s));
       end
     end
     for (int t = M_ADD; t <= M_REPLACE; t++) begin
@@ -1789,12 +2063,12 @@ module commontrader_crv_tb
     cur_phase = PH_A;
     for (int p = 0; p < N_PKT_A; p++) begin
       err_e err;
-      if (!pkt_kind_gen.randomize()) begin
+      if (pkt_kind_gen.randomize() == 0) begin
         $fatal(1, "pkt_kind randomize() failed");
       end
       err = E_NONE;
       if (pkt_kind_gen.is_err) begin
-        if (!err_gen.randomize()) begin
+        if (err_gen.randomize() == 0) begin
           $fatal(1, "err_pick randomize() failed");
         end
         err = err_gen.err;
@@ -1802,13 +2076,14 @@ module commontrader_crv_tb
       pkt_body_gen.ifg_kind = pkt_kind_gen.ifg_kind;
       pkt_body_gen.nmsg_lo  = 1;
       pkt_body_gen.nmsg_hi  = 12;
-      if (!pkt_body_gen.randomize()) begin
+      if (pkt_body_gen.randomize() == 0) begin
         $fatal(1, "pkt_body randomize() failed");
       end
       run_packet(PH_A, pkt_body_gen.nmsg, pkt_body_gen.ifg, err, MODE_MIX, $sformatf("A pkt %0d", p));
     end
 
     topup();
+    rare_topup();
 
     // Phase B. Dense packets of Deletes, the shortest ITCH message, at the minimum gap, for the
     // tightest msg_done spacing. Adds refill the books when fewer than 6 orders can be targeted.
@@ -1823,7 +2098,7 @@ module commontrader_crv_tb
         pkt_body_gen.ifg_kind = IFG_MIN;
         pkt_body_gen.nmsg_lo  = 6;
         pkt_body_gen.nmsg_hi  = (target_refs.size() < 16) ? target_refs.size() : 16;
-        if (!pkt_body_gen.randomize()) begin
+        if (pkt_body_gen.randomize() == 0) begin
           $fatal(1, "pkt_body randomize() failed");
         end
         run_packet(PH_B, pkt_body_gen.nmsg, MIN_IFG, E_NONE, MODE_DEL, $sformatf("B deletes %0d", p));
@@ -1893,7 +2168,7 @@ module commontrader_crv_tb
     check_min("C3 egress frames checked",            int'(frames_checked), 1);
     check_int("C5 book reduce_miss_count vs model",
               int'(dut.u_order_book.reduce_miss_count),
-              (n_miss > 16'hFFFF) ? 16'hFFFF : int'(n_miss));
+              (n_miss > 32'h0000_FFFF) ? 32'h0000_FFFF : int'(n_miss));
     if (SHARED_PCT != 0) begin
       check_min("C6 Adds aggregated into a level",     int'(n_agg),  1);
       check_min("C6 shared level kept, order died",    int'(n_kept), 1);

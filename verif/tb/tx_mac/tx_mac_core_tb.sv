@@ -234,7 +234,7 @@ module tx_mac_core_tb;
       end
     end
     check_int({label, " 7x preamble 0x55"}, bad, 0);
-    check_int({label, " SFD 0xD5"}, int'(frame_buf[7]), 8'hD5);
+    check_int({label, " SFD 0xD5"}, int'(frame_buf[7]), 32'hD5);
 
     // Layer 2 header
     bad = 0;

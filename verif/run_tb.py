@@ -10,13 +10,15 @@
     python verif/run_tb.py parser -v                also stream the simulator output
     python verif/run_tb.py parser --gui             xsim waveform window (xsim only)
     python verif/run_tb.py --synth integration      xsim with the real Xilinx primitives
+    python verif/run_tb.py --lint                   Verilator lint of every bench, no build,
+                                                  fails on any warning
     python verif/run_tb.py --seeds 1 20             seed sweep of the random benches (-j sets
                                                   how many seeds run at once on Verilator)
     python verif/run_tb.py --random-seeds 3         3 random seeds per random bench, printed for replay
     python verif/run_tb.py --sim verilator --random-seeds 16 -j 4
                                                   16 seeds, 4 runs at once (Verilator only)
-    python verif/run_tb.py --sim verilator --coverage   line, branch and SVA cover
-                                                  coverage of rtl/ (Verilator only)
+    python verif/run_tb.py --sim verilator --coverage   line and branch coverage of rtl/
+                                                  (Verilator only)
     python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle
                                                   also expression and port toggle coverage
                                                   (a measurement, slower build and run)
@@ -107,6 +109,13 @@ XBIN_GLOBS = [
 
 SUMMARY_RE = re.compile(r"(\d+) checks, (\d+) failures")
 SVA_FAIL_RE = re.compile(r"\[SVA-FAIL\]|Assertion failed")
+SVA_COVER_RE = re.compile(r"\[SVA-COVER\]\s+(\S+)\s+(\w+)\s+(\d+)")
+SVA_DIR = os.path.join(REPO, "verif", "tb", "sva")
+LINT_WARN_RE = re.compile(r"^%Warning-(\w+): (.*)$", re.M)
+LINT_WAIVERS = "verif/verilator_waivers.vlt"     # relative to the repo, the cwd of --lint
+LINT_ERROR_RE = re.compile(r"^%Error.*$", re.M)
+PROGRESS_SECONDS = 60            # a seed sweep prints a progress line this often
+SEEDS_SHOWN = 8                  # longer seed lists that are not a range are not repeated
 EXCERPT_RE = re.compile(r"\[FAIL\]|\[SVA-FAIL\]|Assertion failed")
 COV_TOTAL_RE = re.compile(r"coverage total: ([0-9.]+%)")
 
@@ -406,7 +415,7 @@ def parse_log(text):
                 hit += 1
         except ValueError:
             pass
-    note = "SVA %d/%d" % (hit, len(cov)) if cov else ""
+    note = "cover SVA %d/%d" % (hit, len(cov)) if cov else ""
     fails += sva_f
     if fails == 0:
         return "PASS", checks, 0, note
@@ -787,6 +796,70 @@ def make_ctx(args, top, crv):
     return ctx
 
 
+def sva_checkers():
+    """{checker module: set of its cover names}, read from the SVA files."""
+    out = {}
+    for path in sorted(glob.glob(os.path.join(SVA_DIR, "*.sv"))):
+        text = read_text(path)
+        mod = re.search(r"^\s*module\s+(\w+)", text, re.M)
+        names = set(re.findall(r"\[SVA-COVER\] %m (\w+)", text))
+        if mod and names:
+            out[mod.group(1)] = names
+    return out
+
+
+def sva_cover_misses(texts):
+    """SVA cover points that no log hit, as "checker cover" strings.
+
+    A cover line names the checker's instance, not its module. The set of cover names an
+    instance prints tells which checker it is, so every instance of one checker adds up,
+    in every bench. Only checkers bound in at least one of these benches count."""
+    checkers = sva_checkers()
+    hits = {}
+    for text in texts:
+        scopes = {}
+        for scope, name, count in SVA_COVER_RE.findall(text):
+            scopes.setdefault(scope, {})[name] = int(count)
+        for scope, covers in scopes.items():
+            mods = [m for m, names in checkers.items() if names == set(covers)]
+            checker = mods[0] if len(mods) == 1 else scope   # no single match, keep the instance
+            for name, count in covers.items():
+                hits[(checker, name)] = hits.get((checker, name), 0) + count
+    return sorted("%s %s" % key for key, count in hits.items() if count == 0)
+
+
+def lint(args, top, order):
+    """Verilator --lint-only on each bench with the build's flags. Fails on any warning.
+
+    A cached build prints no warnings, so this is the one place that shows them all.
+    LINT_WAIVERS waives the few warnings a bench causes in rtl/."""
+    vexe = find_verilator()
+    names = list(args.benches) or list(order)
+    say("verilator lint, %d bench%s, no build" % (len(names), "" if len(names) == 1 else "es"))
+    found = {}                                   # warning text -> benches that print it
+    errors = []
+    for b in names:
+        files = [ln for ln in read_filelist(b) if ln and not ln.startswith("#")]
+        cmd = [vexe, "--lint-only", "--timing", "--assert", "-sv", "-Wno-fatal",
+               "--timescale", "1ns/1ps", "--top-module", top[b], LINT_WAIVERS] + files
+        res = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, errors="replace")
+        text = res.stdout + res.stderr
+        for kind, msg in LINT_WARN_RE.findall(text):
+            found.setdefault("%%Warning-%s: %s" % (kind, msg), []).append(b)
+        if res.returncode:
+            errors += ["%s: %s" % (b, ln) for ln in LINT_ERROR_RE.findall(text)] or ["%s: exit code %d" % (b, res.returncode)]
+    for msg in sorted(found):
+        say("  %s  (%s)" % (msg, ", ".join(found[msg])))
+    for line in errors:
+        say("  " + line)
+    if found or errors:
+        say(paint("FAILED", 31) + ": %d warning%s, %d error%s" % (len(found), "" if len(found) == 1 else "s",
+                                                                len(errors), "" if len(errors) == 1 else "s"))
+        return 1
+    say(paint("PASSED", 32) + ": no warnings")
+    return 0
+
+
 def regression(args, top, order, slow, crv):
     skipped = []
     if args.benches:
@@ -852,14 +925,25 @@ def regression(args, top, order, slow, crv):
         for b in first + run_list:           # long ones first, each bench once
             if b in run_list and b not in launch:
                 launch.append(b)
-        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        pool = ThreadPoolExecutor(max_workers=args.jobs)
+        try:
             futs = {n: pool.submit(run_bench, n, ctx) for n in launch}
             for name in run_list:
                 try:
-                    res = futs[name].result()
+                    res = wait_result(futs[name])
                 except Exception:
                     res = Result("LOST")
                 account(name, res)
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)   # Ctrl-C drops the benches not started
+            raise
+        finally:
+            pool.shutdown(wait=True)
+
+    # A whole-suite run also checks that every SVA cover point happened in some bench
+    misses = []
+    if not args.benches:
+        misses = sva_cover_misses(read_text(log_path(ctx.sim, b)) for b in run_list)
 
     wall = int(time.time() - t_start)
     quick = ""
@@ -867,12 +951,14 @@ def regression(args, top, order, slow, crv):
         quick = "QUICK RUN, not a full regression: skipped " + " ".join(skipped)
     logdir = "verif/build/logs/%s/" % args.sim
     say(table_rule(width))
-    if not failed:
+    if not failed and not misses:
         say()
         say(paint("PASSED", 32) + ": %d of %d benches, %s checks, %s wall"
             % (n, n, fmt_num(total_checks), fmt_time(wall)))
         if quick:
             say(quick)
+        if not args.benches:
+            say("SVA cover: every cover point happened in at least one bench")
         say("Logs: " + logdir)
         if ctx.coverage:
             coverage_report(ctx, run_list)
@@ -880,9 +966,15 @@ def regression(args, top, order, slow, crv):
     say("  %d passed, %d failed    %s checks    %s wall"
         % (n - len(failed), len(failed), fmt_num(total_checks), fmt_time(wall)))
     say()
-    say(paint("FAILED", 31) + ": " + " ".join(nm for nm, _ in failed))
+    if failed:
+        say(paint("FAILED", 31) + ": " + " ".join(nm for nm, _ in failed))
     for nm, res in failed:
         report_failure(nm, res, args.quiet, ctx.sim)
+    if misses:
+        say(paint("FAILED", 31) + ": %d SVA cover point%s no bench hit (verif/README.md, \"Assertions (SVA)\")"
+            % (len(misses), "" if len(misses) == 1 else "s"))
+        for miss in misses:
+            say("    " + miss)
     if quick:
         say(quick)
     say("Logs: " + logdir)
@@ -1261,12 +1353,17 @@ def print_xcrg_report(rpt):
 def seeds_label(seeds):
     """The seeds as a range when they are consecutive, else as a list."""
     if len(seeds) > 1 and seeds[-1] - seeds[0] + 1 == len(seeds) and list(seeds) == sorted(seeds):
-        return "%d..%d" % (seeds[0], seeds[-1])
-    return " ".join(str(s) for s in seeds)
+        return "seeds %d..%d" % (seeds[0], seeds[-1])
+    if len(seeds) > SEEDS_SHOWN:                 # random seeds, printed in full once at the start
+        return "%d random seeds (listed above)" % len(seeds)
+    return "seeds " + " ".join(str(s) for s in seeds)
 
 
-def run_one_seed(ctx, b, t, wd, wd_show, exe, s, plusargs):
-    """One seed of one built bench. Returns (printed line, failure entry or None)."""
+def run_one_seed(ctx, b, t, wd, wd_show, exe, s, plusargs, tag=None):
+    """One seed of one built bench. Returns (printed line, failure entry or None).
+
+    tag starts the printed line, such as "[2/4 alpha_engine_crv] seed 37/100 1685736396"."""
+    head = "  " + (tag or "seed %-4d %-17s" % (s, b))
     logp = os.path.join(wd, "run_seed%d.log" % s)
     with open(logp, "w", encoding="utf-8") as logf:
         if ctx.sim == "xsim":
@@ -1282,8 +1379,7 @@ def run_one_seed(ctx, b, t, wd, wd_show, exe, s, plusargs):
     sums = SUMMARY_RE.findall(text)
     cov = COV_TOTAL_RE.findall(text)
     if not sums:
-        line = ("  seed %-4d %-17s NO SUMMARY (crash/timeout? see %s/run_seed%d.log)"
-                % (s, b, wd_show, s))
+        line = head + " NO SUMMARY (crash/timeout? see %s/run_seed%d.log)" % (wd_show, s)
         return line, (s, "seed %d  %s  NO-SUMMARY" % (s, b), b)
     summary = "%s checks, %s failures" % sums[-1]
     if cov:
@@ -1297,25 +1393,28 @@ def run_one_seed(ctx, b, t, wd, wd_show, exe, s, plusargs):
         summary += ", exit code %d" % rc
         f += 1
     if f:
-        line = "  seed %-4d %-17s %s  (%s)" % (s, b, paint("FAIL", 31), summary)
+        line = "%s %s  (%s)" % (head, paint("FAIL", 31), summary)
         return line, (s, "seed %d  %s  (%s)" % (s, b, summary), b)
-    return "  seed %-4d %-17s %s    (%s)" % (s, b, paint("ok", 32), summary), None
+    return "%s %s    (%s)" % (head, paint("ok", 32), summary), None
 
 
-def wait_result(fut):
-    """fut.result() that still sees Ctrl-C on Windows, where a bare wait ignores it before Python 3.14."""
+def wait_result(fut, tick=None):
+    """fut.result() that still sees Ctrl-C on Windows, where a bare wait ignores it before Python 3.14.
+
+    tick, if given, is called on every wait, so the caller can print progress."""
     while True:
         try:
             return fut.result(timeout=0.5)
         except FutureTimeout:
-            pass
+            if tick:
+                tick()
 
 
 def run_seeds(args, top, crv, seeds):
     benches = list(dict.fromkeys(args.benches or crv))   # a bench named twice runs once
     fails_list = []
     runs = 0
-    say("CRV regression: seeds %s, benches: %s (%s)" % (seeds_label(seeds), " ".join(benches), args.sim))
+    say("CRV regression: %s, benches: %s (%s)" % (seeds_label(seeds), " ".join(benches), args.sim))
     if args.plusargs:
         say("extra plusargs: " + " ".join(args.plusargs))
     # xsim runs of one bench share its work dir (xsim.dir, coverage db), so they
@@ -1339,27 +1438,56 @@ def run_seeds(args, top, crv, seeds):
 
     def build_one(b):
         """Build one bench. Returns (built ok, Verilator executable or None)."""
+        t_build = time.time()
         with open(os.path.join(wds[b], "build.log"), "w", encoding="utf-8") as logf:
             try:
                 if args.sim == "xsim":
-                    return ctx.xsim.compile(b, top[b], wds[b], logf) == 0, None
-                rc, exe = verilator_build(ctx.vexe, b, top[b], ctx.cc_jobs, logf)
-                return rc == 0, exe
+                    built_ok, exe = ctx.xsim.compile(b, top[b], wds[b], logf) == 0, None
+                else:
+                    rc, exe = verilator_build(ctx.vexe, b, top[b], ctx.cc_jobs, logf)
+                    built_ok = rc == 0
             except Exception as e:         # a crashed build shows as BUILD FAILED, not a traceback
                 logf.write("\nbuild crashed: %s: %s\n" % (type(e).__name__, e))
-                return False, None
+                built_ok, exe = False, None
+        say("    %s %s (%s)" % ("built" if built_ok else "BUILD FAILED", b, fmt_time(time.time() - t_build)))
+        return built_ok, exe
+
+    # Progress across every queued run, whatever order they finish in
+    bench_width = max(len(b) for b in benches)
+    seed_width = len(str(len(seeds)))
+    progress_at = [time.time()]
+    runs_start = [None]
+
+    def progress():
+        if time.time() - progress_at[0] < PROGRESS_SECONDS or runs_start[0] is None:
+            return
+        progress_at[0] = time.time()
+        flat = [f for b in benches for f in futs.get(b, [])]
+        done = [f for f in flat if f.done()]
+        bad = sum(1 for f in done if f.exception() or f.result()[1])
+        spent = time.time() - runs_start[0]
+        left = "about %s left" % fmt_time(spent / len(done) * (len(flat) - len(done))) if done else "time left not known yet"
+        say("progress: %d/%d runs done, %d failed, %s elapsed, %s"
+            % (len(done), len(flat), bad, fmt_time(spent), left))
+        say("          " + ", ".join("%s %d/%d" % (b, sum(1 for f in futs[b] if f.done()), len(futs[b]))
+                                     for b in benches if b in futs))
 
     # all builds first, then all runs, so slow runs of one bench overlap runs of another
+    futs = {}
     pool = ThreadPoolExecutor(max_workers=par)
     try:
         build_futs = [pool.submit(build_one, b) for b in benches]
         built = dict(zip(benches, [wait_result(f) for f in build_futs]))
-        futs = {}
-        for b in benches:
+        say()
+        runs_start[0] = progress_at[0] = time.time()
+        for bi, b in enumerate(benches, 1):
             if built[b][0]:
                 futs[b] = [pool.submit(run_one_seed, ctx, b, top[b], wds[b],
                                        "verif/build/crv/%s/%s" % (args.sim, b), built[b][1],
-                                       s, args.plusargs) for s in seeds]
+                                       s, args.plusargs,
+                                       "[%d/%d %-*s] seed %*d/%d %-10d" % (bi, len(benches), bench_width, b,
+                                                                          seed_width, si, len(seeds), s))
+                           for si, s in enumerate(seeds, 1)]
         for b in benches:                  # printed in bench then seed order, not finishing order
             wd_show = "verif/build/crv/%s/%s" % (args.sim, b)
             if not built[b][0]:
@@ -1369,7 +1497,7 @@ def run_seeds(args, top, crv, seeds):
                 continue
             for s, fut in zip(seeds, futs[b]):
                 try:
-                    line, fail = wait_result(fut)
+                    line, fail = wait_result(fut, progress)
                 except Exception as e:     # a crashed run shows as LOST and the sweep goes on
                     line = "  seed %-4d %-17s %s  (%s: %s)" % (s, b, paint("LOST", 31), type(e).__name__, e)
                     fail = (s, "seed %d  %s  LOST" % (s, b), b)
@@ -1388,7 +1516,7 @@ def run_seeds(args, top, crv, seeds):
         say("  merged coverage across seeds: xsim only. Each run still checks its own covergroups.")
     say()
     say(paint("-" * 24 + " CRV REGRESSION SUMMARY " + "-" * 24, 90))
-    say("seeds %s  benches: %s  (%d runs, %s)" % (seeds_label(seeds), " ".join(benches), runs, args.sim))
+    say("%s  benches: %s  (%d runs, %s)" % (seeds_label(seeds), " ".join(benches), runs, args.sim))
     where = "logs in verif/build/crv/%s/<bench>/run_seed<N>.log" % args.sim
     if not fails_list:
         say(paint("PASSED", 32) + ": all %d runs" % runs)
@@ -1528,6 +1656,8 @@ def parse_args(argv):
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="also stream the simulator output")
     ap.add_argument("--quick", action="store_true", help="skip the slow benches")
+    ap.add_argument("--lint", action="store_true",
+                    help="Verilator lint of every bench (or the named ones), no build, fails on any warning")
     ap.add_argument("-j", "--jobs", type=jobs_type, default=None, metavar="N",
                     help="benches at once, and in a seed sweep seeds at once "
                          "(Verilator only, xsim runs one seed at a time) (1 to %d); "
@@ -1540,7 +1670,7 @@ def parse_args(argv):
     ap.add_argument("--random-seeds", type=int, metavar="N",
                     help="N fresh random seeds for the random benches, printed for replay")
     ap.add_argument("--coverage", action="store_true",
-                    help="Verilator line, branch and SVA cover coverage of rtl/, merged "
+                    help="Verilator line and branch coverage of rtl/, merged "
                          "into verif/build/coverage")
     ap.add_argument("--cov-dir", default=None, metavar="DIR",
                     help="write coverage results to DIR (repo-relative) instead of "
@@ -1647,10 +1777,14 @@ def main(argv=None):
         if args.seeds:
             ap.error("--seeds and --random-seeds do not combine")
 
+    if args.lint:
+        args.sim = "verilator"
     if args.sim == "verilator" and IS_WIN:
         return run_in_wsl(argv)
 
     try:
+        if args.lint:
+            return lint(args, top, order)
         if args.gui:
             return run_gui(args, top)
         if args.random_seeds is not None:

@@ -12,8 +12,9 @@
 // ones of that frame. rd_ptr <= confirmed_ptr <= wr_ptr always. A full queue pulses queue_drop.
 //
 // Rate limit. A token bucket gives one token per RATE_PERIOD and each order takes one. A
-// dropped order gives its token back, unless the rate limit dropped it. Refunds are
-// registered, so no pointer subtract sits before the bucket adder.
+// dropped order gives its token back, unless the rate limit dropped it or the kill switch
+// cleared it from the queue. A check refund reaches the bucket at once. Queue refunds are
+// registered and arrive a cycle later, so no pointer subtract sits before the bucket adder.
 //
 // Blacklist. BLACKLIST_N entries (ASCII, space padded to 8 bytes like trade_t.ticker) are
 // fixed at bitstream generation. hw_kill_switch latches until rst_n. It clears the queue and
@@ -216,7 +217,7 @@ module pre_trade_risk_gateway
       refill_pulse <= 0;
       cycle_count  <= '0;
     end else begin
-      if (cycle_count < RATE_PERIOD - 1) begin
+      if (32'(cycle_count) < RATE_PERIOD - 1) begin
         cycle_count  <= cycle_count + 1;
         refill_pulse <= 0;
       end else begin
@@ -228,7 +229,7 @@ module pre_trade_risk_gateway
 
   always_ff @(posedge core_clk) begin: Token_Bucket
     if (~rst_n) begin
-      token_bucket <= RATE_TOKENS;
+      token_bucket <= BUCKET_W'(RATE_TOKENS);
     end else begin
       // next_bucket is only as wide as its range, so the adder's carry chain stays short.
       // It is never negative, as an order takes a token only when one is there.
@@ -301,7 +302,7 @@ module pre_trade_risk_gateway
   assign push_confirmed = push_keep & ~frame_open & (confirmed_ptr == wr_ptr);
   assign flush_count    = wr_ptr - confirmed_ptr;
   assign wr_inc         = wr_ptr + 4'(push_keep);
-  assign bad_next       = (frame_bad ? flush_count : 4'd0) + 4'(push_late | (push_ok & frame_bad));
+  assign bad_next       = (frame_bad ? flush_count : 4'd0) + 4'({push_late | (push_ok & frame_bad)});
 
   always_ff @(posedge core_clk) begin: Order_Queue
     if (~rst_n || kill_switch_violation) begin

@@ -26,7 +26,7 @@
 //
 // Clock is a 200 MHz board_clk and a 125 MHz rgmii_rx_clk. A full pass takes about 90 ms
 // of simulated time and a watchdog stops the run at 150 ms.
-// See TODO.md, "250 MHz and leaner CDC FIFOs".
+// See TODO.md, "Speed up the chip".
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -372,7 +372,7 @@ module clk_rst_gen_tb;
     // T3. A 100 us link flap resets both clock domains and the MMCM but not the PHY, then all recover
     $display("\n[T3] Link flap: RX clock stops for 100 us");
     n0_eth_fall = n_eth_fall;
-    n0_relock   = dut.relock_count;
+    n0_relock   = int'(dut.relock_count);
     @(negedge rgmii_rx_clk);
     t_stop  = $realtime;
     link_up = 1'b0;
@@ -391,13 +391,13 @@ module clk_rst_gen_tb;
     link_up     = 1'b1;
     wait_up();
     check_bringup("T3", t_clk_start);
-    check("T3 relock_count incremented once", dut.relock_count == n0_relock + 1,
+    check("T3 relock_count incremented once", int'(dut.relock_count) == n0_relock + 1,
           $sformatf("(%0d -> %0d)", n0_relock, dut.relock_count));
     #(100_000);
 
     // T4. Lock loss with the RX clock running resets the core and the MMCM, then both recover
     $display("\n[T4] Lock lost while the RX clock keeps running");
-    n0_relock = dut.relock_count;
+    n0_relock = int'(dut.relock_count);
     t_stop    = $realtime;
     force dut.mmcm_locked = 1'b0;
     #(200);
@@ -412,13 +412,13 @@ module clk_rst_gen_tb;
 
     // The clock never stopped, so CLK_STABLE counts from the MMCM reset rise
     check_bringup("T4", t_mrst_rise);
-    check("T4 relock_count incremented once", dut.relock_count == n0_relock + 1,
+    check("T4 relock_count incremented once", int'(dut.relock_count) == n0_relock + 1,
           $sformatf("(%0d -> %0d)", n0_relock, dut.relock_count));
     #(100_000);
 
     // T5. Lock never returns, the MMCM reset is re-run on timeout
     $display("\n[T5] Lock never returns: MMCM reset re-run on timeout");
-    n0_relock    = dut.relock_count;
+    n0_relock    = int'(dut.relock_count);
     n0_mrst_rise = n_mrst_rise;
     n0_core_rise = n_core_rise;
     force dut.mmcm_locked = 1'b0;
@@ -427,7 +427,7 @@ module clk_rst_gen_tb;
     check("T5 MMCM reset re-run every CLK_STABLE + LOCK_TIMEOUT",
           delta >= STABLE_NS + TIMEOUT_NS && delta < STABLE_NS + TIMEOUT_NS + STEP_NS,
           $sformatf("(%s)", us(delta)));
-    check("T5 relock_count counts each attempt", dut.relock_count == n0_relock + 3,
+    check("T5 relock_count counts each attempt", int'(dut.relock_count) == n0_relock + 3,
           $sformatf("(%0d -> %0d)", n0_relock, dut.relock_count));
     check("T5 core_rst_n never released without lock",
           n_core_rise == n0_core_rise && core_rst_n === 1'b0 && phy_rst_n === 1'b0);
@@ -438,7 +438,7 @@ module clk_rst_gen_tb;
 
     // T6a. The RX clock stops while the MMCM waits for lock (lock held low), the watchdog restarts at once
     $display("\n[T6a] RX clock stops while waiting for lock");
-    n0_relock = dut.relock_count;
+    n0_relock = int'(dut.relock_count);
     force dut.mmcm_locked = 1'b0;
     wait (seq_i == 1);  // S_WAIT_LOCK, reached after the lock loss and CLK_STABLE
     #(10_000);
@@ -448,7 +448,7 @@ module clk_rst_gen_tb;
     check("T6a back to waiting for the clock, MMCM in reset long before the lock timeout",
           int'(dut.seq) == 0 && dut.mmcm_rst_q === 1'b1);
     check("T6a relock_count counts the lock loss and the clock loss",
-          dut.relock_count == n0_relock + 2, $sformatf("(%0d -> %0d)", n0_relock, dut.relock_count));
+          int'(dut.relock_count) == n0_relock + 2, $sformatf("(%0d -> %0d)", n0_relock, int'(dut.relock_count)));
     release dut.mmcm_locked;
     t_clk_start = $realtime;
     link_up     = 1'b1;
@@ -458,7 +458,7 @@ module clk_rst_gen_tb;
 
     // T6b. The RX clock stops while mmcm_locked still reads high, the clock watchdog alone resets both domains
     $display("\n[T6b] RX clock stops, lock still reads high");
-    n0_relock = dut.relock_count;
+    n0_relock = int'(dut.relock_count);
     force dut.mmcm_locked = 1'b1;
     @(negedge rgmii_rx_clk);
     t_stop  = $realtime;
@@ -470,7 +470,7 @@ module clk_rst_gen_tb;
     delta = t_phy_fall - t_stop;
     check("T6b phy_rst_n asserted by the clock watchdog", delta >= 0 && delta < STEP_NS,
           $sformatf("(%0.1f ns)", delta));
-    check("T6b relock_count incremented once", dut.relock_count == n0_relock + 1,
+    check("T6b relock_count incremented once", int'(dut.relock_count) == n0_relock + 1,
           $sformatf("(%0d -> %0d)", n0_relock, dut.relock_count));
     release dut.mmcm_locked;
     t_clk_start = $realtime;

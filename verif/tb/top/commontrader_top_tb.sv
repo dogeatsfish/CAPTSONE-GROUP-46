@@ -24,7 +24,7 @@
 //
 // It runs about 0.14 ms of simulated time, or about 26 ms with SYNTH=1, where the real reset
 // and kill timers apply. A watchdog stops it at 200 ms.
-// See TODO.md, "Latency measurement on the board" and "250 MHz and leaner CDC FIFOs".
+// See TODO.md, "Latency measurement on the board" and "Speed up the chip".
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -494,11 +494,11 @@ module commontrader_top_tb
               captured_frame[L2_OFF+8], captured_frame[L2_OFF+9], captured_frame[L2_OFF+10],
               captured_frame[L2_OFF+11]},
               64'h0000_000A_3501_0203);
-    check_hex({label, " ethertype"}, {captured_frame[L2_OFF+12], captured_frame[L2_OFF+13]},
-              16'h0800);
+    check_hex({label, " ethertype"}, 64'({captured_frame[L2_OFF+12], captured_frame[L2_OFF+13]}),
+              64'h0800);
 
     // IPv4
-    check_hex({label, " IP version/IHL"}, captured_frame[PAY_OFF], 8'h45);
+    check_hex({label, " IP version/IHL"}, 64'(captured_frame[PAY_OFF]), 64'h45);
     check_int({label, " IP total length"},
               int'({captured_frame[PAY_OFF+2], captured_frame[PAY_OFF+3]}), 77);
     check_int({label, " IP protocol (UDP)"}, int'(captured_frame[PAY_OFF+9]), 17);
@@ -512,21 +512,21 @@ module commontrader_top_tb
               int'({captured_frame[PAY_OFF+24], captured_frame[PAY_OFF+25]}), 57);
 
     // OUCH 5.0 Enter Order
-    check_hex({label, " OUCH type 'O'"},   captured_frame[OUCH_OFF],   8'h4F);
-    check_int({label, " OUCH UserRefNum"}, int'(captured32(OUCH_OFF+1)), int'(exp_userref));
-    check_hex({label, " OUCH side"},       captured_frame[OUCH_OFF+5], exp_side);
-    check_int({label, " OUCH quantity"},   int'(captured32(OUCH_OFF+6)), int'(exp_qty));
-    check_hex({label, " OUCH symbol"},     captured64(OUCH_OFF+10),    exp_symbol);
+    check_hex({label, " OUCH type 'O'"},   64'(captured_frame[OUCH_OFF]),   64'h4F);
+    check_int({label, " OUCH UserRefNum"}, int'(captured32(OUCH_OFF+1)),   int'(exp_userref));
+    check_hex({label, " OUCH side"},       64'(captured_frame[OUCH_OFF+5]), 64'(exp_side));
+    check_int({label, " OUCH quantity"},   int'(captured32(OUCH_OFF+6)),   int'(exp_qty));
+    check_hex({label, " OUCH symbol"},     captured64(OUCH_OFF+10),        exp_symbol);
     check_hex({label, " OUCH price hi 4B (zero-ext)"},
-              captured32(OUCH_OFF+18), 32'h0);
-    check_int({label, " OUCH price"},      int'(captured32(OUCH_OFF+22)), int'(exp_price));
+              64'(captured32(OUCH_OFF+18)), 64'h0);
+    check_int({label, " OUCH price"},      int'(captured32(OUCH_OFF+22)),  int'(exp_price));
 
     // 802.3 FCS residue over the L2 header, the payload and the FCS
     residue = 32'hFFFF_FFFF;
     for (int i = L2_OFF; i < captured_len; i++) begin
       residue = crc32_byte(residue, captured_frame[i]);
     end
-    check_hex({label, " FCS residue (802.3)"}, residue, 32'hDEBB20E3);
+    check_hex({label, " FCS residue (802.3)"}, 64'(residue), 64'hDEBB20E3);
   endtask
 
   // Latency probe (T11), with the STAC-T0 names. ACTIONABLE is tFO - tIND and LIFO is tFO - tLI.
@@ -679,7 +679,7 @@ module commontrader_top_tb
     $display("[LAT] token bucket before the probe: %0d (need %0d)",
              int'(dut.u_risk.token_bucket), LAT_REPS);
     check_int("T11 token bucket covers every repetition",
-              int'(dut.u_risk.token_bucket >= LAT_REPS), 1);
+              int'(int'(dut.u_risk.token_bucket) >= LAT_REPS), 1);
 
     for (int rep = 0; rep < LAT_REPS; rep++) begin
       phase = rep % 5;
@@ -1090,7 +1090,7 @@ module commontrader_top_tb
       int led_before;
       led_before = int'(led_heartbeat_n);
       @(negedge dut.core_clk);
-      force dut.heartbeat_count_q = dut.HEARTBEAT_HALF_CYCLES - 1;
+      force dut.heartbeat_count_q = 27'(dut.HEARTBEAT_HALF_CYCLES - 1);  // the counter is 27 bits
       @(posedge dut.core_clk);
       #1;
       check_int("T12 heartbeat LED flips at the half period", int'(led_heartbeat_n), 1 - led_before);

@@ -1,0 +1,17 @@
+`verilator_config
+// Waivers of warnings that a bench causes in rtl/, read by run_tb.py --lint only. A bench
+// lint_off cannot silence them, as the warning points at the RTL line. Each waiver names the
+// rule, the file and the one variable or line, so the same warning anywhere else still fails.
+
+// risk_gateway_tb sets MAX_QTY to -1 on one instance to turn the quantity check off, which
+// makes the quantity compare constant there
+lint_off -rule CMPCONST -file "*rtl/risk_gateway/pre_trade_risk_gateway.sv" -lines 119
+
+// commontrader_top_tb forces these counters to their last value, to test saturation, the
+// heartbeat LED and the timestamp wrap without running for seconds. A force counts as a second
+// driver.
+lint_off -rule MULTIDRIVEN -file "*rtl/top/commontrader_top.sv" -match "*'order_drop_count'*"
+lint_off -rule MULTIDRIVEN -file "*rtl/top/commontrader_top.sv" -match "*'rx_bad_frame_count'*"
+lint_off -rule MULTIDRIVEN -file "*rtl/top/commontrader_top.sv" -match "*'heartbeat_count_q'*"
+lint_off -rule MULTIDRIVEN -file "*rtl/top/commontrader_top.sv" -match "*'rx_bad_flash_count_q'*"
+lint_off -rule MULTIDRIVEN -file "*rtl/common/timestamp_counter.sv" -match "*'timestamp_now'*"

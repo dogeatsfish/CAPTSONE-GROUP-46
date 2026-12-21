@@ -199,8 +199,8 @@ module order_book_array
 
     // A removal shifts the target and below up. An insert shifts below it down.
     for (int unsigned level = 0; level < NUM_LEVELS; level++) begin
-      shift_en_d[level] = do_shift && (level > target_level_q || (remove_d && level == target_level_q));
-      write_en_d[level] = do_write && (level == target_level_q);
+      shift_en_d[level] = do_shift && (level > 32'(target_level_q) || (remove_d && level == 32'(target_level_q)));
+      write_en_d[level] = do_write && (level == 32'(target_level_q));
     end
   end
 

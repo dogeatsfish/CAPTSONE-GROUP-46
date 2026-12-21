@@ -286,7 +286,7 @@ module rx_mac_core
           state_d = IDLE;  // a runt, too short to carry a payload byte
         end else if (ethertype_drop_q) begin
           state_d = DROP_FRAME;
-        end else if (header_count_q < STREAM_START_COUNT) begin
+        end else if (32'(header_count_q) < STREAM_START_COUNT) begin
           state_d = STRIP_HEADER;  // 19 valid bytes, the 14 header bytes and the 5 window fill
         end else begin
           state_d = STREAM_PAYLOAD;

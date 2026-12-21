@@ -13,7 +13,7 @@
 //
 // Clock is s_axis_aclk for the write (slave) side, s_axis_almost_full included,
 // and m_axis_aclk for the read (master) side. Latency is that of cdc_fifo.
-// See TODO.md, "250 MHz and leaner CDC FIFOs".
+// See TODO.md, "Speed up the chip".
 //==============================================================================
 
 module axis_cdc_fifo #(

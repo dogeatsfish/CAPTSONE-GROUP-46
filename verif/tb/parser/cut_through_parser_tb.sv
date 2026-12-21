@@ -175,7 +175,7 @@ module cut_through_parser_tb
   localparam int BOOK_BUSY_CYCLES = 9;
 
   int busy_cycles_left = 0;     // cycles the book stays busy
-  int update_pending   = 0;     // an update is held high waiting for tready
+  bit update_pending   = 1'b0;     // an update is held high waiting for tready
   bit tready_always    = 1'b0;  // 1 gives an always-ready book
   bit tready_block     = 1'b0;  // 1 holds the book busy, tready forced low
 
@@ -759,7 +759,7 @@ module cut_through_parser_tb
     clear_verdicts();
     for (int k = 0; k < 2; k++) begin
       build_encap(16'd1);
-      itch_add(16'd15, 64'd1064 + k, "B", 32'd10, STOCK, 32'd8000000);
+      itch_add(16'd15, 64'd1064 + 64'(k), "B", 32'd10, STOCK, 32'd8000000);
       finalize_packet();
       packet[27] = packet[27] ^ 8'h5A;
       send_packet();

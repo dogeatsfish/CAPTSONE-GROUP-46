@@ -437,8 +437,8 @@ caught by: TEST 8d Both counted as corrupt drops
 name: t_gw_rst_bucket
 bench: risk_gateway
 file: rtl/risk_gateway/pre_trade_risk_gateway.sv
-find: token_bucket <= RATE_TOKENS;
-replace: token_bucket <= '0;
+find: if (~rst_n) begin\n      token_bucket <= BUCKET_W'(RATE_TOKENS);
+replace: if (~rst_n) begin\n      token_bucket <= '0;
 caught by: TEST 1 Valid Trade (the first order is rate limited)
 
 # high product bits dropped from the value check
@@ -1395,8 +1395,8 @@ caught by: alpha_engine_crv M1 dut_ema order, a pick with the ask below the bid 
 name: rv_ae_inventory_16bit
 bench: alpha_engine_crv
 file: rtl/alpha_engine/alpha_engine_core.sv
-find: + (s0_inventory >>> SKEW_SHIFT);
-replace: + (signed'(s0_inventory[15:0]) >>> SKEW_SHIFT);
+find: + WORK_W'(s0_inventory >>> SKEW_SHIFT);
+replace: + WORK_W'(signed'(s0_inventory[15:0]) >>> SKEW_SHIFT);
 caught by: alpha_engine_crv M1 dut_ema order, a position past 16 bits signed (cp_wide_position)
 
 # the order quantity logic is 16 bits wide
@@ -1414,6 +1414,106 @@ file: rtl/alpha_engine/alpha_engine_core.sv
 find: logic signed [WORK_W-1:0] s1_ema_delta;
 replace: logic signed [15:0]        s1_ema_delta;
 caught by: alpha_engine_crv M2 dut_ema predicted order missing, decisions after a mid past 16 bits signed from its average (cp_wide_move)
+
+# alpha_engine, a sell needs cash too
+name: ae_crv_sell_needs_cash
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: : (do_sell && s2_bid_has_qty && s2_cooldown_ok);
+replace: : (do_sell && s2_bid_has_qty && s2_cooldown_ok && s2_has_cash);
+caught by: alpha_engine_crv M2 dut_ema predicted order missing, a sell with no cash
+
+# alpha_engine, a pairs order made by a PAIR_B pick reads the cooldown of PAIR_B, not PAIR_A
+name: ae_crv_pairs_cooldown
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s0_cooldown_ok   <= cooldown_ok[order_asset];
+replace: s0_cooldown_ok   <= cooldown_ok[picked_asset];
+caught by: alpha_engine_crv M2 dut_pairs order the model did not predict, a PAIR_B pick inside the PAIR_A cooldown (x_trigger_outcome)
+
+# alpha_engine, the first leg pick primes the pairs average with 0
+name: ae_crv_spread_prime_zero
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: spread_avg    <= s2_spread_value;
+replace: spread_avg    <= '0;
+caught by: alpha_engine_crv M2 dut_pairs, orders after the pairs average is primed
+
+# alpha_engine, the cooldown lets an order through one strobe cycle early
+name: ae_crv_cooldown_early
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: (cooldown_count[asset] <= COOLDOWN_W'(1))
+replace: (cooldown_count[asset] <= COOLDOWN_W'(2))
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, a buy on the last strobe the cooldown stops (cp_cooldown last_blocked)
+
+# alpha_engine, the cooldown lets an order through one strobe cycle late
+name: ae_crv_cooldown_late
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: (cooldown_count[asset] <= COOLDOWN_W'(1))
+replace: (cooldown_count[asset] == '0)
+caught by: alpha_engine_crv M2 dut_ema predicted order missing, a buy on the first strobe the cooldown lets through (cp_cooldown first_open)
+
+# alpha_engine, an order does not clear cooldown_ok at once, so a strobe 4 cycles later reads it open
+name: ae_crv_cooldown_no_override
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: cooldown_ok[s2_asset]    <= (RATE_LIMIT == 0);
+replace: // cooldown_ok left to the countdown
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, a buy MIN_GAP_CYCLES after an order of its asset (cp_cooldown min_gap)
+
+# alpha_engine, the order carries the timestamp of the traded asset, not the picked one
+name: ae_crv_pairs_timestamp
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s0_timestamp     <= tob_timestamp[picked_asset];
+replace: s0_timestamp     <= tob_timestamp[order_asset];
+caught by: alpha_engine_crv M1 dut_pairs order timestamp, a pairs order made by a PAIR_B pick (x_trigger_outcome)
+
+# alpha_engine, S0 reads the pairs average one cycle late, stale for a leg pick 4 cycles after a leg pick
+name: ae_crv_spread_avg_late
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: logic                     spread_primed;
+replace: logic                     spread_primed;\n  logic signed [WORK_W-1:0] spread_avg_late;\n  always_ff @(posedge core_clk) begin\n    spread_avg_late <= spread_avg;\n  end
+find: s0_spread_avg    <= spread_avg;
+replace: s0_spread_avg    <= spread_avg_late;
+caught by: alpha_engine_crv M1 or M2 dut_pairs, a leg pick MIN_GAP_CYCLES after a leg pick (cp_min_legs)
+
+# alpha_engine, S0 reads the EMA average two cycles late, stale for a pick 4 cycles after a pick of the same asset
+name: ae_crv_ema_avg_two_late
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: logic                     ema_primed [NUM_ASSETS];
+replace: logic                     ema_primed [NUM_ASSETS];\n  logic signed [WORK_W-1:0] ema_avg_late1 [NUM_ASSETS];\n  logic signed [WORK_W-1:0] ema_avg_late2 [NUM_ASSETS];\n  always_ff @(posedge core_clk) begin\n    ema_avg_late1 <= ema_avg;\n    ema_avg_late2 <= ema_avg_late1;\n  end
+find: s0_ema_avg       <= ema_avg[picked_asset];
+replace: s0_ema_avg       <= ema_avg_late2[picked_asset];
+caught by: alpha_engine_crv M1 or M2 dut_ema, a pick MIN_GAP_CYCLES after a pick of the same asset (cp_min_same_asset)
+
+# alpha_engine, the inventory lean shifts a short position with zeros, so it leans like a huge long one
+name: ae_crv_skew_logical
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: + WORK_W'(s0_inventory >>> SKEW_SHIFT);
+replace: + WORK_W'(s0_inventory >> SKEW_SHIFT);
+caught by: alpha_engine_crv M1 or M2 dut_skew, a decision on a short position (SKEW_SHIFT nonzero)
+
+# alpha_engine, the inventory lean rounds a short position toward 0, not down
+name: ae_crv_skew_round_to_zero
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: + WORK_W'(s0_inventory >>> SKEW_SHIFT);
+replace: + WORK_W'(s0_inventory / (32'sd1 <<< SKEW_SHIFT));
+caught by: alpha_engine_crv M2 dut_skew, a signal one past -THRESHOLD or at THRESHOLD from a short position the lean rounds down (cp_skew_round)
+
+# alpha_engine, the depth read port is enabled though no strategy reads depth
+name: ae_crv_depth_rd_en
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: assign depth_rd_en   = 1'b0;
+replace: assign depth_rd_en   = 1'b1;
+caught by: alpha_engine_crv M4 cycles with the depth port not at 0, every engine
 
 # risk gateway, an order of exactly MAX_ORDER_VAL is dropped
 name: rg_crv_value_at_cap

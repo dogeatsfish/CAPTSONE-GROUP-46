@@ -76,7 +76,7 @@ module portfolio_state
   assign trade_asset = asset_of(trade_in.ticker);
 
   logic valid_trade;  // a trade for a known asset
-  assign valid_trade = s_axis_tx_tvalid && (trade_asset < NUM_ASSETS);
+  assign valid_trade = s_axis_tx_tvalid && (32'(trade_asset) < NUM_ASSETS);
 
   // The position of every asset, and the cash.
   // Keep this order. With cash first, xsim crashes at time 0.
@@ -274,7 +274,7 @@ module portfolio_state
           div_denominator[p_asset[4]] <= (p4_pos + signed'(p_quantity[4]));
           div_quotient[p_asset[4]]    <= '0;
           div_remainder[p_asset[4]]   <= {32'd0, new_total[63:32]};
-          div_bits_left[p_asset[4]]   <= DIV_BITS;
+          div_bits_left[p_asset[4]]   <= 6'(DIV_BITS);
         end
       end else begin
         if (!(p4_pos > 0)) begin  // opening or adding to a short
@@ -284,7 +284,7 @@ module portfolio_state
           div_denominator[p_asset[4]] <= (-p4_pos + signed'(p_quantity[4]));
           div_quotient[p_asset[4]]    <= '0;
           div_remainder[p_asset[4]]   <= {32'd0, new_total[63:32]};
-          div_bits_left[p_asset[4]]   <= DIV_BITS;
+          div_bits_left[p_asset[4]]   <= 6'(DIV_BITS);
         end
       end
     end
@@ -318,8 +318,8 @@ module pipelined_mult_32x32 (
   always_ff @(posedge clk) begin
     a_lo_q <= signed'({2'b00, a[15:0]});
     b_lo_q <= signed'({2'b00, b[15:0]});
-    a_hi_q <= signed'(a[31:16]);
-    b_hi_q <= signed'(b[31:16]);
+    a_hi_q <= 18'(signed'(a[31:16]));
+    b_hi_q <= 18'(signed'(b[31:16]));
   end
 
   // Partial products, forced into DSP48E1 blocks

@@ -21,7 +21,7 @@
 // Clock is wr_clk for the write side and rd_clk for the read side. After a write to an empty
 // FIFO, rd_empty falls on the third rd_clk edge, or the fourth if the first stage misses the
 // change. wr_full and rd_empty come out of reset as 0 and 1.
-// See TODO.md, "250 MHz and leaner CDC FIFOs".
+// See TODO.md, "Speed up the chip".
 //==============================================================================
 
 module cdc_fifo #(

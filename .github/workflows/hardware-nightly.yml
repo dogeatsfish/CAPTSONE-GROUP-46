@@ -20,9 +20,28 @@ env:
 
 jobs:
   nightly:
-    name: Long random runs and mutants (Verilator)
+    name: ${{ matrix.part }} (Verilator)
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 60
+
+    # Six jobs on six machines at once. Each random bench gets 100 random seeds of long runs,
+    # 10 times its default length, and the mutants are split in two halves.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: order_book_crv
+            cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 order_book_crv +NTXN=20000
+          - part: alpha_engine_crv
+            cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 alpha_engine_crv +NUPD=30000
+          - part: risk_gateway_crv
+            cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 risk_gateway_crv +NORD=30000
+          - part: integration_crv
+            cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 integration_crv +NPKT_A=800 +NPKT_B=200 +NPKT_C=300
+          - part: mutants-1
+            cmd: python3 verif/mutate.py -j 4 --shard 1/2
+          - part: mutants-2
+            cmd: python3 verif/mutate.py -j 4 --shard 2/2
     steps:
       - uses: actions/checkout@v7
 
@@ -56,43 +75,61 @@ jobs:
       - name: Install ccache
         run: sudo apt-get install -y ccache || (sudo apt-get update && sudo apt-get install -y ccache)
 
-      # The key has its own prefix, so the mutant builds never fill the cache that pull requests restore.
+      # Each job keeps its own cache, under a prefix pull requests never restore. A first run
+      # starts from the pull request cache instead.
       - name: Restore the compile cache
-        uses: actions/cache@v6
+        id: ccache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: nightly-ccache-${{ github.sha }}
+          key: nightly-ccache-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            nightly-ccache-
+            nightly-ccache-${{ matrix.part }}-
             ccache-
 
-      # Each bench reads only its own length plusargs and ignores the others.
-      - name: Run the random benches on 100 random seeds with long runs
-        env:
-          OBJCACHE: ccache
-          CCACHE_MAXSIZE: 1G
-        timeout-minutes: 70
-        run: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 +NTXN=20000 +NPKT_A=240 +NPKT_B=60 +NPKT_C=90 +NUPD=12000 +NORD=12000
+      # mutate.py keeps each mutant's finished simulator. A mutant whose RTL and bench did not
+      # change since the last night skips its build.
+      - name: Restore the mutant simulators
+        id: mutcache
+        if: startsWith(matrix.part, 'mutants')
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/commontrader-verilator-mut
+          key: nightly-mut-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            nightly-mut-${{ matrix.part }}-
 
-      # Runs even when the random runs failed.
-      - name: Run every mutant
-        if: ${{ !cancelled() }}
-        timeout-minutes: 70
+      - name: Run ${{ matrix.part }}
         env:
           OBJCACHE: ccache
           CCACHE_MAXSIZE: 1G
-        run: python3 verif/mutate.py -j 4
+        run: ${{ matrix.cmd }}
 
       - name: Show the compile cache hit rate
         if: always()
         run: ccache --show-stats
 
-      # A step that hits its time limit counts as failed, so its logs are kept too.
+      # The caches are saved even when the run failed, so the next night does not start cold.
+      - name: Save the compile cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+      - name: Save the mutant simulators
+        if: always() && startsWith(matrix.part, 'mutants')
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/commontrader-verilator-mut
+          key: ${{ steps.mutcache.outputs.cache-primary-key }}
+
+      # A job that hits its time limit is cancelled, so its logs are kept then too.
       - name: Keep the logs of a failed run
         if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: nightly-logs
+          name: nightly-logs-${{ matrix.part }}
           path: |
             verif/build/crv/verilator/*/*.log
             verif/build/mutants/report.txt

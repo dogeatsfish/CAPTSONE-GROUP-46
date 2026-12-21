@@ -151,6 +151,7 @@ Port names never change.
 - Do not keep logic that can never matter. A redundant term makes a reader hunt for a special case that does not exist. If a guard is needed only for the language (such as an index that would be -1), say so in a trailing comment. Handling a reserved encoding is not redundant. Say what it catches.
 - Pulses are cleared at the top of the clocked block every cycle, then set by the state that needs them.
 - Loop variables are `int unsigned`.
+- No Verilator warnings. `python verif/run_tb.py --lint` must pass, and CI runs it. Fix a warning with an explicit width or cast. When a warning can't be fixed, such as a comparison that is constant only for one parameter value, put `// verilator lint_off <RULE>` on the line above with the reason in a trailing comment, and `// verilator lint_on <RULE>` on the line after. A warning that a bench causes in `rtl/`, such as a `force` on a register, goes in `verif/verilator_waivers.vlt` instead, with the bench named, so the RTL stays clean.
 
 ## 8. Layout
 
@@ -241,6 +242,7 @@ Use it on every file, whether a person or an agent wrote it. It lists what is mo
 
 - [ ] One statement per line, every `if` with `begin` and `end`.
 - [ ] Every `case` has a `default`.
+- [ ] `python verif/run_tb.py --lint` shows no warnings, and every `lint_off` says why.
 - [ ] No bare numbers outside section 6's exceptions, literals sized as section 6 says.
 - [ ] No redundant logic, and a value used twice is computed once.
 - [ ] Every `max_fanout`, `ASYNC_REG`, register stage and reset is still there, unchanged, and `max_fanout` sits on registers only.

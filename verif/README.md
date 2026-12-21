@@ -17,46 +17,48 @@ python verif/run_tb.py                              # all 17 on xsim, about 10 m
 python verif/run_tb.py --list                       # bench names
 python verif/run_tb.py parser -v                    # also print the simulator output
 python verif/run_tb.py parser --gui                 # xsim: open the waveform viewer
+python verif/run_tb.py --lint                       # Verilator warnings in every bench, about 1 min
 python verif/run_tb.py --clean                      # empty verif/build
 ```
 
-`--quick` skips `board_mirror`, and `-j N` runs N benches at once. A plusarg is a run-time option written `+NAME=value`, and the script passes it to every bench. `--clean-all` also deletes the WSL build caches, so the next Verilator run rebuilds everything. `--help` lists the rest.
+`--quick` skips `board_mirror`, and `-j N` runs N benches at once. A plusarg is a run-time option written `+NAME=value`, and the script passes it to every bench. `--clean-all` also deletes the WSL build caches, so the next Verilator run rebuilds everything. `--lint` must show no warnings. It also reads `verilator_waivers.vlt`, which waives the few warnings a bench causes in `rtl/`, such as a `force` on a register. `--help` lists the rest.
 
 ## Reading the output
 
 ```text
   bench               checks   fails    time   result
   --------------------------------------------------------
-  risk_gateway           199       0     20s   pass   SVA 18/20
+  risk_gateway           199       0     20s   pass   cover SVA 18/20
   --------------------------------------------------------
 
 PASSED: 1 of 1 benches, 199 checks, 20s wall
 Logs: verif/build/logs/verilator/
 ```
 
-A bench passes when its last line is `N checks, 0 failures` and its log has no `[SVA-FAIL]`. A bench with no summary line fails. `SVA 18/20` counts the cover points of the [assertion checkers](#assertions-sva). The bench has 20, and 18 of them happened at least once. It is information only and never fails a bench.
+A bench passes when its last line is `N checks, 0 failures` and its log has no `[SVA-FAIL]`. A bench with no summary line fails. `cover SVA 18/20` counts the cover points of the [assertion checkers](#assertions-sva). The bench has 20, and 18 of them happened at least once. A bench never fails on it, because one bench doesn't reach every situation. A run of the whole suite fails if a cover point happened in no bench at all.
 
 Logs are in `verif/build/logs/<simulator>/`. Everything generated goes to `verif/build/`, which is gitignored.
 
-GitHub runs the Verilator suite on every pull request that touches `rtl/` or `verif/` (`.github/workflows/hardware-ci.yml`). It runs the benches with full [coverage](#coverage) and fails if any point is unhit. It also runs the random benches on 16 new [seeds](#random-benches-and-seeds) and checks that `mutants.txt` still matches the RTL. A nightly run (`hardware-nightly.yml`) tries 100 new seeds with longer runs, then runs every mutant. A pull request that changes `hardware-nightly.yml` runs it too, so an edit is tested before it merges.
+GitHub runs the Verilator suite on every pull request that touches `rtl/` or `verif/` (`.github/workflows/hardware-ci.yml`). It runs the benches with full [coverage](#coverage) and fails if any point is unhit. It also fails on any Verilator warning (`--lint`) and checks that `mutants.txt` still matches the RTL. A second job runs at the same time on another machine and tries the random benches on 16 new [seeds](#random-benches-and-seeds). A nightly run (`hardware-nightly.yml`) runs six jobs at once: each random bench on 100 new seeds at 10 times its default length, and every mutant, split in two halves (`mutate.py --shard`). A pull request that changes `hardware-nightly.yml` runs it too, so an edit is tested before it merges.
 
 ### Before a push
 
-Day to day, run only the Verilator suite. Once before a push, run these four.
+Day to day, run only the Verilator suite. Once before a push, run these five.
 
 | Step | Command                                                                    | Time                                  |
 | ---- | -------------------------------------------------------------------------- | ------------------------------------- |
-| 1    | `python verif/run_tb.py` (xsim)                                            | about 10 min                          |
-| 2    | `python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle` | 1 min, 3 to 4 cold                    |
-| 3    | `python verif/run_tb.py --sim verilator --random-seeds 20`                 | about 5 min, estimate                 |
-| 4    | `python verif/mutate.py`                                                   | about 4 min cached, 13 cold, estimate |
+| 1    | `python verif/run_tb.py --lint`                                            | about 1 min                           |
+| 2    | `python verif/run_tb.py` (xsim)                                            | about 10 min                          |
+| 3    | `python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle` | 1 min, 3 to 4 cold                    |
+| 4    | `python verif/run_tb.py --sim verilator --random-seeds 20`                 | about 5 min, estimate                 |
+| 5    | `python verif/mutate.py`                                                   | about 4 min cached, 13 cold, estimate |
 
 If the push changes `rtl/` or `vivado/constraints/`, also run these two ([`vivado/README.md`](../vivado/README.md), sections 2 and 4). Simulation cannot see a timing miss.
 
 | Step | Command                                                        | Time         |
 | ---- | -------------------------------------------------------------- | ------------ |
-| 5    | `python vivado/scripts/run_lint.py`                            | about 2 min  |
-| 6    | a Vivado build, then `python vivado/scripts/check_warnings.py` | about 40 min |
+| 6    | `python vivado/scripts/run_lint.py`                            | about 2 min  |
+| 7    | a Vivado build, then `python vivado/scripts/check_warnings.py` | about 40 min |
 
 If it changes the chip's decision path, also run `python verif/tools/board_mirror.py prove`, about 2 minutes ([Profit](#profit)). A new bitstream is only needed for a board session or a release.
 
@@ -213,7 +215,7 @@ The score is caught / (mutants − broken − equivalent). Today 188 are caught 
 
 ## Assertions (SVA)
 
-SVA is SystemVerilog Assertions, small checkers that watch signals in every bench. Each `tb/sva/<module>_sva.sv` holds a checker and a `bind`, so every instance of the module is checked in every bench that lists the file. The RTL doesn't change. A failure prints `[SVA-FAIL] <module>.<property>`. A cover point counts how often a situation occurred, and the counts print as `[SVA-COVER]` at the end.
+SVA is SystemVerilog Assertions, small checkers that watch signals in every bench. Each `tb/sva/<module>_sva.sv` holds a checker and a `bind`, so every instance of the module is checked in every bench that lists the file. The RTL doesn't change. A failure prints `[SVA-FAIL] <module>.<property>`. A cover point counts how often a situation occurred, and the counts print as `[SVA-COVER]` at the end. When `run_tb.py` runs the whole suite, with no bench named, it adds up each cover point over every bench and fails if one is still 0. The failure lists the checker and the cover point.
 
 | Checker                  | Checks                                                                                                                   |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------ |

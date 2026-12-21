@@ -15,7 +15,7 @@ When you finish an item, delete it. Code comments refer to an item by its title,
 | 2   | [Configurable markets and strategy](#2-configurable-markets-and-strategy)                               | HW feature | Collins |
 | 3   | [PCIe register file and OUCH ingress](#3-pcie-register-file-and-ouch-ingress)                           | HW feature | Owen    |
 | 4   | [Risk checks that fit the market](#4-risk-checks-that-fit-the-market)                                   | HW feature | HW      |
-| 5   | [250 MHz and leaner CDC FIFOs](#5-250-mhz-and-leaner-cdc-fifos)                                         | HW timing  | Victor  |
+| 5   | [Speed up the chip](#5-speed-up-the-chip)                                                               | HW timing  | HW      |
 | 6   | [Latency measurement on the board](#6-latency-measurement-on-the-board)                                 | HW test    | HW      |
 | 7   | [Symbol identity](#7-symbol-identity)                                                                   | SW         | SW      |
 | 8   | [Price range](#8-price-range)                                                                           | SW         | SW      |
@@ -68,17 +68,18 @@ When you finish an item, delete it. Code comments refer to an item by its title,
 
 ## Hardware timing and testing
 
-### 5. 250 MHz and leaner CDC FIFOs
+### 5. Speed up the chip
 
-- **Problem:** two things cost speed.
-  - The core clock is 225 MHz, not the 250 MHz in the spec.
-  - The two clock-crossing FIFOs add about 45 ns of the 212 ns pin-to-pin latency. They are not strictly needed, because all three clocks are made from the RX clock and their edges line up in a fixed pattern.
-- **Fix:** do the clock first, because it makes the FIFO step simpler.
-  - Clock: shorten the slowest paths listed in `rtl/README.md` (Timing), then keep the order book in one area of the chip (floorplan `u_order_book`). Vivado's DSP pipelining warnings belong here too.
-  - FIFOs: replace each with a plain register handoff. At 250 MHz the core clock is exactly twice the RX clock, so every RX edge lines up with a core edge. At 225 MHz the edges only line up every 40 ns and the closest pair is 0.9 ns apart, so data could only cross on the safe edges. The link watchdog must keep working, because the RX clock stops when the cable is pulled.
-  - Open idea: make the core clock from the 200 MHz board clock. It would survive a pulled cable, but it is not locked to the RX clock, so the FIFOs would have to stay.
-- **Check:** timing is met at 250 MHz (WNS ≥ 0 ns), the benches pass with `SYNTH=1`, and `integration` T11 shows the latency before and after.
-- **Owner:** Victor.
+- **Problem:** the chip takes 212 ns pin to pin (`integration` T11). The record holders reach 13.9 to 44 ns with 10 GbE and no PHY chip, which this board can't do. The changes below fit this FPGA and each cuts part of the 212 ns. They are independent, so HW can take them one at a time. The savings are estimates.
+- **Fix:** any of these.
+  - Clock, about 11 ns. The core runs at 225 MHz, not the 250 MHz in the spec. Shorten the slowest paths listed in `rtl/README.md` (Timing), then keep the order book in one area of the chip (floorplan `u_order_book`). Vivado's DSP pipelining warnings belong here too. Do this before the FIFOs, because it makes that step simpler.
+  - CDC FIFOs, about 45 ns. They are not strictly needed, because all three clocks are made from the RX clock and their edges line up in a fixed pattern. Replace each with a plain register handoff. At 250 MHz the core clock is exactly twice the RX clock, so every RX edge lines up with a core edge. At 225 MHz the edges only line up every 40 ns and the closest pair is 0.9 ns apart, so data could only cross on the safe edges. The link watchdog must keep working, because the RX clock stops when the cable is pulled. An open idea is to make the core clock from the 200 MHz board clock. It would survive a pulled cable, but it is not locked to the RX clock, so the FIFOs would have to stay.
+  - FCS wait, 32 ns. The RX MAC holds every byte for 4 byte-times so that it can strip the 4-byte FCS at the end. Pass the bytes straight through and let the parser stop at the end of the UDP data, which the UDP length gives. The gateway already holds orders until the frame's verdict, and the verdict still comes long before an order reaches the gateway.
+  - Order book, up to about 35 ns. The book takes 10 cycles to report a new top of book. An Add that improves the best price already names the new best, so a fast path can send it to the engine while the book updates. Deletes and executes of the best level still wait for the book. The fast path must give exactly the book's answer, including Adds that join a level.
+  - Risk gateway, about 10 to 20 ns. An order spends 6 cycles in the gateway. Skip the queue register when the queue is empty and the frame is confirmed. Work out the largest allowed quantity when the price changes, instead of multiplying for each order. Every cycle saved must still meet timing.
+  - Speculative send. An order frame starts with about 50 bytes that never change (preamble and the Ethernet, IP and UDP headers), 400 ns at 1 Gb/s. Start sending them before the decision, and end the frame with a bad FCS when there is no trade. The UDP checksum must then be 0, and the latency must be measured to the first byte the decision sets instead of the first preamble byte.
+- **Check:** `integration` T11 shows the latency before and after each change, the benches pass (with `SYNTH=1` for the clock and FIFO changes), and timing is met (WNS ≥ 0 ns).
+- **Owner:** HW.
 
 ### 6. Latency measurement on the board
 

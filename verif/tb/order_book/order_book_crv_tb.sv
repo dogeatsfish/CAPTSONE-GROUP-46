@@ -17,7 +17,8 @@
 //   C9  s_axis_tready is low while an update is held against a busy book
 // Checks at the end.
 //   C6  the total of tob_updated pulses equals the top-of-book changes expected
-//   C7  every coverage bin of cg_book was hit (a top-up phase sends directed updates)
+//   C7  every coverage bin of cg_book was hit. A top-up and a fixed sweep at the end send
+//       directed updates, so no bin depends on the seed.
 //
 // +SEED seeds the run and +NTXN sets the transaction count. The bench prints its seed.
 //   python verif/run_tb.py order_book_crv +SEED=12345
@@ -34,6 +35,7 @@ module order_book_crv_tb
   // Knobs, overridable from the command line
   int unsigned SEED = 32'hC0FFEE01;  // random seed
   int unsigned NTXN = 2000;          // random transactions
+  int plusarg_found;  // return of $value$plusargs, which the bench does not need
 
   localparam int PRICE_TICKS = 24;      // prices per side, more than NUM_LEVELS so books fill
   localparam int PRICE_BASE  = 10_000;  // price of tick 0
@@ -61,7 +63,8 @@ module order_book_crv_tb
     rand int unsigned         red_mode;   // 0 partial, 1 exact, 2 over
     rand bit                  overlap;    // present the next update while busy
 
-    constraint c_sym { sym dist { [0:NUM_ASSETS-1] :/ 90, [NUM_ASSETS:7] :/ 10 }; }
+    constraint c_sym { sym dist { [SYMBOL_W'(0):SYMBOL_W'(NUM_ASSETS-1)] :/ 90,
+                                  [SYMBOL_W'(NUM_ASSETS):SYMBOL_W'(7)] :/ 10 }; }
     constraint c_mt  { mt dist { MSG_ADD := 55, MSG_REDUCE := 35,
                                  MSG_DELETE := 5, MSG_RSVD := 5 }; }
     constraint c_gap { gap_kind dist { GAP_B2B := 30, GAP_SHORT := 35, GAP_LONG := 35 }; }
@@ -562,6 +565,105 @@ module order_book_crv_tb
              n_missing, n_filled);
   endtask
 
+  // Coverage sweep. A fixed run of updates that reaches every bin of cg_book on any seed,
+  // except the x_mt_depth bins that topup() fills. It empties the bid book of SWEEP_ASSET,
+  // then builds it again a level at a time, so each update lands where a bin needs it.
+  localparam int SWEEP_ASSET = 0;                      // asset whose bid book the sweep rebuilds
+  localparam int SWEEP_QTY   = 2;                      // shares of a level, a REDUCE of 1 keeps it
+  localparam int SHORT_GAP   = 2;                      // a gap in the short bin of cp_gap
+  localparam int LONG_GAP    = 5;                      // a gap in the long bin
+  localparam int UPPER_LEVEL = 1;                      // a level in the upper bin of cp_level
+  localparam int LOWER_LEVEL = 8;                      // a level in the lower bin
+  localparam int TOP_TICK    = PRICE_TICKS - 1;        // tick of the best level the sweep builds
+  localparam int DROP_TICK   = TOP_TICK - NUM_LEVELS;  // below every level of the full book
+
+  // Updates of the sweep and the idle cycles before each, in the order sweep() sends them
+  book_update_t sweep_updates [$];
+  int unsigned  sweep_gaps    [$];
+
+  // Price of a tick
+  function automatic logic [PRICE_W-1:0] tick_price(input int unsigned tick);
+    return PRICE_W'(PRICE_BASE + PRICE_STEP * tick);
+  endfunction
+
+  // Queue one update of the sweep
+  function automatic void sweep_step(input int unsigned asset, input logic side,
+                                     input msg_type_e mt, input logic [PRICE_W-1:0] price,
+                                     input int unsigned qty, input int unsigned gap);
+    book_update_t u;
+    u           = '0;
+    u.symbol_id = SYMBOL_W'(asset);
+    u.side      = side;
+    u.msg_type  = mt;
+    u.price     = price;
+    u.quantity  = QTY_W'(qty);
+    sweep_updates.push_back(u);
+    sweep_gaps.push_back(gap);
+  endfunction
+
+  // Every step is queued from the book as it is now, then sent through one call of do_txn
+  task automatic sweep();
+    lvl_t               level_now;     // a level of the book before the sweep
+    int unsigned        depth_now;     // levels of the book before the sweep
+    logic [PRICE_W-1:0] top_price;     // price of the best level the sweep builds
+    logic [PRICE_W-1:0] evict_price;   // between the last two levels of the full book
+    book_update_t       u;
+
+    // Every asset and side once, and an out-of-range symbol. RSVD changes no book.
+    for (int unsigned asset = 0; asset <= NUM_ASSETS; asset++) begin
+      sweep_step(asset, SIDE_BID, MSG_RSVD, '0, 1, 0);
+      sweep_step(asset, SIDE_ASK, MSG_RSVD, '0, 1, 0);
+    end
+
+    // Empty the bid book. A REDUCE of a level's whole quantity removes it.
+    depth_now = rb[SWEEP_ASSET][SIDE_BID].depth();
+    for (int unsigned level = 0; level < depth_now; level++) begin
+      level_now = rb[SWEEP_ASSET][SIDE_BID].level(level);
+      sweep_step(SWEEP_ASSET, SIDE_BID, MSG_REDUCE, level_now.level_price, level_now.qty, 0);
+    end
+
+    // On one level. Every message type after every gap class, a level kept, an aggregate,
+    // a level removed and a miss. A DELETE leaves the top as it was.
+    top_price = tick_price(TOP_TICK);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_ADD,    top_price, SWEEP_QTY, 0);          // new level
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_REDUCE, top_price, 1,         SHORT_GAP);  // level kept
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_DELETE, top_price, 1,         LONG_GAP);   // top unchanged
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_RSVD,   top_price, 1,         0);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_DELETE, top_price, 1,         0);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_RSVD,   top_price, 1,         SHORT_GAP);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_DELETE, top_price, 1,         SHORT_GAP);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_RSVD,   top_price, 1,         LONG_GAP);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_ADD,    top_price, 1,         LONG_GAP);   // aggregated
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_REDUCE, top_price, 1,         0);          // level kept
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_REDUCE, top_price, SWEEP_QTY, LONG_GAP);   // level removed
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_REDUCE, top_price, 1,         0);          // a miss
+
+    // Build the book from the best price down, so the ADDs land on the top, upper, lower and
+    // bottom levels. The first one comes after a short gap.
+    for (int unsigned level = 0; level < NUM_LEVELS; level++) begin
+      sweep_step(SWEEP_ASSET, SIDE_BID, MSG_ADD, tick_price(TOP_TICK - level), SWEEP_QTY,
+                 (level == 0) ? SHORT_GAP : 0);
+    end
+
+    // On the full book. A price below every level is dropped, and one between the last two
+    // levels evicts the last. Then a REDUCE on an upper, a lower and the bottom level.
+    evict_price = tick_price(DROP_TICK + 1) + PRICE_W'(PRICE_STEP / 2);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_ADD,    tick_price(DROP_TICK), SWEEP_QTY, 0);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_ADD,    evict_price,           SWEEP_QTY, 0);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_REDUCE, tick_price(TOP_TICK - UPPER_LEVEL), 1, 0);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_REDUCE, tick_price(TOP_TICK - LOWER_LEVEL), 1, 0);
+    sweep_step(SWEEP_ASSET, SIDE_BID, MSG_REDUCE, evict_price,           SWEEP_QTY, 0);
+
+    for (int unsigned step = 0; step < sweep_updates.size(); step++) begin
+      u = sweep_updates[step];
+      repeat (sweep_gaps[step]) @(negedge core_clk);
+      txn_id++;
+      do_txn(u.symbol_id, u.side, u.price, u.quantity, u.msg_type, int'(sweep_gaps[step]),
+             1'b0, 1'b0, '0);
+    end
+    $display("  sweep: %0d directed updates", sweep_updates.size());
+  endtask
+
   // C7. One check per coverpoint and cross, passing at 100%
   task automatic cov_line(input string name, input real pct);
     checks++;
@@ -600,7 +702,7 @@ module order_book_crv_tb
     logic [PRICE_W-1:0] price;
     logic [QTY_W-1:0]   qty;
 
-    if (!k.randomize()) begin
+    if (k.randomize() == 0) begin
       $fatal(1, "book_kind randomize() failed");
     end
     legal  = (k.sym < SYMBOL_W'(NUM_ASSETS));
@@ -609,7 +711,7 @@ module order_book_crv_tb
 
     b.gap_kind = k.gap_kind;
     b.n_live   = n_live;
-    if (!b.randomize()) begin
+    if (b.randomize() == 0) begin
       $fatal(1, "book_body randomize() failed");
     end
 
@@ -644,8 +746,8 @@ module order_book_crv_tb
     int           cur_gap, pend_gap;
     bit           cur_ovl, pend_ovl, have_pend, presented;
 
-    void'($value$plusargs("SEED=%d", SEED));
-    void'($value$plusargs("NTXN=%d", NTXN));
+    plusarg_found = $value$plusargs("SEED=%d", SEED);
+    plusarg_found = $value$plusargs("NTXN=%d", NTXN);
     process::self().srandom(SEED);  // seeds k and b, which must be created after it
     k = new();
     b = new();
@@ -663,7 +765,7 @@ module order_book_crv_tb
 
     for (int scan_asset = 0; scan_asset < NUM_ASSETS; scan_asset++) begin
       for (int s = 0; s < 2; s++) begin
-        rb[scan_asset][s] = new(s);
+        rb[scan_asset][s] = new(bit'(s));
       end
     end
     for (int outcome_idx = T_ADD_NEW; outcome_idx <= T_BAD_SYMBOL; outcome_idx++) begin
@@ -700,6 +802,7 @@ module order_book_crv_tb
     end
 
     topup();
+    sweep();
 
     // C6. The total of tob_updated pulses equals the top-of-book changes the model expects
     repeat (4) @(negedge core_clk);

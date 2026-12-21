@@ -285,8 +285,8 @@ module alpha_engine_core
         s1_mid <= mid;
 
         // A positive inventory raises the delta. That makes a buy harder and a sell easier.
-        s1_ema_delta_raw <= signed'(delta_sum3 >>> 1) + (s0_inventory >>> SKEW_SHIFT);
-        s1_ema_delta     <= signed'(delta_sum3 >>> 1);
+        s1_ema_delta_raw <= WORK_W'(delta_sum3 >>> 1) + WORK_W'(s0_inventory >>> SKEW_SHIFT);
+        s1_ema_delta     <= WORK_W'(delta_sum3 >>> 1);
 
         // Spread pre-terms. Folding the average into the other leg makes the S2 delta one subtract.
         //   A moved, delta = mid - pre_b where pre_b = mid_b + spread_avg.
@@ -441,7 +441,9 @@ module alpha_engine_core
         if (cooldown_count[asset] != '0) begin
           cooldown_count[asset] <= cooldown_count[asset] - 1'b1;
         end
+        // verilator lint_off CMPCONST  // always true when RATE_LIMIT below 2 makes the count 1 bit
         cooldown_ok[asset] <= (cooldown_count[asset] <= COOLDOWN_W'(1));
+        // verilator lint_on CMPCONST
       end
 
       if (s2_valid) begin

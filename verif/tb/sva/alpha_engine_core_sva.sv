@@ -26,15 +26,20 @@ module alpha_engine_core_sva #(
 
   // picked_valid delayed by FS7_BUDGET cycles. A shift register stands in for
   // $past, because xsim reports a tick count of 0 for it and refuses to elaborate.
+  // Reset clears it, so a pick from before a reset never excuses an order after it.
   logic [FS7_BUDGET-1:0] picked_history;
 
   always @(posedge core_clk) begin
-    picked_history <= {picked_history, picked_valid};
+    if (!core_rst_n) begin
+      picked_history <= '0;
+    end else begin
+      picked_history <= {picked_history[FS7_BUDGET-2:0], picked_valid};
+    end
   end
 
   a_fs7_latency: assert property (disable iff (!core_rst_n)
       m_axis_order_tvalid |-> picked_history[FS7_BUDGET-1])
-    else $error("[SVA-FAIL] alpha_engine_core.a_fs7_latency: order without sel_valid %0d cycles earlier",
+    else $error("[SVA-FAIL] alpha_engine_core.a_fs7_latency: order without picked_valid %0d cycles earlier",
                 FS7_BUDGET);
 
   a_order_one_cycle: assert property (disable iff (!core_rst_n)

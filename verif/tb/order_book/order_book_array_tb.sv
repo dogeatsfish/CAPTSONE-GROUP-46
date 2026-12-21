@@ -280,7 +280,7 @@ module order_book_array_tb
 
     // T1. Reset state
     $display("\n[T1] Reset state");
-    check_int("s_axis_tready high in IDLE", s_axis_tready, 1);
+    check_int("s_axis_tready high in IDLE", int'(s_axis_tready), 1);
     check_int("reduce_miss_count reset", int'(reduce_miss_count), 0);
     for (int unsigned a = 0; a < NUM_ASSETS; a++) begin
       expect_tob_bid(a, 32'd0, 32'd0);
@@ -293,7 +293,7 @@ module order_book_array_tb
     strobes_before = tob_updated_count[0];
     send(0, SIDE_BID, 32'd100, 32'd10, MSG_ADD, 16'hAA01);
     expect_tob_bid(0, 32'd100, 32'd10);
-    check_int("asset0 bid tob_timestamp", int'(tob_timestamp[0]), 16'hAA01);
+    check_int("asset0 bid tob_timestamp", int'(tob_timestamp[0]), 32'hAA01);
     check_int("asset0 strobe count +1", tob_updated_count[0] - strobes_before, 1);
 
     // T3. A better bid becomes the top and the old top moves to level 1
@@ -559,10 +559,10 @@ module order_book_array_tb
         push(0, SIDE_ASK, 32'd1, 32'd1, MSG_REDUCE, 16'hF200, stall_count);
       end
       repeat (30) @(posedge core_clk);
-      check_hex("T21 reduce_miss_count saturated", 32'(reduce_miss_count), 32'h0000_FFFF);
+      check_hex("T21 reduce_miss_count saturated", 64'(reduce_miss_count), 64'h0000_FFFF);
       push(0, SIDE_ASK, 32'd1, 32'd1, MSG_REDUCE, 16'hF201, stall_count);
       repeat (30) @(posedge core_clk);
-      check_hex("T21 one more miss stays at 0xFFFF", 32'(reduce_miss_count), 32'h0000_FFFF);
+      check_hex("T21 one more miss stays at 0xFFFF", 64'(reduce_miss_count), 64'h0000_FFFF);
     end
     @(negedge core_clk);
     core_rst_n = 1'b0;

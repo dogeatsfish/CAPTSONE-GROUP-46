@@ -21,7 +21,7 @@
 // domain may see an unstable clock for a few cycles. relock_count has no port.
 //
 // Clock is board_clk. Reset release takes 3 cycles of the domain clock.
-// See TODO.md, "250 MHz and leaner CDC FIFOs".
+// See TODO.md, "Speed up the chip".
 //==============================================================================
 
 module clk_rst_gen #(

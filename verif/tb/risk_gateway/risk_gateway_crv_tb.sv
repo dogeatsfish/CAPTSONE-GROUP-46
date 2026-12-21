@@ -38,6 +38,7 @@ module risk_gateway_crv_tb
   // Knobs, overridable from the command line
   int unsigned SEED = 32'hC0FFEE05;  // random seed
   int unsigned NORD = 3000;          // random orders
+  int plusarg_found;  // return of $value$plusargs, which the bench does not need
 
   // Parameters of the DUT, as built except RATE_PERIOD and the blacklist
   localparam int MAX_QTY       = 10_000;     // max shares per order
@@ -120,8 +121,8 @@ module risk_gateway_crv_tb
   localparam int  DRAIN_LIMIT            = 5000;     // cycles the end of the random phase may take
   localparam int  RANDOM_CHECK_MIN       = 3000;     // fewest random orders for the C6 random checks
   localparam int  RANDOM_PASS_PERCENT    = 10;       // random orders that must pass, in percent
-  localparam real WATCHDOG_PER_ORDER     = 2000.0;   // watchdog cycles per random order
-  localparam real WATCHDOG_BASE          = 200_000;  // watchdog cycles for the directed phase
+  localparam int  WATCHDOG_PER_ORDER     = 2000;     // watchdog cycles per random order
+  localparam int  WATCHDOG_BASE          = 200_000;  // watchdog cycles for the directed phase
 
   // Spacing class before an order
   typedef enum int {
@@ -1013,10 +1014,32 @@ module risk_gateway_crv_tb
   trade_t last_trade = '0;
   logic   last_user  = 1'b0;
 
-  // One clock cycle. At the falling edge the bench compares the outputs of this cycle, drives
-  // the inputs the DUT samples at the next rising edge, and steps the model with them.
+  // A cycle asked of the cycle process by tick
+  cycle_inputs_t cycle_request;          // inputs of the cycle
+  bit            cycle_asked   = 1'b0;   // tick waits for this cycle
+  event          cycle_done;             // the cycle process has run the cycle
+
+  // One clock cycle with these inputs, run by the cycle process below. The work is in one
+  // process, not here, as the simulator copies a task into each of its callers and this way
+  // keeps one copy of the work.
   task automatic tick(input cycle_inputs_t inputs);
-    @(negedge core_clk);
+    cycle_request = inputs;
+    cycle_asked   = 1'b1;
+    @(cycle_done);
+  endtask
+
+  // The cycle process. At each falling edge tick asked for, it compares the outputs of this
+  // cycle, drives the inputs the DUT samples at the next rising edge, and steps the model.
+  always @(negedge core_clk) begin
+    if (cycle_asked) begin
+      cycle_asked = 1'b0;
+      run_cycle(cycle_request);
+      -> cycle_done;
+    end
+  end
+
+  // The work of one cycle, for the cycle process only
+  task automatic run_cycle(input cycle_inputs_t inputs);
     if (compare_on) begin
       compare_outputs();
     end
@@ -1144,13 +1167,13 @@ module risk_gateway_crv_tb
         price = body.price_pick % (MAX_ORDER_VAL / qty + 1);  // the value cap still holds
       end
       SIZE_VALUE_AT, SIZE_VALUE_ONE_OVER: begin
-        product = (kind.size_kind == SIZE_VALUE_AT) ? MAX_ORDER_VAL : MAX_ORDER_VAL + 1;
+        product = (kind.size_kind == SIZE_VALUE_AT) ? 64'(MAX_ORDER_VAL) : 64'(MAX_ORDER_VAL + 1);
         divisor = body.qty;
-        while (product % divisor != 0) begin
+        while (product % 64'(divisor) != 0) begin
           divisor--;
         end
         qty   = divisor;
-        price = product / divisor;
+        price = PRICE_W'(product / 64'(divisor));
       end
       SIZE_VALUE_OVER: begin
         extra_price = (body.price_pick % PRICE_SPAN) >> body.price_shift;
@@ -1183,12 +1206,12 @@ module risk_gateway_crv_tb
   task automatic draw_order();
     logic [QTY_W-1:0]   qty;
     logic [PRICE_W-1:0] price;
-    if (!kind.randomize()) begin
+    if (kind.randomize() == 0) begin
       $fatal(1, "order_kind randomize() failed");
     end
     body.gap_kind  = kind.gap_kind;
     body.size_kind = kind.size_kind;
-    if (!body.randomize()) begin
+    if (body.randomize() == 0) begin
       $fatal(1, "order_body randomize() failed");
     end
     size_fields(qty, price);
@@ -1753,8 +1776,8 @@ module risk_gateway_crv_tb
     int unsigned   fate_total;
     int unsigned   pass_min;    // random orders that must reach the output in a long run
 
-    void'($value$plusargs("SEED=%d", SEED));
-    void'($value$plusargs("NORD=%d", NORD));
+    plusarg_found = $value$plusargs("SEED=%d", SEED);
+    plusarg_found = $value$plusargs("NORD=%d", NORD);
     process::self().srandom(SEED);  // seeds kind and body, which must be created after it
     kind  = new();
     body  = new();
@@ -1862,8 +1885,8 @@ module risk_gateway_crv_tb
   initial begin
     int unsigned orders;
     orders = NORD;
-    void'($value$plusargs("NORD=%d", orders));
-    #((WATCHDOG_BASE + real'(orders) * WATCHDOG_PER_ORDER) * CORE_PERIOD_NS);
+    plusarg_found = $value$plusargs("NORD=%d", orders);
+    repeat (WATCHDOG_BASE + orders * WATCHDOG_PER_ORDER) @(negedge core_clk);
     check("watchdog", 1'b0, "timeout");
     $display("  risk_gateway_crv_tb : %0d checks, %0d failures", checks, errors);
     $display("  RESULT: TIMEOUT");

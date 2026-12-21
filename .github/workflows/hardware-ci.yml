@@ -35,9 +35,17 @@ env:
 
 jobs:
   verilator:
-    name: Testbenches (Verilator)
+    name: Testbenches, ${{ matrix.part }} (Verilator)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+
+    # Two jobs on two machines at once. suite runs every bench with coverage, then board_mirror
+    # and the mutant list check. seeds runs the random benches on new seeds.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [suite, seeds]
+
     steps:
       - uses: actions/checkout@v7
 
@@ -69,7 +77,8 @@ jobs:
           ~/z3venv/bin/pip install dv-solve
 
       # ccache keeps compiled bench objects between runs, so only changed code is
-      # compiled again. The key changes every commit and the newest cache is restored.
+      # compiled again. Each job has its own key, which changes every commit, and the
+      # newest cache is restored.
       - name: Install ccache
         run: sudo apt-get install -y ccache || (sudo apt-get update && sudo apt-get install -y ccache)
 
@@ -77,12 +86,20 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ github.sha }}
-          restore-keys: ccache-
+          key: ccache-${{ matrix.part }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.part }}-
+            ccache-
+
+      # Any Verilator warning fails the run. A cached build prints none, so every bench is linted.
+      - name: Check for Verilator warnings
+        if: matrix.part == 'suite'
+        run: python3 verif/run_tb.py --lint
 
       # The runner has 4 cores, so 4 benches run at a time. The coverage run skips
       # board_mirror, which adds no RTL coverage. It runs on its own two steps later.
       - name: Run the testbenches with coverage
+        if: matrix.part == 'suite'
         env:
           OBJCACHE: ccache
           CCACHE_MAXSIZE: 1G
@@ -90,12 +107,14 @@ jobs:
 
       # Every line, branch, expression term and port bit of rtl/ must be hit.
       - name: Check that coverage is complete
+        if: matrix.part == 'suite'
         run: |
           cd verif/build/coverage
           ls unhit.txt unhit_expr.txt unhit_toggle.txt
           if grep -q . unhit*.txt; then cat unhit*.txt; exit 1; fi
 
       - name: Run board_mirror
+        if: matrix.part == 'suite'
         env:
           OBJCACHE: ccache
           CCACHE_MAXSIZE: 1G
@@ -103,6 +122,7 @@ jobs:
 
       # The seeds are printed in the log, a failing one replays with +SEED.
       - name: Run the random benches on 16 random seeds
+        if: matrix.part == 'seeds'
         env:
           OBJCACHE: ccache
           CCACHE_MAXSIZE: 1G
@@ -110,7 +130,7 @@ jobs:
 
       # An RTL edit can leave a mutant's find text stale. This finds it without simulating.
       - name: Check the mutant list
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'suite' }}
         run: python3 verif/mutate.py --check
 
       - name: Show the compile cache hit rate
@@ -121,7 +141,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: verilator-logs
+          name: verilator-logs-${{ matrix.part }}
           path: |
             verif/build/logs/verilator/
             verif/build/crv/verilator/*/*.log

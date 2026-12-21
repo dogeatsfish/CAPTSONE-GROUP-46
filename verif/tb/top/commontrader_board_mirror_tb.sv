@@ -46,6 +46,8 @@ module commontrader_board_mirror_tb
   localparam logic [7:0] ITCH_ADD_ORDER = "A";
   localparam logic [7:0] ITCH_CANCEL    = "X";
 
+  int plusarg_found;  // return of $value$plusargs, which the bench does not need
+
   // Files, each can be overridden with a plusarg such as +FRAMES=
   string frames_file  = "verif/board_mirror/frames.hex";
   string lens_file    = "verif/board_mirror/lens.hex";
@@ -99,7 +101,8 @@ module commontrader_board_mirror_tb
     .led_heartbeat_n  (led_heartbeat_n),
     .led_kill_n       (led_kill_n),
     .led_drop_n       (led_drop_n),
-    .led_overflow_n   (led_overflow_n)
+    .led_overflow_n   (led_overflow_n),
+    .led_rx_bad       ()
   );
 
   // Event counters, not flags
@@ -271,7 +274,7 @@ module commontrader_board_mirror_tb
         end
         last_userref = order.userref;
         checks++;
-        if (order.latency < LAT_MIN || order.latency > lat_max_held) begin
+        if (int'(order.latency) < LAT_MIN || int'(order.latency) > lat_max_held) begin
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
                                    order.latency, LAT_MIN, lat_max_held));
         end
@@ -383,12 +386,12 @@ module commontrader_board_mirror_tb
     cooldown_stretch_cyc = 0;
     no_golden = 0;
 
-    void'($value$plusargs("FRAMES=%s",  frames_file));
-    void'($value$plusargs("LENS=%s",    lens_file));
-    void'($value$plusargs("GAPS=%s",    gaps_file));
-    void'($value$plusargs("GOLDEN=%s",  golden_file));
-    void'($value$plusargs("CAPTURE=%s", capture_file));
-    void'($value$plusargs("NO_GOLDEN=%d", no_golden));
+    plusarg_found = $value$plusargs("FRAMES=%s",  frames_file);
+    plusarg_found = $value$plusargs("LENS=%s",    lens_file);
+    plusarg_found = $value$plusargs("GAPS=%s",    gaps_file);
+    plusarg_found = $value$plusargs("GOLDEN=%s",  golden_file);
+    plusarg_found = $value$plusargs("CAPTURE=%s", capture_file);
+    plusarg_found = $value$plusargs("NO_GOLDEN=%d", no_golden);
 
     for (int idx = 0; idx < MAX_FRAMES; idx++) begin
       frame_lens[idx] = 16'd0;
@@ -468,7 +471,7 @@ module commontrader_board_mirror_tb
 
       // If the software gap was longer, keep idling while the token bucket is empty or a
       // cooldown runs. One token is enough, since a frame gives at most one order.
-      waited = gap;
+      waited = 64'(gap);
       while (waited < sw_gap && (dut.u_risk.token_bucket == 0 || cooldown_running())) begin
         if (cooldown_running()) begin
           cooldown_stretch_cyc++;
@@ -476,7 +479,7 @@ module commontrader_board_mirror_tb
         @(posedge rgmii_rx_clk);
         waited++;
       end
-      stretch_cyc += waited - gap;
+      stretch_cyc += waited - 64'(gap);
       sw_time_cyc += sw_gap;
       send_frame(offset, int'(frame_lens[f]));
       offset += int'(frame_lens[f]);
@@ -560,9 +563,11 @@ module commontrader_board_mirror_tb
     #1;  // frame_count is known after the files load at time 0
     limit_ns = 500_000_000;
     if (frame_count > 1000) begin
-      limit_ns += longint'(frame_count - 1000) * 600_000;
+      limit_ns += (longint'(frame_count) - 1000) * 600_000;
     end
+    // verilator lint_off ZERODLY  // the limit grows with the frame count, known only at run time
     #(limit_ns);
+    // verilator lint_on ZERODLY
     $display("  [FAIL] watchdog timeout");
     $display("  commontrader_board_mirror_tb : %0d checks, %0d failures", checks, errors + 1);
     $display("  RESULT: TIMEOUT");

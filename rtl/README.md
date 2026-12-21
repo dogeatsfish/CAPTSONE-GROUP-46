@@ -97,7 +97,7 @@ These published systems give the scale. Only the wire-to-wire row compares direc
 | CommonTrader, wire to wire     | 1 GbE  | about 540 to 600 ns | estimate, pin to pin plus the PHY both ways                |
 | Leber et al., FPL 2011         | 1 GbE  | 2.6 us              | FPGA card and decode, including a host computer            |
 
-To compare two alpha engines, keep everything else fixed and multiply the engine's cycles by the clock period the whole design closes at. A cycle saved that forces a slower clock slows every other stage too. The biggest savings left are the two CDC FIFOs (about 45 ns) and 250 MHz (about 11 ns), both in TODO "250 MHz and leaner CDC FIFOs".
+To compare two alpha engines, keep everything else fixed and multiply the engine's cycles by the clock period the whole design closes at. A cycle saved that forces a slower clock slows every other stage too. The biggest savings left are the two CDC FIFOs (about 45 ns), the order book (up to about 35 ns), the RX MAC's FCS wait (32 ns) and 250 MHz (about 11 ns). TODO "Speed up the chip" lists them.
 
 ## Board facts
 

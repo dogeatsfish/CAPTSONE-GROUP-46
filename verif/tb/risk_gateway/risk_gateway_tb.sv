@@ -491,7 +491,7 @@ module tb_pre_trade_risk_gateway;
     // T6. The 17th order in a row is dropped by the rate limiter
     $display("--- Starting Rate Limiter Token Burst ---");
     for (int i = 0; i < 16; i++) begin
-      drive_trade($sformatf("TEST 6: Token Bucket Fill #%0d", i+1), 16'h6000+i, "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b1);
+      drive_trade($sformatf("TEST 6: Token Bucket Fill #%0d", i+1), 16'(16'h6000 + i), "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b1);
     end
     drive_trade("TEST 6: Rate Limiter Exhausted (Fail)", 16'h60FF, "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b0);
     drive_idle();
@@ -647,7 +647,7 @@ module tb_pre_trade_risk_gateway;
     check("TEST 8e: Push in the frame_bad cycle is dropped",
           saw_push_bad && taken_count == 0 && dut.corrupt_drop_count == 1,
           $sformatf("(push seen %b taken %0d)", saw_push_bad, taken_count));
-    check("TEST 8e: Its token is refunded", dut.token_bucket == RATE_TOKENS,
+    check("TEST 8e: Its token is refunded", int'(dut.token_bucket) == RATE_TOKENS,
           $sformatf("(got %0d)", dut.token_bucket));
 
     // T8f. The output register holds 1 and the queue 8, so with tready low the 10th order is the first dropped
@@ -658,7 +658,7 @@ module tb_pre_trade_risk_gateway;
     idle(12);
     check("TEST 8f: queue_drop pulses once per dropped order", queue_drop_count == 3,
           $sformatf("(got %0d)", queue_drop_count));
-    check("TEST 8f: Dropped orders refunded", dut.token_bucket == RATE_TOKENS - 9,
+    check("TEST 8f: Dropped orders refunded", int'(dut.token_bucket) == RATE_TOKENS - 9,
           $sformatf("(got %0d)", dut.token_bucket));
     @(negedge core_clk);
     tready = 1'b1;
@@ -688,7 +688,7 @@ module tb_pre_trade_risk_gateway;
     idle(10);
     check("TEST 8g: Confirmed orders leave, held ones do not", taken_in_order(16'h8001, 2),
           $sformatf("(taken %0d)", taken_count));
-    check("TEST 8g: Flushed tokens refunded", dut.token_bucket == RATE_TOKENS - 2,
+    check("TEST 8g: Flushed tokens refunded", int'(dut.token_bucket) == RATE_TOKENS - 2,
           $sformatf("(got %0d)", dut.token_bucket));
 
     // T8h. The kill switch empties the queue and nothing leaves afterwards
@@ -758,9 +758,9 @@ module tb_pre_trade_risk_gateway;
 
     // Of 9 orders dut used 8 tokens, because the max quantity drop is refunded.
     // dut_bl passed only MSFT twice, TSLB and NVDA, and the rest are refunded.
-    check("TEST 9: dut token bucket (8 consumed)", dut.token_bucket == RATE_TOKENS - 8,
+    check("TEST 9: dut token bucket (8 consumed)", int'(dut.token_bucket) == RATE_TOKENS - 8,
           $sformatf("(exp %0d got %0d)", RATE_TOKENS - 8, dut.token_bucket));
-    check("TEST 9: dut_bl token bucket (blacklist drops refunded)", dut_bl.token_bucket == RATE_TOKENS - 4,
+    check("TEST 9: dut_bl token bucket (blacklist drops refunded)", int'(dut_bl.token_bucket) == RATE_TOKENS - 4,
           $sformatf("(exp %0d got %0d)", RATE_TOKENS - 4, dut_bl.token_bucket));
     check("TEST 9: Blacklist drops not counted as corrupt", dut_bl.corrupt_drop_count == 0,
           $sformatf("(got %0d)", dut_bl.corrupt_drop_count));
@@ -774,14 +774,14 @@ module tb_pre_trade_risk_gateway;
     drive_trade("TEST 9f: All-ones ticker (dut Pass, dut_bl Fail)", 16'h9015, BL_TICKER_7, 32'd100, 32'd100, 1'b1, 1'b1);
     drive_idle();
     repeat(8) @(posedge core_clk);
-    check("TEST 9f: dut_bl refunded the 6 blacklist drops", dut_bl.token_bucket == RATE_TOKENS - 4,
+    check("TEST 9f: dut_bl refunded the 6 blacklist drops", int'(dut_bl.token_bucket) == RATE_TOKENS - 4,
           $sformatf("(exp %0d got %0d)", RATE_TOKENS - 4, dut_bl.token_bucket));
 
     // T10. Rate-limit refill timing at RATE_PERIOD
     $display("--- Starting Rate Limiter Refill Timing Test ---");
     do_reset();
     for (int i = 0; i < RATE_TOKENS; i++) begin
-      drive_trade($sformatf("TEST 10: Drain #%0d", i+1), 16'hA000+i, "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b1);
+      drive_trade($sformatf("TEST 10: Drain #%0d", i+1), 16'(16'hA000 + i), "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b1);
     end
     drive_idle();
     repeat(8) @(posedge core_clk);
@@ -802,7 +802,7 @@ module tb_pre_trade_risk_gateway;
     @(posedge dut.refill_pulse);
     refill_cycle[1] = sim_cycle;
     check("TEST 10: Refill period equals RATE_PERIOD cycles",
-          refill_cycle[1] - refill_cycle[0] == RATE_PERIOD,
+          refill_cycle[1] - refill_cycle[0] == 64'(RATE_PERIOD),
           $sformatf("(exp %0d got %0d)", RATE_PERIOD, refill_cycle[1] - refill_cycle[0]));
     repeat(2) @(posedge core_clk);  // the second refill lands one edge later
     check("TEST 10: Two refills banked two tokens", dut.token_bucket == 2,
@@ -816,7 +816,7 @@ module tb_pre_trade_risk_gateway;
     // first order is sampled the cycle before refill_pulse and the second with it.
     do begin
       @(negedge core_clk);
-    end while (dut.cycle_count != RATE_PERIOD - 2);
+    end while (int'(dut.cycle_count) != RATE_PERIOD - 2);
     drive_trade("TEST 10: One Cycle Before Refill (Fail)", 16'hA201, "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b0);
     drive_trade("TEST 10: Refill Cycle (Pass)",            16'hA202, "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b1);
     drive_trade("TEST 10: One Cycle After Refill (Fail)",  16'hA203, "NVDA    ", 32'd10, 32'd10, 1'b1, 1'b0);

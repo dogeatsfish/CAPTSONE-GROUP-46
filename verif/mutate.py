@@ -20,6 +20,7 @@ one must fail (rtl/ and verif/ are never touched):
   python verif/mutate.py --keep ...     keep the mutated source and the run folders
   python verif/mutate.py --rebuild ...  ignore the cache, build every simulator again
   python verif/mutate.py --out DIR ...  report and logs go to DIR (default verif/build/mutants)
+  python verif/mutate.py --shard 2/4    every 4th mutant from the 2nd on, so 4 machines share the list
 
 Build once, rerun cheaply: the finished simulator of each (mutant, bench) is kept in
 ~/.cache/commontrader-verilator-mut/<mutant>/<bench>/ (the executable and a fingerprint file,
@@ -48,12 +49,14 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 
 REPO = os.path.abspath(os.environ.get("CT_MUTATE_REPO") or
                        os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 IS_WIN = os.name == "nt"
 LIST_FILE = os.path.join(REPO, "verif", "mutants.txt")
 DEFAULT_OUT = os.path.join("verif", "build", "mutants")
+PROGRESS_SECONDS = 60             # a progress line this often while mutants run
 COV_INFO = os.path.join(REPO, "verif", "build", "coverage", "merged.info")
 FAIL_RE = re.compile(r"\[FAIL\]|\[SVA-FAIL\]|Assertion failed")
 LAST_BENCHES = ["integration", "integration_crv", "replay", "board_mirror"]   # dearest, run last
@@ -502,7 +505,10 @@ def run_all(mutants, args):
     cov = load_coverage()
     width = max(len(m.name) for m in mutants)
     bw = max(len(" ".join(m.benches)) for m in mutants)
+    nw = len(str(len(mutants)))
     results = []
+    live = {"done": 0}                          # finished mutants by result, for the progress line
+    t_start = time.time()
 
     def one(m):
         try:
@@ -511,12 +517,36 @@ def run_all(mutants, args):
             res, detail, secs, tag = "BROKEN", "%s: %s" % (type(e).__name__, e), 0, ""
         line = "  %-*s  %-*s  %-30s %5ds  %-13s %s" % (width, m.name, bw, " ".join(m.benches),
                                                        res, secs, tag, detail)
-        print(line.rstrip())
-        sys.stdout.flush()
+        with _lock:
+            live["done"] += 1
+            kind = res.split(" ")[0]
+            live[kind] = live.get(kind, 0) + 1
+            print("  [%*d/%d]%s" % (nw, live["done"], len(mutants), line.rstrip()))
+            sys.stdout.flush()
         return res, line.rstrip()
 
-    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        results = list(ex.map(one, mutants))
+    def progress():
+        with _lock:
+            done = live["done"]
+            caught = live.get("CAUGHT", 0) + live.get("TIMEOUT", 0)
+            survived = live.get("SURVIVED", 0)
+        spent = time.time() - t_start
+        left = "about %s left" % fmt_secs(spent / done * (len(mutants) - done)) if done else "time left not known yet"
+        print("progress: %d/%d mutants done, %d caught, %d survived, %s elapsed, %s"
+              % (done, len(mutants), caught, survived, fmt_secs(spent), left))
+        sys.stdout.flush()
+
+    ex = ThreadPoolExecutor(max_workers=args.jobs)
+    try:
+        futs = [ex.submit(one, m) for m in mutants]
+        while wait_futures(futs, timeout=PROGRESS_SECONDS)[1]:
+            progress()
+        results = [f.result() for f in futs]
+    except BaseException:
+        ex.shutdown(wait=False, cancel_futures=True)     # Ctrl-C drops the mutants not started
+        raise
+    finally:
+        ex.shutdown(wait=True)
     counts = {}
     for res, _ in results:
         key = res.split(" ")[0]
@@ -535,6 +565,21 @@ def run_all(mutants, args):
         f.write("\n".join(line for _, line in results) + "\n" + summary + "\n")
     bad = counts.get("SURVIVED", 0) + b + counts.get("STALE", 0)
     return 1 if bad else 0
+
+
+def fmt_secs(secs):
+    """38s under a minute, m:ss above."""
+    secs = int(secs)
+    return "%ds" % secs if secs < 60 else "%d:%02d" % (secs // 60, secs % 60)
+
+
+def shard_of(mutants, spec):
+    """The mutants of shard K of N ("K/N"): every Nth one, from the Kth on."""
+    m = re.fullmatch(r"(\d+)/(\d+)", spec)
+    if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
+        sys.exit("--shard wants K/N with 1 <= K <= N, such as 2/4")
+    k, n = int(m.group(1)), int(m.group(2))
+    return [mut for i, mut in enumerate(mutants) if i % n == k - 1]
 
 
 def run_in_wsl(argv):
@@ -565,6 +610,8 @@ def main(argv=None):
                     help="report and logs folder (%s)" % DEFAULT_OUT)
     ap.add_argument("-j", "--jobs", type=int, default=4, metavar="N", help="mutants at once (4)")
     ap.add_argument("--timeout", type=int, default=600, metavar="S", help="seconds per mutant (600)")
+    ap.add_argument("--shard", default=None, metavar="K/N",
+                    help="run only shard K of N (every Nth mutant from the Kth on)")
     args = ap.parse_args(argv)
     args.out = os.path.abspath(os.path.join(REPO, args.out))
 
@@ -575,6 +622,8 @@ def main(argv=None):
             if n not in known:
                 sys.exit("unknown mutant '%s' (see --list)" % n)
         mutants = [known[n] for n in args.names]
+    if args.shard:
+        mutants = shard_of(mutants, args.shard)
     if args.list:
         for m in mutants:
             print("%-18s %-28s %s" % (m.name, " ".join(m.benches), m.file))

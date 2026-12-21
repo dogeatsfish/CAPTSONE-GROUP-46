@@ -278,8 +278,8 @@ module outbound_tx_generator_tb
     end
     header_sum = (header_sum & 32'hFFFF) + (header_sum >> 16);
     header_sum = (header_sum & 32'hFFFF) + (header_sum >> 16);
-    check_hex("IP checksum valid (~sum lo == 0xFF)", 8'(~header_sum[7:0]),  8'h00);
-    check_hex("IP checksum valid (~sum hi == 0xFF)", 8'(~header_sum[15:8]), 8'h00);
+    check_hex("IP checksum valid (~sum lo == 0xFF)", 64'(8'(~header_sum[7:0])), 64'h00);
+    check_hex("IP checksum valid (~sum hi == 0xFF)", 64'(8'(~header_sum[15:8])), 64'h00);
 
     // IP total length and UDP length fields hold the expected lengths
     check_int("IP total-length field", int'({capture[2],  capture[3]}),  PKT_LEN);
@@ -342,7 +342,7 @@ module outbound_tx_generator_tb
     build_expected(1'b1, 64'h4141_504C_2020_2020, 32'h0000_2710, 32'h000F_4240,
                    32'd1, 16'd0, exp_latency, exp);
     verify_packet("T1 Enter/BUY AAPL", exp, 16'd0);
-    check_hex("T1 side byte = 'B'", capture[33], SIDE_BUY);
+    check_hex("T1 side byte = 'B'", 64'(capture[33]), 64'(SIDE_BUY));
     check_int("T1 UserRefNum", int'({capture[29], capture[30], capture[31], capture[32]}), 1);
     check_int("T1 latency field", int'({capture[75], capture[76]}), int'(exp_latency));
     wait fork;
@@ -356,14 +356,14 @@ module outbound_tx_generator_tb
     build_expected(1'b0, 64'h4D53_4654_2020_2020, 32'h0001_86A0, 32'h001E_8480,
                    32'd2, 16'd1, exp_latency, exp);
     verify_packet("T2 Enter/SELL MSFT", exp, 16'd1);
-    check_hex("T2 side byte = 'S'", capture[33], SIDE_SELL);
+    check_hex("T2 side byte = 'S'", 64'(capture[33]), 64'(SIDE_SELL));
     check_int("T2 UserRefNum increments to 2",
               int'({capture[29], capture[30], capture[31], capture[32]}), 2);
     check_int("T2 latency field", int'({capture[75], capture[76]}), int'(exp_latency));
 
     // The symbol is big-endian, so it starts with 'M'. ClOrdID starts with a space.
-    check_hex("T2 symbol[0] = 'M'", capture[38], 8'h4D);
-    check_hex("T2 ClOrdID[0] = space", capture[59], OUCH_SPACE);
+    check_hex("T2 symbol[0] = 'M'", 64'(capture[38]), 64'h4D);
+    check_hex("T2 ClOrdID[0] = space", 64'(capture[59]), 64'(OUCH_SPACE));
 
     // T3. With no room in the TX FIFO the generator must not accept a trade, so tready stays low
     // and no bytes come out. It must start as soon as room appears.
