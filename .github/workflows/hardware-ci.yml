@@ -10,6 +10,8 @@ on:
       - "verif/**"
       - "sw/engine/network/**"
       - "sw/data_pipeline/data/synthetic_mbo_stream.csv"
+      - "sw/data_pipeline/data/synthetic_mbo_stream.bin"
+      - "sw/engine/shared/include/**"
       - ".github/workflows/hardware-ci.yml"
   push:
     branches: [main]
@@ -18,6 +20,8 @@ on:
       - "verif/**"
       - "sw/engine/network/**"
       - "sw/data_pipeline/data/synthetic_mbo_stream.csv"
+      - "sw/data_pipeline/data/synthetic_mbo_stream.bin"
+      - "sw/engine/shared/include/**"
       - ".github/workflows/hardware-ci.yml"
   workflow_dispatch:
 

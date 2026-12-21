@@ -16,7 +16,8 @@
 //   B  minimum inter-frame gap, packets of 19-byte Deletes
 //   C  one asset's best bid flips far above the pool on every message, with a resting ask, so
 //      the engine fires on most updates whatever phases A and B left behind (ENGINE_RATE_LIMIT
-//      is 0 and the risk refill is fast, to make a real order burst)
+//      is 0 and the risk refill is fast, to make a real order burst). If phase A's bad frames
+//      caught no order, phase C packets with a bad FCS follow until one does
 //   D  after the drain. A burst that fills the order queue, one with the token bucket forced
 //      empty, then the kill switch is pressed and released, and a last burst must make no order
 //      and no frame, because the gateway keeps the kill latched
@@ -90,6 +91,13 @@ module commontrader_crv_tb
   localparam logic [QTY_W-1:0]   PHASE_C_QTY       = QTY_W'(50);       // shares of each flipping bid
   localparam logic [PRICE_W-1:0] PHASE_C_ASK_PRICE = PRICE_W'(9000);   // a full lot of it stays under the value cap
   localparam logic [QTY_W-1:0]   PHASE_C_ASK_QTY   = QTY_W'(100);      // shares of the resting ask
+
+  // A phase C packet has PHASE_C_PAIRS Adds and Deletes, which flip the best bid between
+  // PHASE_C_BID_PRICE and PHASE_C_TOP_PRICE. Up to BAD_DROP_TRIES bad ones may follow phase C.
+  localparam logic [PRICE_W-1:0] PHASE_C_TOP_PRICE = PHASE_C_BID_PRICE + PRICE_W'(PRICE_STEP);
+  localparam int                 PHASE_C_PAIRS     = 4;
+  localparam int                 PHASE_C_MESSAGES  = 2 * PHASE_C_PAIRS;
+  localparam int                 BAD_DROP_TRIES    = 8;
 
   // Transaction types
   typedef enum int { M_ADD, M_DELETE, M_EXEC, M_CANCEL, M_REPLACE } itch_e;
@@ -1466,6 +1474,48 @@ module commontrader_crv_tb
     cov_pkt.sample(phase, E_NONE, 2, ifg);
   endtask
 
+  // One phase C packet. Each pair adds a bid far above the pool and deletes it again, so the
+  // best bid flips on every message and the book ends as it began.
+  task automatic send_flip_packet(input err_e err, input string tag);
+    logic [PRICE_W-1:0] price;
+    int                 order_ref;
+    int                 idx;
+
+    build_encap();
+    for (int unsigned pair = 0; pair < PHASE_C_PAIRS; pair++) begin
+      price     = pair[0] ? PHASE_C_TOP_PRICE : PHASE_C_BID_PRICE;
+      order_ref = alloc_ref();
+      if (order_ref == 0) begin
+        $fatal(1, "reference pool exhausted");
+      end
+      itch_add(0, order_ref, SIDE_BID, PHASE_C_QTY, price);
+      void'(ref_books[0][SIDE_BID].add(price, PHASE_C_QTY, idx));
+      ref_born(order_ref, 0, SIDE_BID, price, PHASE_C_QTY);
+      itch_delete(0, order_ref);
+      void'(reduce_order(order_ref, order_shares[order_ref]));
+    end
+    finalize_packet(PHASE_C_MESSAGES, err);
+    send_packet(MIN_IFG, err);
+    queue_tob_check(tag);
+    n_type[M_ADD]    += PHASE_C_PAIRS;
+    n_type[M_DELETE] += PHASE_C_PAIRS;
+    n_err[err]++;
+    cov_pkt.sample(PH_C, err, PHASE_C_MESSAGES, MIN_IFG);
+  endtask
+
+  // Phase C packets with a bad FCS until the gateway drops an order for its frame. The engine
+  // trades on each of them, and the order waits in the queue for the frame's verdict. Random
+  // bad frames in phase A do not always catch an order, so B4 would depend on the seed.
+  task automatic bad_frame_drop();
+    for (int unsigned tries = 0; tries < BAD_DROP_TRIES; tries++) begin
+      if (dut.u_risk.corrupt_drop_count != '0) begin
+        break;
+      end
+      send_flip_packet(E_FCS, $sformatf("C bad frame %0d", tries));
+      drain();
+    end
+  endtask
+
   // One packet with a single Add that stays in the book
   task automatic add_resting(input int asset, input bit side, input logic [PRICE_W-1:0] price,
                              input logic [QTY_W-1:0] shares, input phase_e phase, input string tag);
@@ -1657,7 +1707,6 @@ module commontrader_crv_tb
     int                 nmsg;
     int                 drops_before_c;
     int                 drops_in_c;
-    logic [PRICE_W-1:0] phase_c_price [2];
 
     void'($value$plusargs("SEED=%d",        SEED));
     void'($value$plusargs("NPKT_A=%d",      N_PKT_A));
@@ -1789,34 +1838,15 @@ module commontrader_crv_tb
     cur_phase = PH_C;
     drops_before_c = int'(order_drop_count);
     add_resting(0, SIDE_ASK, PHASE_C_ASK_PRICE, PHASE_C_ASK_QTY, PH_C, "C resting ask");
-    phase_c_price[0] = PHASE_C_BID_PRICE;
-    phase_c_price[1] = PHASE_C_BID_PRICE + PRICE_W'(PRICE_STEP);
     for (int p = 0; p < N_PKT_C; p++) begin
-      int idx;
-      build_encap();
-      for (int m = 0; m < 4; m++) begin
-        int r;
-        r = alloc_ref();
-        if (r == 0) begin
-          $fatal(1, "reference pool exhausted");
-        end
-        itch_add(0, r, SIDE_BID, PHASE_C_QTY, phase_c_price[m % 2]);
-        void'(ref_books[0][SIDE_BID].add(phase_c_price[m % 2], PHASE_C_QTY, idx));
-        ref_born(r, 0, SIDE_BID, phase_c_price[m % 2], PHASE_C_QTY);
-        itch_delete(0, r);
-        void'(reduce_order(r, order_shares[r]));
-      end
-      finalize_packet(8, E_NONE);
-      send_packet(MIN_IFG, E_NONE);
-      queue_tob_check($sformatf("C pkt %0d", p));
-      n_type[M_ADD] += 4;
-      n_type[M_DELETE] += 4;
-      n_err[E_NONE]++;
-      cov_pkt.sample(PH_C, E_NONE, 8, MIN_IFG);
+      send_flip_packet(E_NONE, $sformatf("C pkt %0d", p));
     end
 
     drain();
     drops_in_c = int'(order_drop_count) - drops_before_c;
+
+    // A bad frame that catches an order, if phase A sent none
+    bad_frame_drop();
 
     // Phase D. A rate-limited burst, then the kill switch.
     $display("\n[Phase D] full queue, empty token bucket, then the kill switch");

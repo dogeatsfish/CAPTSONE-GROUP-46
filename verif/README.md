@@ -38,7 +38,7 @@ A bench passes when its last line is `N checks, 0 failures` and its log has no `
 
 Logs are in `verif/build/logs/<simulator>/`. Everything generated goes to `verif/build/`, which is gitignored.
 
-GitHub runs the Verilator suite on every pull request that touches `rtl/` or `verif/` (`.github/workflows/hardware-ci.yml`). It runs the benches with full [coverage](#coverage) and fails if any point is unhit. It also runs the random benches on 16 new [seeds](#random-benches-and-seeds) and checks that `mutants.txt` still matches the RTL. A nightly run (`hardware-nightly.yml`) tries 100 new seeds with longer runs, then runs every mutant.
+GitHub runs the Verilator suite on every pull request that touches `rtl/` or `verif/` (`.github/workflows/hardware-ci.yml`). It runs the benches with full [coverage](#coverage) and fails if any point is unhit. It also runs the random benches on 16 new [seeds](#random-benches-and-seeds) and checks that `mutants.txt` still matches the RTL. A nightly run (`hardware-nightly.yml`) tries 100 new seeds with longer runs, then runs every mutant. A pull request that changes `hardware-nightly.yml` runs it too, so an edit is tested before it merges.
 
 ### Before a push
 

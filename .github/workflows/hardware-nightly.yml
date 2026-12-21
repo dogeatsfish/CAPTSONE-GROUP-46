@@ -1,10 +1,19 @@
 name: Hardware nightly
 
 # Long random runs and the full mutation run on Verilator. Scheduled runs happen on the default branch only.
+# A pull request that changes this file runs it too, so an edit is tested before it merges.
 on:
   schedule:
     - cron: "0 7 * * *"
   workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/hardware-nightly.yml"
+
+# A newer push to the same pull request cancels its older run. Scheduled and manual runs finish.
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   VERILATOR_VERSION: "5.054"
