@@ -98,7 +98,6 @@ The full report is at the end of `vivado/build/lint.log`. The messages in this t
 | --------- | -------------------------------------------------------- | -------------------------------------------------------- |
 | ASSIGN-1  | `outbound_tx_generator.sv`, IP checksum folds            | the real ranges fit                                      |
 | ASSIGN-1  | `pre_trade_risk_gateway.sv`, token bucket sum            | real range 0 to 27, sized on purpose                     |
-| ASSIGN-1  | `pre_trade_risk_gateway.sv`, `refund_q`                  | at most 10, fits 4 bits                                  |
 | ASSIGN-1  | `alpha_engine_core.sv`, `s1_ema_delta_raw`               | the sum fits 34 signed bits                              |
 | ASSIGN-10 | `alpha_engine_core.sv`, `depth_rd_data` unread           | port for student engines                                 |
 | ASSIGN-6  | `commontrader_top.sv`, `reduce_miss_count`, `ts_wrapped` | status for a logic analyser and the future register file |
