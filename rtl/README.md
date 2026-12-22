@@ -191,16 +191,16 @@ The two sides also differ on purpose. The SW order book is a matching engine, an
 
 ## Timing
 
-Slack is the time to spare on a path. Positive slack means the path meets timing. The last build (H6, 2026-12-19, RTL of commit `69ebce3`) met all constraints at 225 MHz. Its reports are in `vivado/build/impl_reports/`, which is gitignored.
+Slack is the time to spare on a path. Positive slack means the path meets timing. The last build (H7, 2026-12-21, RTL of commit `eb5ceb0`) met all constraints at 225 MHz. Its reports are in `vivado/build/impl_reports/`, which is gitignored.
 
 | Clock            | Worst setup slack | Worst hold slack |
 | ---------------- | ----------------- | ---------------- |
-| core 225 MHz     | +0.115 ns         | +0.072 ns        |
-| RGMII RX 125 MHz | +0.469 ns         | +0.120 ns        |
-| board 200 MHz    | +1.530 ns         | +0.130 ns        |
+| core 225 MHz     | +0.043 ns         | +0.036 ns        |
+| RGMII RX 125 MHz | +0.469 ns         | +0.115 ns        |
+| board 200 MHz    | +1.464 ns         | +0.159 ns        |
 | RGMII TX pins    | +0.181 ns         | +0.221 ns        |
 
-The design uses 10,463 LUTs (7.8 %), 18,439 flip-flops (6.8 %), 3.5 block RAM tiles (1 %) and 8 DSPs (1 %).
+The design uses 10,472 LUTs (7.8 %), 18,346 flip-flops (6.8 %), 3.5 block RAM tiles (1 %) and 8 DSPs (1 %).
 
 The CDC report has no Critical item. 79 CDC-1, 14 CDC-7 and 225 CDC-15 endpoints are waived, each with its reason in the constraint file. `vivado/scripts/check_warnings.py` checks the warnings of a build ([`vivado/README.md`](../vivado/README.md), section 2).
 
@@ -212,14 +212,14 @@ The spec says 250 MHz. Nineteen rounds of pipelining in July 2026 got the design
 
 The margin is thin and nobody is chasing it. Fix a path when a build fails. This table lists the tightest setup paths of this build, in order.
 
-| Slack     | Path                                                                                     |
-| --------- | ---------------------------------------------------------------------------------------- |
-| +0.115 ns | alpha engine, EMA difference sum (`s0_ema_avg` to `s1_ema_delta_raw`, 13 logic levels)   |
-| +0.116 ns | order book state to the parser's output register enable (2 logic levels, mostly routing) |
-| +0.136 ns | alpha engine EMA update (`s1_ema_avg` to `ema_avg`)                                      |
-| +0.154 ns | portfolio position update                                                                |
-| +0.174 ns | alpha engine order quantity into the gateway's value multiplier                          |
-| +0.178 ns | RX FIFO read side into the parser's checksum adder (`u_rx_fifo` to `csum_acc`)           |
+| Slack     | Path                                                                                        |
+| --------- | ------------------------------------------------------------------------------------------- |
+| +0.043 ns | order book quantity select into a side copy (`qty_source_q` to `side_copy`, 4 logic levels) |
+| +0.062 ns | RX FIFO read side into the parser's checksum adder (`u_rx_fifo` to `csum_acc`)              |
+| +0.082 ns | order book asset to a write enable copy (1 logic level, mostly routing)                     |
+| +0.086 ns | alpha engine, EMA difference sum (`s0_mid_bid` to `s1_ema_delta_raw`, 12 logic levels)      |
+| +0.101 ns | parser checksum into `frame_bad`                                                            |
+| +0.110 ns | order book state to a side copy's clock enable (2 logic levels)                             |
 
 The order changes from build to build, because placement moves a path by tenths of a nanosecond. If the checksum adder path fails, register what goes into the add so the add starts from flops. The sum is then ready one cycle later, and the frame verdict already waits longer than that. The router fixes hold on every build, so do not add logic for it.
 
