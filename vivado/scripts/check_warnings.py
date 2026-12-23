@@ -6,10 +6,10 @@
 
 The same command works in Git Bash, PowerShell, cmd, Linux and WSL, from any
 folder (use python3 where python is not found). Without --make it never starts
-Vivado. --make runs vivado in batch mode on the newest routed checkpoint of
-CAPSTONE.runs/impl_1 (vivado/scripts/make_reports.tcl, about 1 to 2 minutes, no
-synthesis or implementation), writes vivado/build/impl_reports/ and then checks it.
-It reads
+Vivado. --make runs vivado in batch mode on the newest *_routed.dcp or
+*_postroute_physopt.dcp of CAPSTONE.runs/impl_1 (vivado/scripts/make_reports.tcl,
+about 1 to 2 minutes, no synthesis or implementation), writes
+vivado/build/impl_reports/ and then checks it. It reads
 
   REPORT_DIR   cdc_details.rpt (or cdc.rpt), methodology.rpt, drc.rpt,
                timing_summary.rpt, build_info.txt
@@ -24,9 +24,11 @@ any critical warning is printed as NEW and the exit code is 1. After a fix, lowe
 the maximum. A new known warning needs a reason in the table.
 
 Always exit 1, never "known": any ERROR (log line or Error row in a report), any
-ID in NEVER_KNOWN (Timing 38-282, design did not meet timing), and a failing
+ID in NEVER_KNOWN (Timing 38-282, design did not meet timing), a failing
 timing_summary.rpt (WNS, TNS endpoints, WHS, THS endpoints, WPWS or TPWS endpoints
-negative or failing). WNS and WHS print on every run.
+negative or failing), and a missing report: CDC (or one without the ID summary),
+methodology.rpt, drc.rpt or timing_summary.rpt. WNS and WHS print on every run.
+A missing or skipped log is only a note.
 
 The logs in CAPSTONE.runs belong to one build only. They are skipped, with a one
 line note, when they are newer than the build the reports describe (a later build
@@ -55,7 +57,7 @@ MAKE_LOG = "vivado/build/make_reports.log"
 # Report IDs are plain (CDC-15). Log IDs carry the tool name (Synth 8-7129).
 KNOWN = {
     # report_cdc
-    "CDC-3":  (4, "1-bit ASYNC_REG synchronisers in clk_rst_gen and kill switch"),
+    "CDC-3":  (6, "1-bit ASYNC_REG synchronisers in clk_rst_gen, the kill switch and the trading hold"),
     "CDC-6":  (4, "gray pointers of the two CDC FIFOs, checked by set_bus_skew 4.0 ns"),
     "CDC-9":  (2, "reset synchronisers in clk_rst_gen"),
     "CDC-15": (0, "FIFO memory read into parser and tx_mac: all 225 are waived in the timing XDC, so any count is new"),
@@ -228,8 +230,9 @@ def stamp(path):
 
 
 def routed_checkpoint():
-    """Newest *_routed.dcp of impl_1, or None."""
-    found = glob.glob(os.path.join(RUNS, "impl_1", "*_routed.dcp"))
+    """Newest *_routed.dcp or *_postroute_physopt.dcp of impl_1 by time, or None."""
+    found = [p for pattern in ("*_routed.dcp", "*_postroute_physopt.dcp")
+             for p in glob.glob(os.path.join(RUNS, "impl_1", pattern))]
     return max(found, key=os.path.getmtime) if found else None
 
 
@@ -240,7 +243,8 @@ def make_reports():
         sys.exit("Vivado not found. Put its bin folder on PATH or set XILINX_VIVADO.")
     ckp = routed_checkpoint()
     if not ckp:
-        sys.exit("No *_routed.dcp in " + os.path.join(RUNS, "impl_1") + ". Run implementation first.")
+        sys.exit("No *_routed.dcp or *_postroute_physopt.dcp in " + os.path.join(RUNS, "impl_1")
+                 + ". Run implementation first.")
     print(f"Vivado: {vivado}")
     print(f"Checkpoint: {os.path.relpath(ckp, REPO)}  ({stamp(ckp)})")
     print(f"Writing the reports, about 1 to 2 minutes. Log: {MAKE_LOG}")
@@ -288,20 +292,21 @@ def main():
 
     found, samples, waived, infos = {}, {}, {}, [0]
     used = []
+    missing = []   # (file, what was not checked)
     cdc = next((p for p in (os.path.join(report, "cdc_details.rpt"),
                             os.path.join(report, "cdc.rpt")) if os.path.isfile(p)), None)
     if cdc and re.search(r"^ID\s+Severity\s+Count", read(cdc), re.M):
         parse_cdc(read(cdc), "report_cdc", found, waived)
         used.append(cdc)
     else:
-        print("Note: no cdc_details.rpt with the ID summary (report_cdc -details): CDC-* not checked.")
-    for name in ("methodology.rpt", "drc.rpt"):
+        missing.append(("cdc_details.rpt", "CDC-* (needs the ID summary of report_cdc -details)"))
+    for name, what in (("methodology.rpt", "methodology warnings"), ("drc.rpt", "DRC warnings")):
         p = os.path.join(report, name)
         if os.path.isfile(p):
             parse_summary_table(read(p), name, found, waived)
             used.append(p)
         else:
-            print(f"Note: {name} not in {report}")
+            missing.append((name, what))
 
     timing, timing_bad = None, []
     tp = os.path.join(report, "timing_summary.rpt")
@@ -309,7 +314,7 @@ def main():
         timing, timing_bad = parse_timing(read(tp))
         used.append(tp)
     else:
-        print("Note: no timing_summary.rpt: timing not checked.")
+        missing.append(("timing_summary.rpt", "timing"))
 
     report_files = [os.path.join(report, f) for f in os.listdir(report) if os.path.isfile(os.path.join(report, f))]
     logs = log_paths(runs)
@@ -362,12 +367,14 @@ def main():
     if gone:
         print("Known but not seen this time: " + ", ".join(sorted(gone)))
 
-    if bad or errors or timing_bad:
+    if bad or errors or timing_bad or missing:
         print("\n" + "!" * 70)
         for key in sorted(errors):
             count, sources = found[key]
             print(f"!! ERROR {key[:-8]}: {count} found in {', '.join(sources)}"
                   + (f": {samples[key]}" if key in samples else ""))
+        for name, what in missing:
+            print(f"!! MISSING {name}: {what} not checked")
         for reason in timing_bad:
             print(f"!! TIMING FAILED: {reason} ({os.path.basename(tp)})")
         for key in bad:
@@ -385,8 +392,9 @@ def main():
                 print(f"!! NEW {key}: {count} found in {', '.join(sources)}"
                       + (f": {samples[key]}" if key in samples else ""))
         print("!" * 70)
-        print(f"{len(errors)} errors, {len(timing_bad)} timing failures, {len(bad)} new or increased. "
-              "Fix it, or add it to KNOWN with a reason (errors, timing and Timing 38-282 are never known).")
+        print(f"{len(errors)} errors, {len(timing_bad)} timing failures, {len(bad)} new or increased, "
+              f"{len(missing)} missing reports. Fix it, or add it to KNOWN with a reason "
+              "(errors, timing, missing reports and Timing 38-282 are never known).")
         sys.exit(1)
     print("\nOK: every warning is known.")
 

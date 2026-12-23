@@ -32,7 +32,7 @@ Each folder has a README that explains it.
 Simulate the hardware after every change to `rtl/` or `verif/`. The script runs in any terminal.
 
 ```bash
-python verif/run_tb.py --sim verilator   # about 1 minute, needs Verilator (setup in verif/README.md)
+python verif/run_tb.py --sim verilator   # about 2 minutes once built (up to 9 the first time), needs Verilator (setup in verif/README.md)
 python verif/run_tb.py                   # the same benches on xsim, about 10 minutes, needs Vivado 2025.2
 ```
 

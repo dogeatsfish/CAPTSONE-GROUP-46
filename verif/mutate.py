@@ -9,9 +9,13 @@ one must fail (rtl/ and verif/ are never touched):
   SURVIVED    every bench passed: the checks missed the edit. With verif/build/coverage/merged.info
               the result says "(line ran)" or "(line never ran)" for the mutated line
   EQUIVALENT  the mutant has an "equivalent:" reason in the list and survived: not a real gap
-  BROKEN      the mutant does not compile (a mistake in the list)
+  BROKEN      the mutant does not compile (a mistake in the list) or its build ran out of time
   STALE       the find text is not in the file exactly once (the RTL changed, fix the list)
-  TIMEOUT     no answer in time, counted as caught
+  TIMEOUT     a run gave no answer in time, counted as caught (a mutant can hang the chip)
+
+Before any mutant runs, each bench that the selected mutants need runs once on the unmodified
+RTL (the baseline, cached and logged as mutant _baseline). If one does not pass, no mutant runs
+and the script exits 1, because a failing bench would count every mutant as caught.
 
   python verif/mutate.py --check        no simulation: every find text occurs once, benches exist
   python verif/mutate.py --list         names, benches and files
@@ -35,7 +39,8 @@ A mutant's benches run cheapest first (units, integration, integration_crv, repl
 and the mutant stops at the first failing one.
 
 On Windows a run re-launches this script inside WSL (env WSL_DISTRO picks the distro),
-as run_tb.py does. --check and --list run anywhere. Exit 1 on SURVIVED, STALE or BROKEN.
+as run_tb.py does. --check and --list run anywhere. Exit 1 on SURVIVED, STALE, BROKEN or a
+failed baseline.
 Format of mutants.txt: see the comment at its top. Not called by run_tb.py.
 """
 
@@ -56,6 +61,7 @@ REPO = os.path.abspath(os.environ.get("CT_MUTATE_REPO") or
 IS_WIN = os.name == "nt"
 LIST_FILE = os.path.join(REPO, "verif", "mutants.txt")
 DEFAULT_OUT = os.path.join("verif", "build", "mutants")
+BASELINE = "_baseline"            # pseudo mutant with no edits, the unmodified RTL
 PROGRESS_SECONDS = 60             # a progress line this often while mutants run
 COV_INFO = os.path.join(REPO, "verif", "build", "coverage", "merged.info")
 FAIL_RE = re.compile(r"\[FAIL\]|\[SVA-FAIL\]|Assertion failed")
@@ -392,7 +398,10 @@ def run_bench(m, bench, top, srcfile, outdir, args, deadline, stats):
             for stale in (exe, fpf):
                 if os.path.lexists(stale):
                     os.remove(stale)
-            err = build_bench(m, bench, top, srcfile, cdir, exe, logf, args, deadline)
+            try:
+                err = build_bench(m, bench, top, srcfile, cdir, exe, logf, args, deadline)
+            except Timeout:                 # only a hang of the run counts as caught
+                return "BROKEN", "bench %s: build took longer than %d s" % (bench, args.timeout), logp
             stats["built"] += 1
             if err:
                 logf.flush()
@@ -481,16 +490,89 @@ def run_mutant(m, args, benches, tops, cov):
             res += line_class(m, cov)
     elif res in ("CAUGHT", "TIMEOUT") and m.equivalent:
         detail = "WARNING not equivalent after all (" + m.equivalent + "): " + detail
-    if res in ("CAUGHT", "TIMEOUT") and not args.keep:
-        shutil.rmtree(outdir, ignore_errors=True)
-    elif not args.keep:                        # logs stay for a survivor or a broken one
-        shutil.rmtree(os.path.join(outdir, "src"), ignore_errors=True)
-        for b in m.benches:
-            wd = os.path.join(outdir, "run_" + b)
-            if os.path.islink(os.path.join(wd, "verif")):
-                os.unlink(os.path.join(wd, "verif"))
-            shutil.rmtree(wd, ignore_errors=True)
+    if not args.keep:                          # logs stay for a survivor or a broken one
+        clean_outdir(outdir, m.benches, res not in ("CAUGHT", "TIMEOUT"))
     return done(res, detail)
+
+
+def clean_outdir(outdir, benches, keep_logs):
+    """Delete a work folder, or only its source and run folders when the logs stay."""
+    if not keep_logs:
+        shutil.rmtree(outdir, ignore_errors=True)
+        return
+    shutil.rmtree(os.path.join(outdir, "src"), ignore_errors=True)
+    for b in benches:
+        wd = os.path.join(outdir, "run_" + b)
+        if os.path.islink(os.path.join(wd, "verif")):
+            os.unlink(os.path.join(wd, "verif"))
+        shutil.rmtree(wd, ignore_errors=True)
+
+
+# ----------------------------------------------------------------------------- baseline
+
+def run_baseline(mutants, args, benches, tops):
+    """Run every bench the mutants need on the unmodified RTL. Returns True when all pass."""
+    m = Mutant(BASELINE)
+    needed = set()
+    for mut in mutants:
+        if not check_mutant(mut, benches):     # a stale mutant runs no bench
+            needed.update(mut.benches)
+    m.benches = [b for b in benches if b in needed]
+    names = run_order(m, benches)
+    if not names:
+        return True
+    outdir = os.path.join(args.out, m.name)
+    shutil.rmtree(outdir, ignore_errors=True)
+    os.makedirs(outdir)
+    width = max(len(b) for b in names)
+    print("baseline: %d bench%s on the unmodified RTL" % (len(names), "" if len(names) == 1 else "es"))
+    sys.stdout.flush()
+
+    def one(bench):
+        t0 = time.time()
+        logp = os.path.join(outdir, bench + ".log")
+        try:
+            status, detail, _ = run_bench(m, bench, tops[bench], "", outdir, args,
+                                          t0 + args.timeout, {"built": 0, "cached": 0})
+        except Timeout:
+            status, detail = "TIMEOUT", "bench %s: no result in %d s" % (bench, args.timeout)
+        except Exception as e:                  # a broken harness must not hide as a pass
+            status, detail = "BROKEN", "bench %s: %s: %s" % (bench, type(e).__name__, e)
+        with _lock:
+            print("  %-*s  %-7s %5ds" % (width, bench, status, int(time.time() - t0)))
+            sys.stdout.flush()
+        return bench, status, detail, logp
+
+    ex = ThreadPoolExecutor(max_workers=args.jobs)
+    try:
+        results = list(ex.map(one, names))
+    except BaseException:
+        ex.shutdown(wait=False, cancel_futures=True)     # Ctrl-C drops the benches not started
+        raise
+    finally:
+        ex.shutdown(wait=True)
+    bad = [r for r in results if r[1] != "PASS"]
+    if not args.keep:
+        clean_outdir(outdir, names, bool(bad))
+    if bad:
+        report_baseline(bad)
+    return not bad
+
+
+def report_baseline(bad):
+    """List the benches that fail without a mutant, also on the GitHub run page."""
+    rt = run_tb()
+    head = "baseline failed on the unmodified RTL, mutant results would mean nothing"
+    print("\n" + head + ":")
+    rows = ["**Mutants:** " + head, "", "| Bench | Result | Detail | Log |", "| --- | --- | --- | --- |"]
+    for bench, status, detail, logp in bad:
+        print("  %s  %s  %s  (log %s)" % (bench, status, detail, logp))
+        rows.append("| %s | %s | %s | %s |" % (bench, status, rt.md_cell(detail),
+                                              rt.md_cell(os.path.relpath(logp, REPO))))
+    sys.stdout.flush()
+    rt.gh_summary(rows)
+    for bench, status, detail, _ in bad[:rt.GH_NOTES_MAX]:
+        rt.gh_error("mutant baseline %s %s" % (bench, status), detail)
 
 
 # ----------------------------------------------------------------------------- run all
@@ -502,6 +584,8 @@ def run_all(mutants, args):
     CRV[:] = crv
     verilator()
     os.makedirs(args.out, exist_ok=True)
+    if not run_baseline(mutants, args, benches, tops):
+        return 1
     cov = load_coverage()
     width = max(len(m.name) for m in mutants)
     bw = max(len(" ".join(m.benches)) for m in mutants)

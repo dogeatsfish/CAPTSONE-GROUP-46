@@ -523,6 +523,15 @@ package ct_tb_pkg;
       end
     endfunction
 
+    // Called instead of check for an egress frame that failed to decode. It drops that order,
+    // so the next frame is still compared with its own accept time.
+    function void skip();
+      if (accept_time.size() != 0) begin
+        void'(accept_time.pop_front());
+        void'(accept_wait.pop_front());
+      end
+    endfunction
+
     // Called once per decoded egress frame, in order. Returns "" within the bound, else a message.
     function string check(int lat);
       realtime accept_at, stamp_at;

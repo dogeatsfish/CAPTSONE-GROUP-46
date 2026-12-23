@@ -1006,6 +1006,8 @@ module commontrader_crv_tb
         end else begin
           n_side_sell++;
         end
+      end else begin
+        lat.skip();
       end
       if (errs.size() != 0) begin
         errors++;

@@ -327,7 +327,7 @@ background thread per stream, which is a starting point for a room manager.
 
 ## Part 3: the board challenge
 
-> See [app_design.md](app_design.md#challenge-build-a-strategy-for-the-fpga) for how a
+> See [app_design.md](app_design.md#league-code-for-the-fpga) for how a
 > submission gets here: C or Verilog, a software test, then build, gate and queue, and why
 > one board is enough.
 
@@ -338,7 +338,7 @@ The student writes one strategy (the HLS function from #45/#46). It is scored on
 - **Profit**, from the account the scheduler keeps for the board participant.
 - **Latency**, from the telemetry the board already sends: each OUCH datagram carries a
   2-byte trailer with the time from parser to TX in 4 ns ticks (see
-  [hardware.md](../../../rtl/README.md#how-the-software-side-matches)). This is measured on
+  [rtl/README.md](../../../rtl/README.md#how-the-software-side-matches)). This is measured on
   the chip, so it excludes network and OS jitter. That's the right number to score.
 
 The same strategy also gets an offline score first (Run, then Synthesise), where the HLS
@@ -364,7 +364,7 @@ the same time without changing the RTL:
   scenario's mailbox.
 
 This is a concrete answer to the open symbol-identity question in
-[hardware.md](../../../rtl/README.md#wire-format): option (a), with locates assigned
+[rtl/README.md](../../../rtl/README.md#wire-format): option (a), with locates assigned
 per scenario rather than per real ticker.
 
 Four separate schedulers avoid waiting on #21. Once #21 lands, one scheduler with four

@@ -12,8 +12,9 @@
 #   board_clk     200 MHz  board oscillator; reset debounce, PHY reset timer,
 #                          MMCM sequencer and link-flap watchdog (clk_rst_gen)
 # The only legal crossings are the two CDC FIFOs (rtl/common/cdc_fifo.sv), the
-# kill_switch synchroniser (commontrader_top) and the reset/status
-# synchronisers in clk_rst_gen. Everything below exists to constrain them.
+# kill_switch and trading_hold synchronisers (commontrader_top) and the
+# reset/status and core_used synchronisers in clk_rst_gen. Everything below
+# exists to constrain them.
 #==============================================================================
 
 #------------------------------------------------------------------------------
@@ -54,17 +55,18 @@ set_clock_groups -name async_phy_core -asynchronous \
 #
 #    - RX/TX FIFO gray-pointer syncs: wq1/wq2_rgray (read ptr -> write domain),
 #      rq1/rq2_wgray (write ptr -> read domain), inside each cdc_fifo.
-#    - Control syncs: kill_meta/sync (commontrader_top).
+#    - Control syncs: kill_meta/sync, trading_hold_meta/sync (commontrader_top).
 #    - Reset syncs: core_rst_meta/sync, phy_rst_meta/sync (clk_rst_gen). The
 #      output stages core_rst_q / phy_rst_q (active high) and core_up_q are
 #      deliberately NOT marked: the first two drive the whole domain and must
 #      stay replicable (max_fanout).
 #    - board_clk syncs (clk_rst_gen): sys_rst_sync_1/2, rx_tog_meta/sync,
-#      lock_meta/sync, core_up_meta/sync.
+#      lock_meta/sync, core_up_meta/sync, core_used_meta/sync.
 #
-#    clk_rst_gen also carries (* ASYNC_REG = "TRUE" *) in the RTL; the lines
-#    here repeat it so this list is complete in one place. None of these use
-#    -quiet: if a get_cells matches nothing (a flop was renamed or pruned),
+#    clk_rst_gen (and commontrader_top for trading_hold) also carries
+#    (* ASYNC_REG = "TRUE" *) in the RTL; the lines here repeat it so this
+#    list is complete in one place. None of these use -quiet: if a get_cells
+#    matches nothing (a flop was renamed or pruned),
 #    set_property raises a Critical Warning (Common 17-55) instead of silently
 #    dropping the constraint. Check names with report_cdc / get_cells -hier.
 #------------------------------------------------------------------------------
@@ -74,6 +76,8 @@ set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *rq1_wgray
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *rq2_wgray_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *kill_meta_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *kill_sync_reg*}]
+set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *trading_hold_meta_reg*}]
+set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *trading_hold_sync_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *core_rst_meta_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *core_rst_sync_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *phy_rst_meta_reg*}]
@@ -86,6 +90,8 @@ set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *lock_meta
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *lock_sync_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *core_up_meta_reg*}]
 set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *core_up_sync_reg*}]
+set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *core_used_meta_reg*}]
+set_property ASYNC_REG TRUE [get_cells -hierarchical -filter {NAME =~ *core_used_sync_reg*}]
 
 #------------------------------------------------------------------------------
 # 4. Asynchronous control inputs. hw_kill_switch has no clock; sys_rst_n is an

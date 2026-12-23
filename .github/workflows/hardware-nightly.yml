@@ -10,6 +10,10 @@ on:
     paths:
       - ".github/workflows/hardware-nightly.yml"
 
+# The jobs only read the repo.
+permissions:
+  contents: read
+
 # A newer push to the same pull request cancels its older run. Scheduled and manual runs finish.
 concurrency:
   group: nightly-${{ github.ref }}
@@ -66,10 +70,11 @@ jobs:
           make install
 
       # Fast solver for randomize(). run_tb.py finds it in ~/z3venv/bin.
+      # The version is pinned so a new release cannot change or break a run.
       - name: Install dv-solve
         run: |
           python3 -m venv ~/z3venv
-          ~/z3venv/bin/pip install dv-solve
+          ~/z3venv/bin/pip install dv-solve==0.7.0
 
       - name: Install ccache
         run: sudo apt-get install -y ccache || (sudo apt-get update && sudo apt-get install -y ccache)

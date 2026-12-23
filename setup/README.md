@@ -59,8 +59,10 @@ The engine's online mode doesn't build on native Windows, and WSL's default (NAT
 6. Allow the board's orders through the Windows firewall, in an admin PowerShell:
 
    ```powershell
-   New-NetFirewallRule -DisplayName "FPGA OUCH inbound" -Direction Inbound -Protocol UDP -LocalPort 50001 -Action Allow
+   New-NetFirewallRule -DisplayName "FPGA OUCH inbound" -Direction Inbound -Protocol UDP -LocalPort 50001 -RemoteAddress 192.168.0.1 -Action Allow
    ```
+
+   `-RemoteAddress` limits the rule to the board, so nobody else on your network can send orders to the engine.
 
 `wsl` without `-d` uses the default distro, the one marked `*` in `wsl --list --verbose`. That may not be Ubuntu-24.04, so pass `-d` or run `wsl --set-default Ubuntu-24.04`. The first `wsl` command after a boot can take over a minute.
 
@@ -110,6 +112,8 @@ The red user LED on the small core board must stay dark. It flashes when a frame
 
 ## Step 3: send market data, see orders come back
 
+Reprogram the board first, and again before every new run. The order book keeps its old quotes until then, and RESET does not clear it. `make flash` leaves buy orders at $100 in it, and a finished run leaves its last two quotes, so the strategy would trade on false prices (TODO "Clear the order book after a reset").
+
 Use two terminals.
 
 ```bash
@@ -148,20 +152,23 @@ Total trades > 0? --no--> frames go to the wrong MAC (DST_MAC) or firewall block
 
 This table lists each symptom with its usual cause.
 
-| Symptom                                                      | Cause                                    | Fix                                                                            |
-| ------------------------------------------------------------ | ---------------------------------------- | ------------------------------------------------------------------------------ |
-| LED1 not blinking                                            | link at 100 Mb/s, or no bitstream        | gigabit cable and port, then reprogram                                         |
-| `make flash` lines print, LED doesn't flash                  | no IP or ARP entry on the right card     | step 1, check the host state                                                   |
-| `packet N FAILED to send`                                    | no route or ARP entry                    | step 1                                                                         |
-| tcpdump shows board frames, zero trades                      | `DST_MAC` ≠ your card's MAC, or firewall | step 0, `DST_MAC` and the Windows firewall rule                                |
-| worked, then cable bumped, now silent                        | link flap                                | wait for LED1, redo step 1. If LED1 stays off, press RESET (F15), then reflash |
-| core board LED flashes during traffic                        | received frames have bad CRCs            | [Ethernet pin timing](#ethernet-pin-timing), receive                           |
-| core board LED dark, host sees CRC errors or no board frames | frames from the board arrive damaged     | [Ethernet pin timing](#ethernet-pin-timing), transmit                          |
-| WSL: single `eth0` on `172.x`                                | still NAT mode                           | step 0, `.wslconfig`, `wsl --shutdown`                                         |
-| WSL: silent after reboot                                     | WSL ARP entry doesn't persist            | rerun `sudo ./setup/net_setup.sh`                                              |
-| browser on 192.168.0.1 hangs                                 | the board doesn't speak HTTP             | expected                                                                       |
+| Symptom                                                      | Cause                                    | Fix                                                                                              |
+| ------------------------------------------------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| LED1 not blinking                                            | link at 100 Mb/s, or no bitstream        | gigabit cable and port, then reprogram                                                           |
+| `make flash` lines print, LED doesn't flash                  | no IP or ARP entry on the right card     | step 1, check the host state                                                                     |
+| `packet N FAILED to send`                                    | no route or ARP entry                    | step 1                                                                                           |
+| tcpdump shows board frames, zero trades                      | `DST_MAC` ≠ your card's MAC, or firewall | step 0, `DST_MAC` and the Windows firewall rule                                                  |
+| worked, then cable bumped, now silent                        | link flap                                | wait for LED1, redo step 1, then reprogram the board. If LED1 stays off, press RESET (F15) first |
+| LED2 lit, no orders                                          | trading stopped after a link drop        | reprogram the board. RESET (F15) also restarts trading, but on the old order book                |
+| core board LED flashes during traffic                        | received frames have bad CRCs            | [Ethernet pin timing](#ethernet-pin-timing), receive                                             |
+| core board LED dark, host sees CRC errors or no board frames | frames from the board arrive damaged     | [Ethernet pin timing](#ethernet-pin-timing), transmit                                            |
+| WSL: single `eth0` on `172.x`                                | still NAT mode                           | step 0, `.wslconfig`, `wsl --shutdown`                                                           |
+| WSL: silent after reboot                                     | WSL ARP entry doesn't persist            | rerun `sudo ./setup/net_setup.sh`                                                                |
+| browser on 192.168.0.1 hangs                                 | the board doesn't speak HTTP             | expected                                                                                         |
 
-After a cable unplug the board should recover by itself. A watchdog on the 200 MHz board clock resets the chip and restarts the clock once the link is back at 1 Gb/s, which takes a few ms. Your OS still forgets the IP and ARP entry, so redo step 1. Board recovery is tested in simulation only so far.
+After a cable unplug the board's clocks should recover by themselves. A watchdog on the 200 MHz board clock resets the chip and restarts the clock once the link is back at 1 Gb/s, which takes a few ms. Trading stays off and LED2 stays lit if the board had already received market data ([`rtl/README.md`](../rtl/README.md#reset-and-the-link-watchdog)). Your OS still forgets the IP and ARP entry, so redo step 1.
+
+This is tested in simulation only so far. In the first board session, pull the cable during a run and check that LED1 stops blinking. If it keeps blinking, the PHY keeps its clock running without a link and the watchdog cannot see the drop. Tell the hardware team.
 
 To find out which MAC the loaded bitstream sends to, read the destination MAC in the `tcpdump -e` output. The RTL source may not match what's loaded.
 

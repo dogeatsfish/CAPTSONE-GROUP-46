@@ -41,6 +41,6 @@
 <path d="M1000,160 L1000,240 L400,240 L400,162" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
 <text x="700.0" y="228" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Restart: the RX clock stops or the MMCM loses lock</text>
 <text x="700.0" y="262" text-anchor="middle" font-size="12" fill="#2d333b">Both domains go back into reset together. The sequence restarts from step 3.</text>
-<text x="700.0" y="282" text-anchor="middle" font-size="12" fill="#2d333b">A replugged cable recovers on its own, without the RESET key.</text>
+<text x="700.0" y="282" text-anchor="middle" font-size="12" fill="#2d333b">The clocks recover on their own. Trading stays off until RESET if the chip was in use.</text>
 <text x="35" y="262" text-anchor="start" font-size="12" fill="#6b7280"></text>
 </svg>

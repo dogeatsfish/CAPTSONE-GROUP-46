@@ -6,7 +6,8 @@
 #
 # GUI, with the implemented design open (Tcl console):
 #   source {<repo>/vivado/scripts/make_reports.tcl}
-# Terminal, from the repo root (it opens the newest *_routed.dcp of impl_1):
+# Terminal, from the repo root (it opens the newest *_routed.dcp or
+# *_postroute_physopt.dcp of impl_1):
 #   python vivado/scripts/check_warnings.py --make
 # Or directly:
 #   vivado -mode batch -nojournal -tempDir vivado/build/tmp -log vivado/build/make_reports.log -source vivado/scripts/make_reports.tcl
@@ -35,22 +36,27 @@ if {[info exists argv] && [llength $argv] > 0 && [string index [lindex $argv 0] 
 set have_design 0
 if {![catch {current_design} cd] && $cd ne ""} { set have_design 1 }
 
+# The checkpoint in the bitstream: post-route phys_opt writes its own file after the routed
+# one. Picked by time, so a file left over from an older build is never taken. "" if none.
+proc newest_checkpoint {runs} {
+    set best ""
+    foreach c [glob -nocomplain -directory $runs *_routed.dcp *_postroute_physopt.dcp] {
+        if {$best eq "" || [file mtime $c] > [file mtime $best]} { set best $c }
+    }
+    return $best
+}
+
 set ckp ""
 if {$have_design} {
     puts "make_reports: using the open design $cd"
 } else {
     cd $repo
     set runs [file join $vivado_dir CAPSTONE.runs impl_1]
-    set cands [glob -nocomplain -directory $runs *_routed.dcp]
-    if {[llength $cands] == 0} {
-        puts "ERROR: make_reports: no *_routed.dcp in $runs. Run implementation first."
+    set ckp [newest_checkpoint $runs]
+    if {$ckp eq ""} {
+        puts "ERROR: make_reports: no *_routed.dcp or *_postroute_physopt.dcp in $runs. Run implementation first."
         exit 1
     }
-    set best [lindex $cands 0]
-    foreach c $cands {
-        if {[file mtime $c] > [file mtime $best]} { set best $c }
-    }
-    set ckp $best
     # Relative to the repo root when it lies below it
     if {[string first "$repo/" $ckp] == 0} { set ckp [string range $ckp [expr {[string length $repo] + 1}] end] }
     puts "make_reports: opening $ckp"
@@ -88,13 +94,8 @@ rpt tx_output.rpt       report_timing -to [get_ports {rgmii_txd[*] rgmii_tx_ctl}
 # Stamp: which build these reports describe
 set fmt "%Y-%m-%d %H:%M:%S"
 if {$ckp eq ""} {
-    # GUI: look for the routed checkpoint of the run folder of this project
-    set runs [file join $vivado_dir CAPSTONE.runs impl_1]
-    set cands [glob -nocomplain -directory $runs *_routed.dcp]
-    if {[llength $cands] > 0} {
-        set ckp [lindex $cands 0]
-        foreach c $cands { if {[file mtime $c] > [file mtime $ckp]} { set ckp $c } }
-    }
+    # GUI: look for the newest checkpoint of the run folder of this project
+    set ckp [newest_checkpoint [file join $vivado_dir CAPSTONE.runs impl_1]]
     set source "open design $cd"
 } else {
     set source "checkpoint opened in batch mode"

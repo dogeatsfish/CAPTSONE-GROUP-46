@@ -46,9 +46,11 @@ Everything generated goes under verif/build/ (gitignored):
 The benches, their top modules and the slow/random ones are listed in
 verif/tools/benches.txt; their source lists are in verif/filelists/<bench>.f.
 
-A bench passes when it prints "<name> : N checks, M failures" with M = 0 and the
-log has no "[SVA-FAIL]" and no "Assertion failed" line. No summary line is a
-failure. Exit code 0 only if everything passed, 1 on a failure, 2 on bad usage.
+A bench passes when it prints "<name> : N checks, M failures" with N above 0 and
+M = 0, and the log has no "[SVA-FAIL]" and no "Assertion failed" line. No summary
+line is a failure, and so is a summary of 0 checks. With --coverage, an incomplete
+coverage report fails the run. Exit code 0 only if everything passed, 1 on a
+failure, 2 on bad usage.
 
 Verilator only exists inside WSL on the Windows laptop: on Windows,
 --sim verilator re-runs this script in WSL (env WSL_DISTRO picks the distro,
@@ -114,6 +116,7 @@ SVA_DIR = os.path.join(REPO, "verif", "tb", "sva")
 LINT_WARN_RE = re.compile(r"^%Warning-(\w+): (.*)$", re.M)
 LINT_WAIVERS = "verif/verilator_waivers.vlt"     # relative to the repo, the cwd of --lint
 LINT_ERROR_RE = re.compile(r"^%Error.*$", re.M)
+NO_CHECKS_NOTE = "no checks ran"
 PROGRESS_SECONDS = 60            # a seed sweep prints a progress line this often
 SEEDS_SHOWN = 8                  # longer seed lists that are not a range are not repeated
 EXCERPT_RE = re.compile(r"\[FAIL\]|\[SVA-FAIL\]|Assertion failed")
@@ -277,8 +280,8 @@ def remove_workdir(path):
             time.sleep(2)
 
 
-def make_sim_link(workdir, target):
-    """Create workdir/sim pointing at the real verif/ folder."""
+def make_verif_link(workdir, target):
+    """Create workdir/verif pointing at the real verif/ folder."""
     link = os.path.join(workdir, "verif")
     if IS_WIN:
         # NTFS junction: needs no special privilege (a symlink would).
@@ -302,7 +305,7 @@ def link_is_good(link, target):
 def fresh_workdir(path):
     remove_workdir(path)
     os.makedirs(path)
-    make_sim_link(path, os.path.join(REPO, "verif"))
+    make_verif_link(path, os.path.join(REPO, "verif"))
 
 
 def keep_workdir(path):
@@ -313,7 +316,7 @@ def keep_workdir(path):
     if os.path.lexists(link) and not link_is_good(link, target):
         remove_link(link)
     if not os.path.lexists(link):
-        make_sim_link(path, target)
+        make_verif_link(path, target)
 
 
 KEEP_IN_BUILD = ("wsl_distro.txt",)    # remembered WSL distro, cheap and useful
@@ -445,7 +448,7 @@ def rel_to_root(workdir):
 def parse_log(text):
     """Return (status, checks, fails, note) from simulator output.
 
-    status is PASS, FAIL or NOSUM (no summary line)."""
+    status is PASS, FAIL or NOSUM (no summary line). A bench that ran no checks fails."""
     sums = SUMMARY_RE.findall(text)
     if not sums:
         return "NOSUM", "?", "?", ""
@@ -462,6 +465,8 @@ def parse_log(text):
             pass
     note = "cover SVA %d/%d" % (hit, len(cov)) if cov else ""
     fails += sva_f
+    if fails == 0 and checks == 0:
+        return "FAIL", checks, 1, NO_CHECKS_NOTE
     if fails == 0:
         return "PASS", checks, 0, note
     if sva_f:
@@ -823,6 +828,15 @@ class Ctx(object):
     pass
 
 
+def need_verilator():
+    """Path of a usable Verilator. Exits with what is needed when there is none."""
+    vexe = find_verilator()
+    if not vexe:
+        sys.exit("error: Verilator %d.%03d or newer not found (env VERILATOR, PATH, "
+                 "~/verilator-*/bin). See verif/README.md." % MIN_VERILATOR)
+    return vexe
+
+
 def make_ctx(args, top, crv):
     ctx = Ctx()
     ctx.sim, ctx.top, ctx.crv = args.sim, top, crv
@@ -834,10 +848,7 @@ def make_ctx(args, top, crv):
     if args.sim == "xsim":
         ctx.xsim = Xsim(args.synth)
     else:
-        ctx.vexe = find_verilator()
-        if not ctx.vexe:
-            sys.exit("error: Verilator %d.%03d or newer not found (env VERILATOR, PATH, "
-                     "~/verilator-*/bin). See verif/README.md." % MIN_VERILATOR)
+        ctx.vexe = need_verilator()
     return ctx
 
 
@@ -878,7 +889,7 @@ def lint(args, top, order):
 
     A cached build prints no warnings, so this is the one place that shows them all.
     LINT_WAIVERS waives the few warnings a bench causes in rtl/."""
-    vexe = find_verilator()
+    vexe = need_verilator()
     names = list(args.benches) or list(order)
     say("verilator lint, %d bench%s, no build" % (len(names), "" if len(names) == 1 else "es"))
     found = {}                                   # warning text -> benches that print it
@@ -1032,8 +1043,9 @@ def regression(args, top, order, slow, crv):
         if not args.benches:
             say("SVA cover: every cover point happened in at least one bench")
         say("Logs: " + logdir)
-        if ctx.coverage:
-            coverage_report(ctx, run_list)
+        if ctx.coverage and not coverage_report(ctx, run_list):
+            say(paint("FAILED", 31) + ": the coverage report is incomplete (see the coverage lines above)")
+            return 1
         return 0
     say("  %d passed, %d failed    %s checks    %s wall"
         % (n - len(failed), len(failed), fmt_num(total_checks), fmt_time(wall)))
@@ -1316,7 +1328,10 @@ def toggle_tables(pts):
 
 
 def coverage_report(ctx, benches):
-    """Merge the benches' coverage.dat files, write the reports under verif/build/coverage."""
+    """Merge the benches' coverage.dat files, write the reports under verif/build/coverage.
+
+    Returns True when every report was written from every bench. False when a bench has no
+    coverage.dat, there is nothing to merge or verilator_coverage fails."""
     say()
     dats = [os.path.join(COV_DIR, "dat", b + ".dat") for b in benches]
     missing = [b for b, d in zip(benches, dats) if not os.path.isfile(d)]
@@ -1325,7 +1340,7 @@ def coverage_report(ctx, benches):
         say("coverage: no coverage.dat from: " + " ".join(missing))
     if not dats:
         say("coverage: nothing to merge")
-        return
+        return False
     tool = os.path.join(os.path.dirname(os.path.realpath(ctx.vexe)), "verilator_coverage")
     if not os.path.isfile(tool):
         tool = shutil.which("verilator_coverage") or tool
@@ -1342,7 +1357,7 @@ def coverage_report(ctx, benches):
     with open(os.path.join(COV_DIR, "merge.log"), "w", encoding="utf-8") as logf:
         if run_step(steps[0], REPO, logf):
             say("coverage: verilator_coverage failed, see %s/merge.log" % os.path.relpath(COV_DIR, REPO))
-            return
+            return False
         if extra:
             # The lcov file would mix in the expr and toggle points (extra DA and
             # BRDA records), so the line/branch/user points go to their own file.
@@ -1357,7 +1372,7 @@ def coverage_report(ctx, benches):
                      "--annotate-points", lcov_src]):
             if run_step(cmd, REPO, logf):
                 say("coverage: verilator_coverage failed, see %s/merge.log" % os.path.relpath(COV_DIR, REPO))
-                return
+                return False
     summary, unhit = coverage_tables(parse_lcov(read_text(info)))
     with open(os.path.join(COV_DIR, "summary.txt"), "w", encoding="utf-8") as f:
         f.write(summary + "\n")
@@ -1371,6 +1386,7 @@ def coverage_report(ctx, benches):
         "(%d points) in %s/" % (len(unhit), os.path.relpath(COV_DIR, REPO)))
     if extra:
         extra_report(read_text(merged), kinds)
+    return not missing
 
 
 def extra_report(dat_text, kinds):
@@ -1468,6 +1484,10 @@ def run_one_seed(ctx, b, t, wd, wd_show, exe, s, plusargs, tag=None):
     if rc != 0:
         summary += ", exit code %d" % rc
         f += 1
+    _, _, log_fails, note = parse_log(text)
+    if not f and log_fails:                      # a clean count that still fails, 0 checks
+        summary += ", " + note
+        f = log_fails
     if f:
         line = "%s %s  (%s)%s" % (head, paint("FAIL", 31), summary, "  " + err if err else "")
         return line, (s, "seed %d  %s  (%s)" % (s, b, summary), b, err or summary)

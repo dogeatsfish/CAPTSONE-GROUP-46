@@ -1,12 +1,14 @@
 //==============================================================================
 // clk_rst_gen_tb
 //
-// Tests the reset sequencing, the reset key and the recovery from a link flap of clk_rst_gen.
+// Tests the reset sequencing, the reset key, the recovery from a link flap and the trading hold
+// of clk_rst_gen.
 //
 // A PHY model stops rgmii_rx_clk while eth_phy_rst_n is low and restarts it PHY_ANEG_NS after
 // the release. link_up lets a test stop the clock on its own to model a link flap.
 // The behavioural MMCM in clk_rst_gen loses lock when its input clock stops and relocks
-// after its reset is released.
+// after its reset is released. core_used comes from a bench flop in reset with the core, which
+// use_core sets.
 //
 // Monitors time-stamp every edge of the reset signals. Each test checks the order and
 // the spacing of those edges against the delays of clk_rst_gen.
@@ -22,10 +24,13 @@
 //   T5   lock never returns, the MMCM reset is re-run on every timeout, then recovery
 //   T6a  RX clock stops while waiting for lock, the watchdog restarts before the lock timeout
 //   T6b  RX clock stops with lock still high, the clock watchdog alone resets both domains
+//   T7   the RX clock stops with the core in use, trading_hold is set and stays
+//   T8   a later lock loss with the core unused leaves trading_hold set
+//   T9   the reset key clears trading_hold, then a lock loss with the core in use sets it
 //   ALL  the PHY reset request waits for core_rst_n, and each release is on its own clock edge
 //
-// Clock is a 200 MHz board_clk and a 125 MHz rgmii_rx_clk. A full pass takes about 90 ms
-// of simulated time and a watchdog stops the run at 150 ms.
+// Clock is a 200 MHz board_clk and a 125 MHz rgmii_rx_clk. A full pass takes about 115 ms
+// of simulated time and a watchdog stops the run at 180 ms.
 // See TODO.md, "Speed up the chip".
 //==============================================================================
 
@@ -73,16 +78,31 @@ module clk_rst_gen_tb;
   logic core_rst_n;
   logic phy_rst_n;
   logic eth_phy_rst_n;
+  logic core_used;
+  logic trading_hold;
 
   clk_rst_gen dut (
     .board_clk     (board_clk),
     .sys_rst_n     (sys_rst_n),
     .rgmii_rx_clk  (rgmii_rx_clk),
+    .core_used     (core_used),
     .core_clk      (core_clk),
     .core_rst_n    (core_rst_n),
     .phy_rst_n     (phy_rst_n),
-    .eth_phy_rst_n (eth_phy_rst_n)
+    .eth_phy_rst_n (eth_phy_rst_n),
+    .trading_hold  (trading_hold)
   );
+
+  // Model of the core. core_used is a flop in reset with the core, set while use_core is 1.
+  bit use_core = 1'b0;  // set by a test
+
+  always_ff @(posedge core_clk or negedge core_rst_n) begin
+    if (!core_rst_n) begin
+      core_used <= 1'b0;
+    end else if (use_core) begin
+      core_used <= 1'b1;
+    end
+  end
 
   // A time in us for a check detail
   function automatic string us(input realtime t);
@@ -391,6 +411,7 @@ module clk_rst_gen_tb;
     link_up     = 1'b1;
     wait_up();
     check_bringup("T3", t_clk_start);
+    check("T3 no trading_hold after a drop with the core unused", trading_hold === 1'b0);
     check("T3 relock_count incremented once", int'(dut.relock_count) == n0_relock + 1,
           $sformatf("(%0d -> %0d)", n0_relock, dut.relock_count));
     #(100_000);
@@ -412,6 +433,7 @@ module clk_rst_gen_tb;
 
     // The clock never stopped, so CLK_STABLE counts from the MMCM reset rise
     check_bringup("T4", t_mrst_rise);
+    check("T4 no trading_hold after a drop with the core unused", trading_hold === 1'b0);
     check("T4 relock_count incremented once", int'(dut.relock_count) == n0_relock + 1,
           $sformatf("(%0d -> %0d)", n0_relock, dut.relock_count));
     #(100_000);
@@ -477,13 +499,57 @@ module clk_rst_gen_tb;
     link_up     = 1'b1;
     wait_up();
     check_bringup("T6b", t_clk_start);
+    #(100_000);
 
-    // Checks over the whole run, eight bring-ups (P, T1, T2c, T3, T4, T5, T6a, T6b)
+    // T7. A drop while the core is in use sets the hold, and recovery keeps it
+    $display("\n[T7] RX clock stops with the core in use");
+    use_core = 1'b1;
+    #(10_000);
+    use_core = 1'b0;  // core_used stays 1 until the core resets
+    @(negedge rgmii_rx_clk);
+    link_up = 1'b0;
+    #(100_000);
+    check("T7 trading_hold set while the clock is stopped", trading_hold === 1'b1);
+    t_clk_start = $realtime;
+    link_up     = 1'b1;
+    wait_up();
+    check_bringup("T7", t_clk_start);
+    check("T7 trading_hold still set after the recovery", trading_hold === 1'b1);
+    #(100_000);
+
+    // T8. A later drop with the core unused does not clear the hold
+    $display("\n[T8] Lock lost with the core unused");
+    force dut.mmcm_locked = 1'b0;
+    #(200);
+    release dut.mmcm_locked;
+    wait_up();
+    check("T8 trading_hold still set after a drop with the core unused", trading_hold === 1'b1);
+    #(100_000);
+
+    // T9. Only the reset key clears the hold
+    $display("\n[T9] Reset key clears the hold, the next drop in use sets it again");
+    sys_rst_n = 1'b0;
+    #(6_000_000);
+    check("T9 trading_hold cleared by the reset key",
+          eth_phy_rst_n === 1'b0 && trading_hold === 1'b0);
+    sys_rst_n = 1'b1;
+    wait_up();
+    check("T9 trading_hold still clear after the bring-up", trading_hold === 1'b0);
+    use_core = 1'b1;
+    #(10_000);
+    use_core = 1'b0;
+    force dut.mmcm_locked = 1'b0;
+    #(200);
+    release dut.mmcm_locked;
+    wait_up();
+    check("T9 trading_hold set by a lock loss with the core in use", trading_hold === 1'b1);
+
+    // Checks over the whole run, twelve bring-ups (P, T1, T2c, T3 to T8, T9 twice)
     check("ALL phy_rst_n request only released after core_rst_n (every bring-up)",
-          n_phy_req_rise == 8 && n_phy_req_early == 0,
+          n_phy_req_rise == 12 && n_phy_req_early == 0,
           $sformatf("(%0d releases, %0d early)", n_phy_req_rise, n_phy_req_early));
     check("Every reset release is on its own clock edge",
-          n_rel_seen == 16 && n_rel_off_edge == 0,  // core and phy, eight bring-ups
+          n_rel_seen == 24 && n_rel_off_edge == 0,  // core and phy, twelve bring-ups
           $sformatf("(%0d releases, %0d off the edge)", n_rel_seen, n_rel_off_edge));
 
     // Summary
@@ -500,7 +566,7 @@ module clk_rst_gen_tb;
 
   // Watchdog. A hung wait counts as a failure.
   initial begin
-    #(150_000_000);
+    #(180_000_000);
     $display("  [FAIL] Watchdog timeout (a reset never released)");
     $display("  clk_rst_gen_tb : %0d checks, %0d failures", checks + 1, errors + 1);
     $finish;

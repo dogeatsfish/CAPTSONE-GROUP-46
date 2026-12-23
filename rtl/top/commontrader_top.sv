@@ -11,7 +11,8 @@
 // The logic relies on three rules.
 //   The two CDC FIFOs are the only crossings for stream data. The bad-frame
 //   flag (tuser) of the RX MAC travels through the RX FIFO with its byte.
-//   Outside clk_rst_gen, the only other crossing is the 2-flop kill switch synchroniser.
+//   Outside clk_rst_gen, the only other crossings are the 2-flop synchronisers of the kill
+//   switch and of trading_hold. core_used crosses to board_clk inside clk_rst_gen.
 //   The parser and the TX Generator read the same timestamp counter, so the
 //   latency subtraction has one time origin.
 //
@@ -102,6 +103,8 @@ module commontrader_top
   logic core_rst_n;
   logic phy_rst_n;  // reset of the rgmii_rx_clk domain, not the PHY chip
   logic board_clk;
+  logic core_used_q;   // the chip was in use since its last reset
+  logic trading_hold;  // on board_clk, a link drop while in use keeps trading off
 
 `ifdef SYNTHESIS
   logic board_clk_ibuf;
@@ -156,10 +159,12 @@ module commontrader_top
     .board_clk     (board_clk),
     .sys_rst_n     (sys_rst_n),
     .rgmii_rx_clk  (rgmii_rx_clk_bufg),
+    .core_used     (core_used_q),
     .core_clk      (core_clk),
     .core_rst_n    (core_rst_n),
     .phy_rst_n     (phy_rst_n),
-    .eth_phy_rst_n (eth_phy_rst_n)
+    .eth_phy_rst_n (eth_phy_rst_n),
+    .trading_hold  (trading_hold)
   );
 
   // Timestamp counter, shared by the parser and the TX Generator
@@ -176,6 +181,7 @@ module commontrader_top
 
   // Kill switch synchroniser and debounce. The unclocked, active-low pin is synchronised and
   // inverted. A new level must hold for 5 ms (5 us with fast timers) before it takes effect.
+  // trading_hold is synchronised here too, and either one stops trading.
   localparam int KILL_DEBOUNCE_CYCLES = FAST_TIMERS ? CORE_CLK_HZ / 200_000 : CORE_CLK_HZ / 200;
   localparam int KILL_DEBOUNCE_W      = $clog2(KILL_DEBOUNCE_CYCLES + 1);
 
@@ -183,14 +189,24 @@ module commontrader_top
   logic                       kill_sync;              // second synchroniser stage
   logic                       kill_debounced_q;       // the kill the design uses
   logic [KILL_DEBOUNCE_W-1:0] kill_debounce_count_q;  // cycles the new level has held
+  (* ASYNC_REG = "TRUE" *) logic trading_hold_meta;   // first synchroniser stage
+  (* ASYNC_REG = "TRUE" *) logic trading_hold_sync;   // second synchroniser stage
+  logic                       stop_trading;           // the gateway's kill input
+
+  assign stop_trading = kill_debounced_q | trading_hold_sync;
 
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
+      trading_hold_meta     <= 1'b0;
+      trading_hold_sync     <= 1'b0;
       kill_meta             <= 1'b0;
       kill_sync             <= 1'b0;
       kill_debounced_q      <= 1'b0;
       kill_debounce_count_q <= '0;
     end else begin
+      trading_hold_meta <= trading_hold;
+      trading_hold_sync <= trading_hold_meta;
+
       kill_meta <= ~hw_kill_switch_n;
       kill_sync <= kill_meta;
 
@@ -287,6 +303,16 @@ module commontrader_top
     .frame_bad     (frame_bad)
   );
 
+  // Core in use. Set by the first accepted frame or by the kill switch. A link drop after
+  // that keeps trading off (clk_rst_gen).
+  always_ff @(posedge core_clk or negedge core_rst_n) begin
+    if (!core_rst_n) begin
+      core_used_q <= 1'b0;
+    end else if (frame_open || kill_debounced_q) begin
+      core_used_q <= 1'b1;
+    end
+  end
+
   // Order book array
   logic [PRICE_W-1:0]      tob_bid_price [NUM_ASSETS];
   logic [QTY_W-1:0]        tob_bid_qty   [NUM_ASSETS];
@@ -366,7 +392,7 @@ module commontrader_top
     .s_axis_order_tdata  (order_tdata),
     .s_axis_order_tuser  (order_tuser),
     .s_axis_order_tvalid (order_tvalid),
-    .hw_kill_switch      (kill_debounced_q),
+    .hw_kill_switch      (stop_trading),
     .frame_open          (frame_open),
     .frame_good          (frame_good),
     .frame_bad           (frame_bad),
@@ -517,8 +543,9 @@ module commontrader_top
 
   assign led_heartbeat_n = ~heartbeat_q;
 
-  // LED2 kill switch, lit while the key is held. The gateway keeps the kill latched until reset.
-  assign led_kill_n = ~kill_debounced_q;
+  // LED2 kill switch, lit while the key is held, and after a link drop until the reset key.
+  // The gateway keeps the kill latched until reset.
+  assign led_kill_n = ~stop_trading;
 
   // LED3 order dropped, lit for 100 ms each time order_drop_count increments
   logic [15:0]        last_drop_count_q;   // order_drop_count one cycle ago

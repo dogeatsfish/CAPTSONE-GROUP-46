@@ -11,8 +11,8 @@
 #   synth_design -top commontrader_top -part xc7a200tfbg484-2 -lint
 #
 # The report is at the end of the log ("RTL Linter Report"). The messages we
-# know about, and why each is accepted, are in vivado/README.md, "Lint". A
-# message not in that table is new: fix it or add it with a reason.
+# know about, and why each is accepted, are in KNOWN in run_lint.py. A message
+# not in that list is new: fix it or add it with a reason.
 #==============================================================================
 
 set PART_NUM "xc7a200tfbg484-2"

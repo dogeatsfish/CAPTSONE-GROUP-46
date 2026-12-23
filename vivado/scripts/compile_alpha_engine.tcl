@@ -65,15 +65,17 @@ set start_time [clock seconds]
 set synth_err ""
 
 set rc [catch {
-    read_verilog -sv $CT_PKG
-    read_verilog -sv $USER_FILE
+    # [list] keeps a path with a space as one file, read_verilog splits a bare string
+    read_verilog -sv [list $CT_PKG]
+    read_verilog -sv [list $USER_FILE]
 
     synth_design -top alpha_engine_core -part $PART_NUM -mode out_of_context
 
     # create_clock needs an open (elaborated/synthesized) design, so the
     # timing constraint is applied post-synthesis, purely for the timing
     # estimate below -- see the scoping note at the top of this file.
-    create_clock -period 4.000 -name core_clk [get_ports core_clk]
+    # 4.444 ns because the core runs at 225 MHz (ct_pkg.sv)
+    create_clock -period 4.444 -name core_clk [get_ports core_clk]
 } synth_err]
 
 set elapsed [expr { [clock seconds] - $start_time }]

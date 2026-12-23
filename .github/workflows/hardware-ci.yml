@@ -25,6 +25,10 @@ on:
       - ".github/workflows/hardware-ci.yml"
   workflow_dispatch:
 
+# The jobs only read the repo.
+permissions:
+  contents: read
+
 # A newer push to the same branch/PR cancels the run it supersedes.
 concurrency:
   group: hardware-ci-${{ github.ref }}
@@ -71,10 +75,11 @@ jobs:
           make install
 
       # Fast solver for randomize(). run_tb.py finds it in ~/z3venv/bin.
+      # The version is pinned so a new release cannot change or break a run.
       - name: Install dv-solve
         run: |
           python3 -m venv ~/z3venv
-          ~/z3venv/bin/pip install dv-solve
+          ~/z3venv/bin/pip install dv-solve==0.7.0
 
       # ccache keeps compiled bench objects between runs, so only changed code is
       # compiled again. Each job has its own key, which changes every commit, and the

@@ -46,9 +46,9 @@ set_property strategy Performance_ExplorePostRoutePhysOpt [get_runs impl_1]
 
 ## 2. Checks after implementation
 
-`check_warnings.py --make` runs Vivado in batch on the newest routed checkpoint and writes the reports to `vivado/build/impl_reports/`, replacing the last build's. With the implemented design open in the GUI, `source {<repo>/vivado/scripts/make_reports.tcl}` does the same.
+`check_warnings.py --make` runs Vivado in batch on the newest checkpoint of the finished design (after the last optimization pass) and writes the reports to `vivado/build/impl_reports/`, replacing the last build's. With the implemented design open in the GUI, `source {<repo>/vivado/scripts/make_reports.tcl}` does the same.
 
-`check_warnings.py` then prints WNS and WHS, the worst setup and hold slack. Slack is the time to spare on a path, and it must not be negative. The script also flags any warning that is not on its known list. Check these by eye as well:
+`check_warnings.py` then prints WNS and WHS, the worst setup and hold slack. Slack is the time to spare on a path, and it must not be negative. The script also flags any warning that is not on its known list, and it fails if a report is missing. Check these by eye as well:
 
 - WNS and WHS are at least 0 ns on every clock.
 - The CDC report has no Critical item.
@@ -92,14 +92,4 @@ Vivado's linter finds width mismatches, mixed signed and unsigned arithmetic and
 python vivado/scripts/run_lint.py
 ```
 
-The full report is at the end of `vivado/build/lint.log`. The messages in this table are known and accepted. Anything else is new.
-
-| Rule      | Where                                                    | Why it is accepted                                       |
-| --------- | -------------------------------------------------------- | -------------------------------------------------------- |
-| ASSIGN-1  | `outbound_tx_generator.sv`, IP checksum folds            | the real ranges fit                                      |
-| ASSIGN-1  | `pre_trade_risk_gateway.sv`, token bucket sum            | real range 0 to 27, sized on purpose                     |
-| ASSIGN-1  | `alpha_engine_core.sv`, `s1_ema_delta_raw`               | the sum fits 34 signed bits                              |
-| ASSIGN-10 | `alpha_engine_core.sv`, `depth_rd_data` unread           | port for student engines                                 |
-| ASSIGN-6  | `commontrader_top.sv`, `reduce_miss_count`, `ts_wrapped` | status for a logic analyser and the future register file |
-| ASSIGN-6  | `commontrader_top.sv`, `rx_fifo_wr_ready`                | the RX MAC can't pause the PHY                           |
-| ASSIGN-6  | `portfolio_state.sv`, `trade_in[timestamp]`              | the portfolio doesn't use the timestamp                  |
+The full report is at the end of `vivado/build/lint.log`. The script compares it with the messages we accept and fails on a new one. That list is `KNOWN` in `run_lint.py`, with the reason for each. Fix a new message, or add it there with a reason.

@@ -11,7 +11,7 @@ Use `python3` where `python` is not found.
 ## Usage
 
 ```bash
-python verif/run_tb.py --sim verilator              # all 17 benches, about 2 min (9 the first time), estimate
+python verif/run_tb.py --sim verilator              # all 17 benches, about 2 min once built (6 to 9 when most rebuild)
 python verif/run_tb.py --sim verilator parser       # one bench
 python verif/run_tb.py                              # all 17 on xsim, about 10 min
 python verif/run_tb.py --list                       # bench names
@@ -35,7 +35,7 @@ PASSED: 1 of 1 benches, 199 checks, 20s wall
 Logs: verif/build/logs/verilator/
 ```
 
-A bench passes when its last line is `N checks, 0 failures` and its log has no `[SVA-FAIL]`. A bench with no summary line fails. `cover SVA 18/20` counts the cover points of the [assertion checkers](#assertions-sva). The bench has 20, and 18 of them happened at least once. A bench never fails on it, because one bench doesn't reach every situation. A run of the whole suite fails if a cover point happened in no bench at all.
+A bench passes when its last line is `N checks, 0 failures` and its log has no `[SVA-FAIL]`. A bench with no summary line or with 0 checks fails. `cover SVA 18/20` counts the cover points of the [assertion checkers](#assertions-sva). The bench has 20, and 18 of them happened at least once. A bench never fails on it, because one bench doesn't reach every situation. A run of the whole suite fails if a cover point happened in no bench at all.
 
 Logs are in `verif/build/logs/<simulator>/`. Everything generated goes to `verif/build/`, which is gitignored.
 
@@ -67,7 +67,7 @@ If it changes the chip's decision path, also run `python verif/tools/board_mirro
 |            | xsim (Vivado 2025.2)                                  | Verilator (5.054 or newer)              |
 | ---------- | ----------------------------------------------------- | --------------------------------------- |
 | Use it for | the reference run before a push, waveforms, `--synth` | everyday work                           |
-| Full run   | about 10 min (6 of them `board_mirror`)               | about 1 min                             |
+| Full run   | about 10 min (6 of them `board_mirror`)               | about 2 min once built                  |
 | Rebuilds   | everything, every run                                 | only what changed                       |
 | Runs       | on Windows directly                                   | in WSL. The script re-runs itself there |
 
@@ -87,7 +87,7 @@ sudo apt install git make autoconf g++ flex bison help2man perl python3 python3-
 git clone https://github.com/verilator/verilator ~/verilator-src
 cd ~/verilator-src && git checkout v5.054
 autoconf && ./configure --prefix=$HOME/verilator-5.054 && make -j2 && make install
-python3 -m venv ~/z3venv && ~/z3venv/bin/pip install dv-solve
+python3 -m venv ~/z3venv && ~/z3venv/bin/pip install dv-solve==0.7.0
 ```
 
 The script finds Verilator in `VERILATOR`, on `PATH` or in `~/verilator-*/bin`. It finds the solver in `VERILATOR_SOLVER`, on `PATH` or in `~/z3venv/bin`. `WSL_DISTRO` picks the distro.
@@ -193,7 +193,7 @@ default: state <= IDLE;
 
 ## Mutation testing
 
-A mutant is the RTL with one line broken on purpose. A good bench fails on it. `verif/mutants.txt` lists 191 mutants and the benches that should catch each. `verif/mutate.py` applies each mutant to a copy (never to `rtl/`) and runs those benches on Verilator.
+A mutant is the RTL with one line broken on purpose. A good bench fails on it. `verif/mutants.txt` lists the mutants and the benches that should catch each. `verif/mutate.py` first runs the benches it needs on the unmodified RTL, and stops if one fails, because a bench that always fails would catch every mutant. Then it applies each mutant to a copy (never to `rtl/`) and runs its benches on Verilator.
 
 ```bash
 python verif/mutate.py                          # all of them
@@ -209,9 +209,9 @@ This table lists the results a mutant can get.
 | `SURVIVED (line ran)`       | the line ran but no check noticed, which is a checking gap        |
 | `SURVIVED (line never ran)` | no bench reached the line, which is a stimulus gap                |
 | `EQUIVALENT`                | survived, with a reason in the list why it can't change behaviour |
-| `BROKEN`, `STALE`           | didn't build, or its `find` text no longer matches                |
+| `BROKEN`, `STALE`           | didn't build in time, or its `find` text no longer matches        |
 
-The score is caught / (mutants − broken − equivalent). Today 188 are caught and 3 are equivalent, so the score is 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it.
+The score is caught / (mutants − broken − equivalent). In the last full run (nightly of 2026-12-22, commit `bad2a07`) 200 of 203 mutants were caught and 3 are equivalent, so the score was 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it.
 
 ## Assertions (SVA)
 
@@ -315,31 +315,31 @@ run_all_bench                                        ;# every bench, pass/fail t
 
 This table lists what proves each requirement of the design report. FS numbers are functional requirements and NF numbers are non-functional. "SW" rows are outside `verif/`, and their status comes from [`TODO.md`](../TODO.md).
 
-| ID    | Requirement                            | Proved by                                                                                                                                           |
-| ----- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| FS-1  | cut-through decoding, no frame buffer  | `integration` T11: the book update follows the last message byte, before the FCS. The parser has no frame buffer                                    |
-| FS-2  | fields to the book within 1 cycle      | `parser` P-i to P-l (per message type). Restated as 2 cycles for an Add (`rtl/README.md`)                                                           |
-| FS-3  | 1 Gb/s line rate, no buffering delay   | `rx_mac` T9 and `integration_crv` phase B, frames at the minimum gap. The RX path has no back-pressure                                              |
-| FS-4  | data integrity error on the last cycle | `rx_mac` T2, T5, T6. `integration` T9 to T9d. `integration_crv` B1 to B4                                                                            |
-| FS-5  | timestamps of 5 ns or better           | core clock tick 4.44 ns. `integration` T5, `lat_tracker`                                                                                            |
-| FS-6  | 5 assets, zero-wait access             | `order_book` T8 and T9, `order_book_crv`                                                                                                            |
-| FS-7  | two strategies, 4 cycles               | `alpha_engine` A and B (EMA and pairs), A6 to A8, `alpha_engine_crv`. SVA `alpha_engine_core`                                                       |
-| FS-8  | sandbox interface                      | the `alpha_engine_core` port list is fixed. Checking a user's engine against it is not built (TODO "Compile API is synthesis-only")                 |
-| FS-9  | reconfigure the sandbox live           | not built (TODO "Compile API is synthesis-only")                                                                                                    |
-| FS-10 | host control, execution freeze         | kill switch: `integration` T10, `risk_gateway` T7, `integration_crv` D1 and D2. Host control not built (TODO "PCIe register file and OUCH ingress") |
-| FS-11 | risk limits and bad-data suppression   | `risk_gateway` T1 to T11, `risk_gateway_crv`, `integration` T9, `integration_crv` S10 and B1 to B4                                                  |
-| FS-12 | latency in every order                 | `integration` T5 and T11, `lat_tracker` in `replay`, `integration_crv`, `board_mirror`                                                              |
-| FS-13 | order in a standard protocol           | `tx_gen`, `integration` T3 and T4, `board_mirror` (the SW's decoder)                                                                                |
-| FS-14 | market event simulator                 | SW                                                                                                                                                  |
-| FS-15 | database logging                       | SW, partly built (TODO "Database tables not populated")                                                                                             |
-| FS-16 | HDL code submission                    | SW, synthesis only (TODO "Compile API is synthesis-only")                                                                                           |
-| FS-17 | C/C++ through HLS                      | not built                                                                                                                                           |
-| FS-18 | live order book and PnL in the UI      | SW, ladder and blotter not built (TODO "UI: depth ladder and order blotter")                                                                        |
-| FS-19 | latency histogram in the UI            | not built (TODO "Latency trailer is ignored")                                                                                                       |
-| FS-20 | browser code editor                    | SW                                                                                                                                                  |
-| FS-21 | HLS in the editor                      | not built                                                                                                                                           |
-| FS-22 | OUCH ingress over PCIe                 | not built (TODO "PCIe register file and OUCH ingress")                                                                                              |
-| FS-23 | portfolio state for the engine         | `portfolio_state` T1 to T12, `alpha_engine` D1, `integration_crv` S0 to S9                                                                          |
-| NF-2  | free Vivado edition                    | every build. No paid IP                                                                                                                             |
-| NF-3  | under 80 % of the device               | utilization report, last build 7.8 % (`vivado/README.md`)                                                                                           |
-| NF-4  | timing closed                          | `vivado/scripts/check_warnings.py` (WNS and WHS)                                                                                                    |
+| ID    | Requirement                            | Proved by                                                                                                                                                                       |
+| ----- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| FS-1  | cut-through decoding, no frame buffer  | `integration` T11: the book update follows the last message byte, before the FCS. The parser has no frame buffer                                                                |
+| FS-2  | fields to the book within 1 cycle      | `parser` P-i to P-l (per message type). Restated as 2 cycles for an Add (`rtl/README.md`)                                                                                       |
+| FS-3  | 1 Gb/s line rate, no buffering delay   | `rx_mac` T9 and `integration_crv` phase B, frames at the minimum gap. The RX path has no back-pressure                                                                          |
+| FS-4  | data integrity error on the last cycle | `rx_mac` T2, T5, T6. `integration` T9 to T9d. `integration_crv` B1 to B4                                                                                                        |
+| FS-5  | timestamps of 5 ns or better           | core clock tick 4.44 ns. `integration` T5, `lat_tracker`                                                                                                                        |
+| FS-6  | 5 assets, zero-wait access             | `order_book` T8 and T9, `order_book_crv`                                                                                                                                        |
+| FS-7  | two strategies, 4 cycles               | `alpha_engine` A and B (EMA and pairs), A6 to A8, `alpha_engine_crv`. SVA `alpha_engine_core`                                                                                   |
+| FS-8  | sandbox interface                      | the `alpha_engine_core` port list is fixed. Checking a user's engine against it is not built (TODO "Compile API is synthesis-only")                                             |
+| FS-9  | reconfigure the sandbox live           | not built (TODO "Compile API is synthesis-only")                                                                                                                                |
+| FS-10 | host control, execution freeze         | kill switch: `integration` T10 and T15 (after a link drop), `risk_gateway` T7, `integration_crv` D1 and D2. Host control not built (TODO "PCIe register file and OUCH ingress") |
+| FS-11 | risk limits and bad-data suppression   | `risk_gateway` T1 to T11, `risk_gateway_crv`, `integration` T9, `integration_crv` S10 and B1 to B4                                                                              |
+| FS-12 | latency in every order                 | `integration` T5 and T11, `lat_tracker` in `replay`, `integration_crv`, `board_mirror`                                                                                          |
+| FS-13 | order in a standard protocol           | `tx_gen`, `integration` T3 and T4, `board_mirror` (the SW's decoder)                                                                                                            |
+| FS-14 | market event simulator                 | SW                                                                                                                                                                              |
+| FS-15 | database logging                       | SW, partly built (TODO "Database tables not populated")                                                                                                                         |
+| FS-16 | HDL code submission                    | SW, synthesis only (TODO "Compile API is synthesis-only")                                                                                                                       |
+| FS-17 | C/C++ through HLS                      | not built                                                                                                                                                                       |
+| FS-18 | live order book and PnL in the UI      | SW, ladder and blotter not built (TODO "UI: depth ladder and order blotter")                                                                                                    |
+| FS-19 | latency histogram in the UI            | not built (TODO "Latency trailer is ignored")                                                                                                                                   |
+| FS-20 | browser code editor                    | SW                                                                                                                                                                              |
+| FS-21 | HLS in the editor                      | not built                                                                                                                                                                       |
+| FS-22 | OUCH ingress over PCIe                 | not built (TODO "PCIe register file and OUCH ingress")                                                                                                                          |
+| FS-23 | portfolio state for the engine         | `portfolio_state` T1 to T12, `alpha_engine` D1, `integration_crv` S0 to S9                                                                                                      |
+| NF-2  | free Vivado edition                    | every build. No paid IP                                                                                                                                                         |
+| NF-3  | under 80 % of the device               | utilization report, last build 7.8 % (`vivado/README.md`)                                                                                                                       |
+| NF-4  | timing closed                          | `vivado/scripts/check_warnings.py` (WNS and WHS)                                                                                                                                |

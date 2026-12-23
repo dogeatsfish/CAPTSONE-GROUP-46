@@ -21,9 +21,11 @@
 //   T13  16-bit counters stop at 65535, timestamp wrap, bad-frame LED falls. Runs before T10
 //   T10  kill switch (FS-10) suppresses the outbound path
 //   T14  reset key pressed mid-run clears every counter and flag, then a good frame is counted good
+//   T15  a link drop after the chip was in use (T15b a packet, T15d the kill key) keeps trading
+//        off until the reset key (T15c). A drop before that (T15a) does not
 //
-// It runs about 0.14 ms of simulated time, or about 26 ms with SYNTH=1, where the real reset
-// and kill timers apply. A watchdog stops it at 200 ms.
+// It runs about 0.35 ms of simulated time. With SYNTH=1 the real reset and kill timers apply
+// and it takes far longer (not measured). A watchdog stops it at 200 ms.
 // See TODO.md, "Latency measurement on the board" and "Speed up the chip".
 //==============================================================================
 
@@ -53,7 +55,13 @@ module commontrader_top_tb
     rgmii_rx_clk = 1'b0;
   end
 
-  always #4 rgmii_rx_clk = ~rgmii_rx_clk;  // 125 MHz RGMII
+  bit rx_clock_on = 1'b1;  // cleared by T15 to drop the link
+
+  always #4 begin  // 125 MHz RGMII
+    if (rx_clock_on) begin
+      rgmii_rx_clk = ~rgmii_rx_clk;
+    end
+  end
 
   // DUT pins
   logic [3:0] rgmii_rxd;
@@ -79,10 +87,16 @@ module commontrader_top_tb
   localparam logic [47:0] TB_DST_MAC = 48'h02_C0_FF_EE_00_01;
 
   // Kill key debounce time. With the real primitives the top level uses 5 ms.
+  // RESET_HOLD_NS is a reset key press over its debounce. LINK_TIMEOUT_NS bounds a wait
+  // for the resets after a key press or a link drop.
 `ifdef SYNTHESIS
   localparam int KILL_DEBOUNCE_NS = 5_000_000;
+  localparam int RESET_HOLD_NS    = 10_000_000;
+  localparam int LINK_TIMEOUT_NS  = 40_000_000;
 `else
   localparam int KILL_DEBOUNCE_NS = 5_000;
+  localparam int RESET_HOLD_NS    = 10_000;
+  localparam int LINK_TIMEOUT_NS  = 100_000;
 `endif
 
   commontrader_top #(
@@ -782,6 +796,64 @@ module commontrader_top_tb
     end
   end
 
+  // Waits for the PHY reset pin and both domain resets to be released, then a few core clocks.
+  // The waits sample sys_clk_p, which runs while the RX clock is stopped.
+  task automatic wait_link_up(input string label);
+    bit up;
+    up = 1'b0;
+    for (int i = 0; i < LINK_TIMEOUT_NS / 5; i++) begin
+      @(posedge sys_clk_p);
+      if (eth_phy_rst_n && dut.core_rst_n && dut.phy_rst_n) begin
+        up = 1'b1;
+        break;
+      end
+    end
+    check_int({label, ": resets released"}, int'(up), 1);
+    repeat (10) @(posedge dut.core_clk);
+  endtask
+
+  // Stops the RX clock until the core is in reset, then brings the link back
+  task automatic drop_link();
+    bit down;
+    down = 1'b0;
+    @(negedge rgmii_rx_clk);
+    rx_clock_on = 1'b0;
+    for (int i = 0; i < LINK_TIMEOUT_NS / 5; i++) begin
+      @(posedge sys_clk_p);
+      if (!dut.core_rst_n) begin
+        down = 1'b1;
+        break;
+      end
+    end
+    check_int("T15 link drop: core reset asserted", int'(down), 1);
+    #2_000;
+    rx_clock_on = 1'b1;
+    wait_link_up("T15 link drop");
+  endtask
+
+  // Holds the reset key over its debounce and waits for the chip to come back up
+  task automatic press_reset();
+    @(negedge dut.core_clk);
+    sys_rst_n = 1'b0;
+    #(RESET_HOLD_NS);
+    check_int("T15 reset key: PHY reset pin low", int'(eth_phy_rst_n), 0);
+    sys_rst_n = 1'b1;
+    wait_link_up("T15 reset key");
+  endtask
+
+  // One packet with two bids on asset 4. After a core reset the first primes the average and the
+  // second moves the mid by 300, over THRESHOLD, so the engine sells at the second bid.
+  logic [63:0] move_ref = 64'd1000;  // next unused order reference
+
+  task automatic move_market(input logic [31:0] first_bid);
+    build_encap(16'd2);
+    itch_add(16'd4, move_ref,         "B", 32'd100, "TSLA    ", first_bid);
+    itch_add(16'd4, move_ref + 64'd1, "B", 32'd100, "TSLA    ", first_bid + 32'd600);
+    move_ref = move_ref + 64'd2;
+    finalize_packet();
+    send_frame();
+  endtask
+
   // Test sequence
   bit          got;             // the last wait_tx_frame saw a frame
   int          frames_before;
@@ -1190,8 +1262,8 @@ module commontrader_top_tb
     hw_kill_switch_n = 1'b1;  // release the kill key first, or the kill latches again
     @(negedge dut.core_clk);
     sys_rst_n = 1'b0;
-    #10_000;  // held 10 us, over the 5 us debounce
-    check_int("T14 PHY reset pin low",   int'(eth_phy_rst_n),     0);
+    #(RESET_HOLD_NS);
+    check_int("T14 PHY reset pin low",  int'(eth_phy_rst_n),     0);
     check_int("T14 core reset asserted", int'(dut.core_rst_n),    0);
     sys_rst_n = 1'b1;
     wait (eth_phy_rst_n);
@@ -1215,6 +1287,54 @@ module commontrader_top_tb
     repeat (1500) @(posedge rgmii_rx_clk);
     check_int("T14 good frame after the reset: frame_good", frame_good_count - good_before, 1);
     check_int("T14 good frame after the reset: no frame_bad", frame_bad_count - bad_before, 0);
+
+    // T15. A link drop after the chip was in use keeps trading off until the reset key.
+    // The order book keeps its levels over a reset, so each move_market needs bids above all
+    // earlier ones, or its bids do not move the top of the book.
+    $display("\n[T15] Trading stays off after a link drop");
+
+    // T15a. A drop before any packet does not stop trading
+    press_reset();
+    drop_link();
+    check_int("T15a LED2 off after a drop before any packet", int'(led_kill_n), 1);
+    move_market(32'd5000);
+    wait_tx_frame(2000, got);
+    check_int("T15a order frame left", int'(got), 1);
+
+    // T15b. The chip is now in use, so the next drop stops trading
+    drop_link();
+    check_int("T15b LED2 lit after a drop in use", int'(led_kill_n), 0);
+    frames_before = tx_frame_count;
+    order_before  = order_count;
+    move_market(32'd5800);
+    repeat (1500) @(posedge rgmii_rx_clk);
+    check_int("T15b alpha engine produced an order", (order_count > order_before) ? 1 : 0, 1);
+    check_int("T15b no order frame left", tx_frame_count - frames_before, 0);
+
+    // T15c. The reset key lets trading start again
+    press_reset();
+    check_int("T15c LED2 off after the reset key", int'(led_kill_n), 1);
+    move_market(32'd6600);
+    wait_tx_frame(2000, got);
+    check_int("T15c order frame left", int'(got), 1);
+    check_int("T15c first UserRefNum", int'(captured32(OUCH_OFF+1)), 1);
+
+    // T15d. The kill key alone also counts as use. The drop clears the gateway's kill latch,
+    // so only the hold can stop the order.
+    press_reset();
+    hw_kill_switch_n = 1'b0;
+    #(2 * KILL_DEBOUNCE_NS);
+    hw_kill_switch_n = 1'b1;
+    #(2 * KILL_DEBOUNCE_NS);
+    check_int("T15d LED2 off after the kill key is released", int'(led_kill_n), 1);
+    drop_link();
+    check_int("T15d LED2 lit after a drop", int'(led_kill_n), 0);
+    frames_before = tx_frame_count;
+    order_before  = order_count;
+    move_market(32'd7400);
+    repeat (1500) @(posedge rgmii_rx_clk);
+    check_int("T15d alpha engine produced an order", (order_count > order_before) ? 1 : 0, 1);
+    check_int("T15d no order frame left", tx_frame_count - frames_before, 0);
 
     $display("\n==============================================================");
     $display("  commontrader_top_tb : %0d checks, %0d failures", checks, errors);

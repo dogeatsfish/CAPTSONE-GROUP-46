@@ -2,7 +2,7 @@
 # Create one Vivado simulation fileset per bench, matching verif/tools/benches.txt.
 #
 #   Vivado's Project Manager runs ONE "top module" per simulation set --
-#   that's why sim_1 (with all 12 testbenches dumped into it) only ever
+#   that's why sim_1 (with every testbench dumped into it) only ever
 #   elaborates whichever one its top happens to point at. This script gives
 #   every bench its own set (sim_<bench>), each with just its own verif/tb/ files
 #   and its own top, so you switch between them with the dropdown at the

@@ -119,16 +119,18 @@ Keys read low when pressed. LED1 to LED4 on the carrier board are active-low. Th
 | Pin | Name           | Does                                                                                                                                      |
 | --- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | F15 | RESET key      | full restart of the PHY, MMCM and both clock domains (5 ms debounce)                                                                      |
-| L19 | KEY1, kill     | stops all trading (5 ms debounce). The kill is latched and stays on until reset                                                           |
+| L19 | KEY1, kill     | stops all trading (5 ms debounce). The kill is latched until the RESET key                                                                |
 | L13 | LED1           | 1 Hz heartbeat. The core clock is running and out of reset, which needs a gigabit link                                                    |
-| M13 | LED2           | lit while KEY1 is held                                                                                                                    |
+| M13 | LED2           | lit while KEY1 is held, and after a link drop that stopped trading. Then it stays lit until the RESET key                                 |
 | K14 | LED3           | 100 ms flash per order dropped because the gateway's order queue was full                                                                 |
 | K13 | LED4           | latches on if the TX FIFO ever overflows (should never happen). Cleared by reset                                                          |
 | W5  | core board LED | 100 ms flash per received frame with a bad CRC or PHY error. Counted in `rx_bad_frame_count`, whether or not the parser accepts the frame |
 
 ### Reset and the link watchdog
 
-Everything is timed from the 200 MHz board clock (`clk_rst_gen.sv`). If the RX clock stops (cable pulled) or the MMCM loses lock, both domains go back into reset together and the sequence restarts from step 3. A replugged cable recovers on its own, without the RESET key.
+Everything is timed from the 200 MHz board clock (`clk_rst_gen.sv`). If the RX clock stops (cable pulled) or the MMCM loses lock, both domains go back into reset together and the sequence restarts from step 3. The clocks and the link recover on their own.
+
+Trading does not. If the chip had accepted a packet or the kill was on before the drop, no order leaves until you press RESET, and LED2 stays lit. The restart clears the kill, the position and the order numbers, and the order book has missed messages, so trading on would be wrong. A drop before the first packet changes nothing, because the RX clock may stop while the link comes up. The PHY's datasheet does not say what that clock does without a link.
 
 ![Reset sequence from the RESET key to released clock domains, with the restart loop](diagrams/reset_sequence.svg)
 
@@ -154,8 +156,8 @@ Each ITCH message in the packet changes the book as this table lists.
 
 - The asset is the low byte of Stock Locate, 0 to 4. A message for 5 and up is dropped. Assets map to AAPL, MSFT, AMZN, GOOG, TSLA for outgoing orders.
 - The price is a uint32 with 4 implied decimals (`$12.34` is 123400). The maximum is $429,496. Shares is a uint32.
-- Order references index a 1024-entry table by their low 10 bits, with no collision check. This is fine for the current feed (2 live orders or fewer).
-- The feed is trusted. The parser does not check a message's length against its type. A shorter message still sends its update, with the missing fields 0, and a length of 0 misreads the rest of that packet. An Add of 0 shares leaves an empty level inside the book, and later inserts land out of order. The feed is our own software, so this is accepted.
+- Order references index a 1024-entry table by their low 10 bits, with no collision check. A live order is one that was added and not yet cancelled or filled in full. The main data file never has more than 2, and `flood_book.bin` has 5,000 but no cancels, so no lookup goes wrong today (TODO "Bigger order book and engine").
+- The feed is trusted. The parser does not check a message's length against its type. A shorter message still sends its update, with the missing fields 0, and a length of 0 misreads the rest of that packet. A packet with a message count of 0 is still read as if it held one message. An Add of 0 shares leaves an empty level inside the book, and later inserts land out of order. The feed is our own software, so this is accepted.
 
 ### Output
 

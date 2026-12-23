@@ -141,18 +141,27 @@ proc run_all_bench {{plusargs {}}} {
     }
     set log [file join $projdir "$proj.sim" $ss behav xsim simulate.log]
     set c "?" ; set f "?"
+    set sva_fails 0
     if {[file exists $log]} {
       set fh [open $log r] ; set txt [read $fh] ; close $fh
       foreach line [split $txt \n] {
         if {[regexp {([0-9]+) checks, ([0-9]+) failures} $line -> cc ff]} { set c $cc ; set f $ff }
+        # Same rule as parse_log in verif/run_tb.py: an assertion line is a failure
+        if {[string first {[SVA-FAIL]} $line] >= 0 || [string first {Assertion failed} $line] >= 0} {
+          incr sva_fails
+        }
       }
     }
     catch {close_sim -quiet}
     if {$c eq "?"} {
       lappend rows [list $b ? ? "NO SUMMARY"] ; lappend failed $b
     } else {
+      incr f $sva_fails
+      set status [expr {$f == 0 ? "PASS" : "FAIL"}]
+      # A bench that checked nothing has not passed
+      if {$f == 0 && $c == 0} { set f 1 ; set status "NO CHECKS" }
       incr tot_checks $c ; incr tot_fails $f
-      lappend rows [list $b $c $f [expr {$f == 0 ? "PASS" : "FAIL"}]]
+      lappend rows [list $b $c $f $status]
       if {$f != 0} { lappend failed $b }
     }
   }

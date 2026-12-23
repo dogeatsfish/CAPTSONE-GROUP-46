@@ -283,6 +283,8 @@ module commontrader_board_mirror_tb
         if (lat_msg != "") begin
           errs.push_back(lat_msg);
         end
+      end else begin
+        lat.skip();
       end
       if (errs.size() != 0) begin
         errors++;

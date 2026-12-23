@@ -299,6 +299,30 @@ find: core_rst_q    <= 1'b1;
 replace: core_rst_q    <= 1'b0;
 caught by: P one release each for core_rst_n and phy_rst_n, P outputs held in reset at start
 
+# a drop while in use does not set the trading hold
+name: hold_never_set
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: trading_hold_q <= 1'b1;
+replace: trading_hold_q <= 1'b0;
+caught by: T7 trading_hold set while the clock is stopped
+
+# every drop sets the trading hold, in use or not
+name: hold_any_drop
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: if (core_used_sync) begin
+replace: if (1'b1) begin
+caught by: T3 and T4 no trading_hold after a drop with the core unused
+
+# the reset key leaves the trading hold set
+name: hold_no_clear
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: trading_hold_q <= 1'b0;
+replace: trading_hold_q <= trading_hold_q;
+caught by: T9 trading_hold cleared by the reset key
+
 # ---------------------------------------------------------------- alpha_engine_core
 # order quantity taken from the wrong side
 name: a_alpha
@@ -749,6 +773,22 @@ file: rtl/top/commontrader_top.sv
 find: heartbeat_q       <= ~heartbeat_q;
 replace: heartbeat_q       <= heartbeat_q;
 caught by: integration T12 heartbeat LED flips at the half period
+
+# top, the gateway ignores the trading hold
+name: hold_not_wired
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: assign stop_trading = kill_debounced_q | trading_hold_sync;
+replace: assign stop_trading = kill_debounced_q;
+caught by: integration T15b LED2 lit after a drop in use, T15b no order frame left
+
+# top, the kill switch does not count as use
+name: used_no_kill
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: end else if (frame_open || kill_debounced_q) begin
+replace: end else if (frame_open) begin
+caught by: integration T15d LED2 lit after a drop, T15d no order frame left
 
 # ---------------------------------------------------------------- output coverage
 # top, the portfolio books a trade the TX generator has not accepted yet
