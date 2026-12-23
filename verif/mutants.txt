@@ -1,0 +1,1981 @@
+# Mutant list for verif/mutate.py (see verif/README.md, Mutation testing).
+#
+# One block per mutant, blocks separated by a blank line.
+#   name:      unique label
+#   bench:     benches to run, space separated (CAUGHT if any fails)
+#   file:      RTL file, relative to the repo root
+#   find:      exact text, must occur exactly once in the file (CRLF is read as LF)
+#   replace:   its replacement. \n is a new line. find and replace may repeat as pairs
+#   caught by: the check expected to fail (documentation only)
+# The mutant is applied to a copy under verif/build/mutants/<name>/, never to rtl/.
+#   equivalent: reason, the edit cannot change any behaviour (optional, a survivor then counts as EQUIVALENT)
+# Names: t_ = proven by hand earlier, a_/p_/ps_/c_ = recreated from the old name list,
+# g_ = first written as a gap probe, now caught. A new check comes with a mutant here.
+
+# ---------------------------------------------------------------- parser
+# csum_len_lo one byte late
+name: t_len_late
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: pkt_idx == 16'(UDP_LEN_LO - 1)
+replace: pkt_idx == 16'(UDP_LEN_LO)
+caught by: SVA cut_through_parser.a_csum_len_lo, P1 r_valid (good checksum)
+
+# csum_on one byte late
+name: t_on_late
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: (pkt_idx >= 16'(CSUM_START - 1))
+replace: (pkt_idx >= 16'(CSUM_START))
+caught by: SVA cut_through_parser.a_csum_on, P1 r_valid (good checksum)
+
+# csum_on three bytes early, takes in the IP header checksum (non-zero in P1)
+name: t_on_early
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: (pkt_idx >= 16'(CSUM_START - 1))
+replace: (pkt_idx >= 16'(CSUM_START - 3))
+caught by: SVA cut_through_parser.a_csum_on, P1 r_valid (good checksum)
+
+# UDP length no longer counted twice
+name: t_nodbl
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: assign csum_add  = csum_len_lo ?
+replace: assign csum_add  = 1'b0 ?
+caught by: P1 r_valid (good checksum)
+
+name: t_start20
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: localparam int CSUM_START = 12;
+replace: localparam int CSUM_START = 20;
+caught by: SVA cut_through_parser.a_csum_on, P1 r_valid (good checksum)
+
+# checksum seed (zero byte and protocol) dropped
+name: p_init
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: 32'h0000_0011
+replace: 32'h0000_0000
+caught by: P1 r_valid (good checksum)
+
+# odd last byte padded on the wrong side
+name: p_nopad
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: : {s_axis_tdata, 8'h00};
+replace: : {8'h00, s_axis_tdata};
+caught by: P4 r_valid restored (odd length datagram), P-o one frame_good
+
+# fold to 1FFFE no longer accepted
+name: p_no1fffe
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: || (csum_fold == CSUM_FOLD_MAX);
+replace: ;
+caught by: none, unreachable
+equivalent: a fold of 1FFFE needs csum_acc upper half 0xFFFF, a frame of 1500 bytes sums to under 2^26
+
+# RX MAC error bit ignored by the verdict
+name: p_perr
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: (tlast_bad || !csum_ok)
+replace: (!csum_ok)
+caught by: P-n tuser: one frame_bad
+
+# verdict taken at byte 23, before the port low byte is in filter_ok
+name: a_par_early
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: FILTER_VERDICT_IDX = 16'd24;
+replace: FILTER_VERDICT_IDX = 16'd23;
+caught by: P-b no update (reply datagram), P-m frame_open 1 edge after byte 24
+
+# Executed and Cancel reduce by the wrong one of the two share counts
+name: t_xe_min_swap
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: shares_greater_q ? pending_shares : ref_rdata_q.shares,
+replace: shares_greater_q ? ref_rdata_q.shares : pending_shares,
+caught by: P1.exec quantity, P-i X update, P-j over-Cancel
+
+# reset value of the ingest FSM: first packet after reset is swallowed
+name: t_rst_state
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: if (!core_rst_n) begin\n      state           <= IDLE;
+replace: if (!core_rst_n) begin\n      state           <= DRAIN;
+caught by: P1 update count
+
+# ---------------------------------------------------------------- timestamp_counter
+# the counter steps by 2, every latency doubles
+name: t_ts_step
+bench: replay integration_crv
+file: rtl/common/timestamp_counter.sv
+find: timestamp_now + 1'b1;
+replace: timestamp_now + 2'd2;
+caught by: per-order latency bound (lat_tracker, OUCH frame latency)
+
+# wrapped flag resets to 1
+name: t_ts_rst_wrapped
+bench: integration
+file: rtl/common/timestamp_counter.sv
+find: wrapped       <= 1'b0;
+replace: wrapped       <= 1'b1;
+caught by: T1 timestamp has not wrapped
+
+# ---------------------------------------------------------------- ct_pkg
+name: t_pkg_cash
+bench: portfolio_state
+file: rtl/common/ct_pkg.sv
+find: INITIAL_CASH = 64'd10_000_000;
+replace: INITIAL_CASH = 64'd9_999_999;
+caught by: Initial Cash is 10M
+
+# the miss counter saturates at 3
+name: t_pkg_misscnt
+bench: order_book
+file: rtl/common/ct_pkg.sv
+find: MISS_COUNT_W    = 16;
+replace: MISS_COUNT_W    = 2;
+caught by: miss counted (empty side)
+
+# ---------------------------------------------------------------- crc
+name: t_crc_bit
+bench: tx_mac rx_mac
+file: rtl/rx_mac/crc.sv
+find: crcIn[7] ^ crcIn[17] ^ data[7];
+replace: crcIn[7] ^ crcIn[17];
+caught by: rx_mac F1 tuser on tlast beat, tx_mac FCS byte0 to byte3
+
+# ---------------------------------------------------------------- rx_mac_core
+name: t_rx_residue
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: 32'hDEBB20E3
+replace: 32'hDEBB20E2
+caught by: F1 tuser on tlast beat
+
+# RXER no longer marks a frame bad
+name: t_rx_phyerr
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: in_frame && (sdr_data_valid ^ sdr_error)
+replace: 1'b0
+caught by: rx_mac F7 tuser on tlast beat of the RXER frames
+
+# reset state streams, tvalid high in reset
+name: t_rx_rst
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: if (rgmii_rst_n == 0) begin\n      state          <= IDLE;
+replace: if (rgmii_rst_n == 0) begin\n      state          <= STREAM_PAYLOAD;
+caught by: T-f tvalid low in reset, SVA rx_mac_core.a_tvalid_stream
+
+# EtherType filter never drops
+name: t_rx_ethfilter
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: end else if (ethertype_drop_q) begin
+replace: end else if (1'b0) begin
+caught by: rx_mac T-d ARP 0x0806 no tvalid
+
+# ---------------------------------------------------------------- tx_mac_core
+name: t_txmac_pad
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: MIN_FRAME    = 60;
+replace: MIN_FRAME    = 59;
+caught by: T3 frame length
+
+name: t_txmac_fcs
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: 2'd0:    fcs_byte = fcs[7:0];
+replace: 2'd0:    fcs_byte = fcs[31:24];
+caught by: FCS byte0
+
+# reset state starts a phantom frame
+name: t_txmac_rst
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: if (!rst_n) begin\n      state            <= IDLE;
+replace: if (!rst_n) begin\n      state            <= PREAMBLE;
+caught by: idle: tx_en low, T1 frame length
+
+name: t_txmac_nibble
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: nibble_rise_q <= gmii_txd[3:0];
+replace: nibble_rise_q <= gmii_txd[7:4];
+caught by: T6 DDR bytes match GMII bytes
+
+# tx_er on an underrun
+name: g_txmac_er
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: gmii_tx_er <= 1'b1;
+replace: gmii_tx_er <= 1'b0;
+caught by: tx_mac T7 tx_er on exactly 3 bytes and on the 3 gap bytes
+
+# ---------------------------------------------------------------- cdc_fifo, axis_cdc_fifo
+# wrapper write guard removed, only the internal signals show it
+name: a_cdc_wr
+bench: cdc_fifo
+file: rtl/common/axis_cdc_fifo.sv
+find: (s_axis_tvalid & ~full)
+replace: (s_axis_tvalid)
+caught by: write while full not passed on, SVA cdc_fifo.a_no_wr_full
+
+name: a_cdc_rd
+bench: cdc_fifo
+file: rtl/common/axis_cdc_fifo.sv
+find: (m_axis_tready & ~empty)
+replace: (m_axis_tready)
+caught by: read while empty not passed on, SVA cdc_fifo.a_no_rd_empty
+
+name: t_cdc_full
+bench: cdc_fifo
+file: rtl/common/cdc_fifo.sv
+find: {~wq2_rgray[ADDR_W:ADDR_W-1], wq2_rgray[ADDR_W-2:0]}
+replace: {wq2_rgray[ADDR_W:ADDR_W-1], wq2_rgray[ADDR_W-2:0]}
+caught by: rx fifo accepts writes
+
+name: t_cdc_tlast
+bench: cdc_fifo
+file: rtl/common/axis_cdc_fifo.sv
+find: {s_axis_tlast, s_axis_tdata};
+replace: {1'b0, s_axis_tdata};
+caught by: slow->fast tlast position
+
+# write Gray pointer resets to a value that is not Gray of the binary pointer
+name: t_cdc_rst_gray
+bench: cdc_fifo
+file: rtl/common/cdc_fifo.sv
+find: wbin  <= '0;\n      wgray <= '0;
+replace: wbin  <= '0;\n      wgray <= '1;
+caught by: SVA cdc_fifo.a_wgray_1bit, slow->fast data in order
+
+# ---------------------------------------------------------------- clk_rst_gen
+# lock input ignored
+name: a_clk
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: lock_sync    <= lock_meta;
+replace: lock_sync    <= 1'b1;
+caught by: P core_rst_n released after lock, T4 core_rst_n asserted on lock loss
+
+# PHY domain released without waiting for core_up
+name: c_up
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: phy_rst_req_n <= core_rst_req_n & core_up_sync;
+replace: phy_rst_req_n <= core_rst_req_n;
+caught by: ALL phy_rst_n request only released after core_rst_n and core_ready (bench counter, the SVA samples phy_rst_n and sees nothing)
+
+# core_up copy ignores the synchronised core reset (core_ready is already low by then)
+name: c_up_int
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: core_up_q     <= core_rst_sync && core_ready;
+replace: core_up_q     <= core_ready;
+caught by: none, core_ready is already low
+equivalent: the core clock runs for a few cycles before the reset request is released, so core_ready is 0 by then
+
+# PHY domain released without waiting for core_ready
+name: up_no_ready
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: core_up_q     <= core_rst_sync && core_ready;
+replace: core_up_q     <= core_rst_sync;
+caught by: P phy_rst_n released after core_ready, SVA clk_rst_gen.a_phy_after_core
+
+# a reset leaves the book as it was
+name: ob_rst_keeps_book
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: book_write_en_q <= '1;
+replace: book_write_en_q <= '0;
+caught by: T21 reset empties the book, T22
+
+# the reset writes the old side copy to the book
+name: ob_rst_keeps_copy
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: side_copy       <= '{default: '0};
+replace: side_copy       <= side_copy;
+caught by: T22 iterations with anything left after a one cycle reset
+
+# a reset leaves the top of book outputs
+name: ob_rst_keeps_tob
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: tob             <= '{default: '0};
+replace: tob             <= tob;
+caught by: T21 reset empties the book, T22
+
+# the order table clear stops halfway
+name: pr_clear_half
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: if (clear_addr_q == '1) begin
+replace: if (clear_addr_q == REF_ADDR_W'(NUM_LIVE_ORDERS / 2)) begin
+caught by: first reset used_table_entries and clear time, P-r
+
+# the order table clear writes nothing
+name: pr_clear_no_write
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: ref_we       <= 1'b1;\n          ref_waddr    <= clear_addr_q;
+replace: ref_we       <= 1'b0;\n          ref_waddr    <= clear_addr_q;
+caught by: P-r a reset clears the order table
+
+# frames are let in before the order table is clear
+name: top_ready_tied
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: .core_ready       (table_ready),
+replace: .core_ready       (1'b1),
+caught by: SVA cut_through_parser.a_clear_quiet
+
+name: t_clk_debounce
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: debounce_timer == DEBOUNCE_W'(DEBOUNCE_CYCLES)
+replace: debounce_timer == DEBOUNCE_W'(DEBOUNCE_CYCLES / 2)
+caught by: P debounce released after 5 ms, T2b no PHY reset from a 4 ms press
+
+# reset value: core_rst_n not held in reset by the async request
+name: t_clk_rst_core
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: core_rst_q    <= 1'b1;
+replace: core_rst_q    <= 1'b0;
+caught by: P one release each for core_rst_n and phy_rst_n, P outputs held in reset at start
+
+# a drop while in use does not set the trading hold
+name: hold_never_set
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: end else if (seq == S_RUN && link_lost && core_used_sync) begin\n      trading_hold_q <= 1'b1;
+replace: end else if (seq == S_RUN && link_lost && core_used_sync) begin\n      trading_hold_q <= 1'b0;
+caught by: T7 trading_hold set while the clock is stopped
+
+# every drop sets the trading hold, in use or not
+name: hold_any_drop
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: if (seq == S_RUN && link_lost && core_used_sync) begin
+replace: if (seq == S_RUN && link_lost) begin
+caught by: T3 and T4 no trading_hold after a drop with the core unused
+
+# the reset key leaves the trading hold set
+name: hold_no_clear
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: trading_hold_q <= 1'b0;
+replace: trading_hold_q <= trading_hold_q;
+caught by: T9 and T12 trading_hold cleared by the reset key
+
+# a kill press only counts while the RX clock runs
+name: kill_needs_link
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: if (kill_debounced_q) begin
+replace: if (kill_debounced_q && rx_clk_alive) begin
+caught by: T10 trading_hold set 5 ms after the press
+
+# the hold is lost again while the domains are not running
+name: hold_follows_key
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: end else if (!rst_debounced_n) begin
+replace: end else if (!rst_debounced_n || seq != S_RUN) begin
+caught by: T10 trading_hold still set after the key is released
+
+# the reset key clears the hold while the kill key is down
+name: reset_beats_kill
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: if (kill_debounced_q) begin
+replace: if (kill_debounced_q && rst_debounced_n) begin
+caught by: T11 trading_hold never dropped
+
+# ---------------------------------------------------------------- alpha_engine_core
+# order quantity taken from the wrong side
+name: a_alpha
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: do_buy ? s2_ask_qty : s2_bid_qty
+replace: do_buy ? s2_bid_qty : s2_ask_qty
+caught by: A3 collapse emits one order quantity
+
+# a buy with zero cash is allowed
+name: a_cash
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: (s1_cash > 0)
+replace: (s1_cash >= 0)
+caught by: D1 BUY with zero cash is not issued
+
+# cooldown ok flag one cycle late
+name: a_rate
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: <= COOLDOWN_W'(1)
+replace: < COOLDOWN_W'(1)
+caught by: C2 +44 cycles is issued
+
+# book_busy no longer masks a strobe
+name: a_ob_busy
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: if (tob_updated[asset] && !book_busy[asset]) begin
+replace: if (tob_updated[asset]) begin
+caught by: A8 book_busy masks the strobe
+
+# reset value: every asset starts primed with an average of 0
+name: t_alpha_ema_reset
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: ema_primed[asset] <= 1'b0;
+replace: ema_primed[asset] <= 1'b1;
+caught by: A1 priming emits nothing
+
+name: t_alpha_side
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: do_buy ? DIR_BUY : DIR_SELL
+replace: do_buy ? DIR_SELL : DIR_BUY
+caught by: A3 direction
+
+name: t_alpha_pairs
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s1_pre_a <= s0_mid_a - s0_spread_avg;
+replace: s1_pre_a <= s0_mid_a + s0_spread_avg;
+caught by: B1 converged spread emits nothing
+
+# the EMA average moves by the delta that includes the inventory penalty
+name: g_ema_inventory
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s1_ema_avg + (s1_ema_delta >>> EMA_SHIFT)
+replace: s1_ema_avg + (s1_ema_delta_raw >>> EMA_SHIFT)
+caught by: F1 average stays at the mid, F2 leaned sell count
+
+# the order carries the timestamp of PAIR_A, not of the asset that caused it
+name: g_pairs_timestamp
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s0_timestamp     <= tob_timestamp[picked_asset];
+replace: s0_timestamp     <= tob_timestamp[order_asset];
+caught by: B5 buy-cheap, leg B trigger timestamp
+
+# ---------------------------------------------------------------- pre_trade_risk_gateway
+# every order presented 16 cycles late (the whole-chip latency bound)
+name: t_lat_slow
+bench: integration_crv replay
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: logic        last_bad;
+replace: logic        last_bad;\nlogic avail_d;
+find: rd_ptr != confirmed_ptr && (~m_axis_tx_tvalid
+replace: avail_d && (~m_axis_tx_tvalid
+find: if (rd_ptr != confirmed_ptr) begin
+replace: if (avail_d) begin
+find: endmodule
+replace: logic [5:0] dcnt;\nalways_ff @(posedge core_clk) if (~rst_n || (avail_d && (~m_axis_tx_tvalid || m_axis_tx_tready)) || (rd_ptr == confirmed_ptr)) dcnt <= 0; else if (dcnt != 6'd16) dcnt <= dcnt + 1;\nassign avail_d = (rd_ptr != confirmed_ptr) && dcnt == 6'd16;\nendmodule
+caught by: F7 per-order latency bound (integration_crv), per-order bound (replay)
+
+# bucket no longer saturates at RATE_TOKENS
+name: a_rg_sat
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (next_bucket > $signed(NEXT_BUCKET_W'(RATE_TOKENS))) begin
+replace: if (1'b0) begin
+caught by: SVA pre_trade_risk_gateway.a_bucket_max, TEST 11 bucket saturates at 32
+
+# data pipeline skips a stage
+name: a_rg_stage
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: trade[3] <= trade[2];
+replace: trade[3] <= trade[1];
+caught by: TEST 8a Order taken once, TEST 8b 3 orders out in order
+
+# blacklist match OR-ed with AND
+name: t_bl_and
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: <= |blacklist_match;
+replace: <= &blacklist_match;
+caught by: TEST 9 (blacklist DUT passes a restricted ticker)
+
+# kill switch not latched
+name: t_kill_unlatched
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: hw_kill_switch || kill_switch_violation;
+replace: hw_kill_switch;
+caught by: TEST 7b Kill Switch Released, Still Latched (the bucket is refilled before T7, so only the kill can drop it)
+
+# a rate-limited order is refunded too
+name: t_refund
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: non_rate_limit_violation & ~rate_limit_violation[3];
+replace: non_rate_limit_violation;
+caught by: TEST 10 No refund for a rate-limited order
+
+# corrupt_drop_count has no port, only the bench looks at it
+name: t_corrupt_cnt
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: corrupt_drop_count + 32'(bad_q)
+replace: corrupt_drop_count - 32'(bad_q)
+caught by: TEST 8d Both counted as corrupt drops
+
+# reset value of the bucket
+name: t_gw_rst_bucket
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (~rst_n) begin\n      token_bucket <= BUCKET_W'(RATE_TOKENS);
+replace: if (~rst_n) begin\n      token_bucket <= '0;
+caught by: TEST 1 Valid Trade (the first order is rate limited)
+
+# high product bits dropped from the value check
+name: t_maxval_nohi
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: (|product_q[63:MAX_ORDER_VAL_W])
+replace: 1'b0
+caught by: TEST 3 Max Value Violation ($2M Order)
+
+# a rate-rejected order still takes a token from the bucket
+name: g_rate_reject_token
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: tokens_to_sub = s_axis_order_tvalid & ~bucket_empty;
+replace: tokens_to_sub = s_axis_order_tvalid;
+caught by: TEST 13 Bucket holds all 3 refunded tokens
+
+# ---------------------------------------------------------------- portfolio_state
+name: ps_cond
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: if (p4_pos < 0) begin
+replace: if (p4_pos <= 0) begin
+caught by: none, equivalent
+equivalent: a buy at a flat position takes the close path with remaining = qty, same final total value and average as the open path. Only the timing differs (average set at once, not after the divider), and the module header requires trades 40 cycles apart.
+
+name: ps_step
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: div_bits_left[idx] <= div_bits_left[idx] - 1;
+replace: div_bits_left[idx] <= div_bits_left[idx] - 2;
+caught by: Avg Price == 150
+
+name: t_ps_cash_rst
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: cash <= PORTFOLIO_INITIAL_CASH;
+replace: cash <= 64'd0;
+caught by: Initial Cash is 10M
+
+name: t_ps_buy_cash
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: cash - p5_trade_val
+replace: cash + p5_trade_val
+caught by: Cash == 9,985,000
+
+name: t_ps_sell_pnl
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: 64'(p_price[4]) - 64'(avg_entry);
+replace: 64'(avg_entry) - 64'(p_price[4]);
+caught by: T6 Realized PnL == -1000
+
+name: t_ps_mult
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: product_lo_lo_q <= a_lo_q * b_lo_q;
+replace: product_lo_lo_q <= a_lo_q + b_lo_q;
+caught by: Total Value == 15000, Cash == 9,985,000
+
+# portfolio_state, the divider remainder starts at 0 on a long, so only the low 32 bits of the total are divided
+name: g_div_upper_long
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: div_denominator[p_asset[4]] <= (p4_pos + signed'(p_quantity[4]));\n          div_quotient[p_asset[4]]    <= '0;\n          div_remainder[p_asset[4]]   <= {32'd0, new_total[63:32]};
+replace: div_denominator[p_asset[4]] <= (p4_pos + signed'(p_quantity[4]));\n          div_quotient[p_asset[4]]    <= '0;\n          div_remainder[p_asset[4]]   <= '0;
+caught by: T13 buy 1 Avg Price == 200001
+
+# portfolio_state, the same on a short
+name: g_div_upper_short
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: div_denominator[p_asset[4]] <= (-p4_pos + signed'(p_quantity[4]));\n          div_quotient[p_asset[4]]    <= '0;\n          div_remainder[p_asset[4]]   <= {32'd0, new_total[63:32]};
+replace: div_denominator[p_asset[4]] <= (-p4_pos + signed'(p_quantity[4]));\n          div_quotient[p_asset[4]]    <= '0;\n          div_remainder[p_asset[4]]   <= '0;
+caught by: T13 short 1 Avg Price == 200001
+
+# ---------------------------------------------------------------- order_book_array
+# old top read from level 1, the strobe fires on deep updates
+name: a_ob_tob0
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: book[update_asset_q][update_side_q][0];
+replace: book[update_asset_q][update_side_q][1];
+caught by: asset0 NO strobe (deep update)
+
+# book_busy never clears after a stored update
+name: t_ob_busy_stuck
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: <= 1'b0;\n          state                     <= IDLE;
+replace: <= 1'b1;\n          state                     <= IDLE;
+caught by: book_busy low after the update, SVA order_book_array.a_busy_bound
+
+name: t_ob_will_empty
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: (side_copy[level].quantity <= update_qty_q)
+replace: (side_copy[level].quantity < update_qty_q)
+caught by: asset0 bid tob_bid {price,qty} (old level 1 is promoted)
+
+name: t_ob_better_swap
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: is_bid ? update_higher_q[level] : update_lower_q[level]
+replace: is_bid ? update_lower_q[level] : update_higher_q[level]
+caught by: asset0 bid tob_bid {price,qty}, depth[1]
+
+name: t_ob_miss_stuck
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: reduce_miss_count != '1
+replace: reduce_miss_count != '0
+caught by: miss counted (480)
+
+# depth read port ignores the level
+name: t_ob_depth_lvl
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: [read_side][read_level]
+replace: [read_side][0]
+caught by: asset0 bid depth[1]
+
+# tob_timestamp output is never the update's time
+name: t_ob_ts
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: <= update_time_q;
+replace: <= '0;
+caught by: asset0 bid tob_timestamp
+
+# reset value of reduce_miss_count
+name: t_ob_rst_miss
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: reduce_miss_count <= '0;
+replace: reduce_miss_count <= 1;
+caught by: reduce_miss_count reset
+
+# ---------------------------------------------------------------- outbound_tx_generator
+name: a_tx_tlast
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: assign tlast_d  = (state == FINALIZE);
+replace: assign tlast_d  = (state == STREAM_PAYLOAD);
+caught by: tlast position, SVA outbound_tx_generator.a_frame
+
+name: t_tx_side
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: s_axis_trade_tuser ? SIDE_BUY : SIDE_SELL
+replace: s_axis_trade_tuser ? SIDE_SELL : SIDE_BUY
+caught by: T1 side byte = 'B'
+
+name: t_tx_latency
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: timestamp_now - trade.timestamp
+replace: timestamp_now + trade.timestamp
+caught by: T1 latency field
+
+# reset value of UserRefNum
+name: t_tx_ref_rst
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: user_ref_num_q   <= 32'd1;
+replace: user_ref_num_q   <= 32'd0;
+caught by: T1 UserRefNum
+
+name: t_tx_tready
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: (state == IDLE) && fifo_has_room;
+replace: (state == IDLE);
+caught by: tx_gen no tready while FIFO full
+
+# IP header checksum not inverted
+name: t_tx_csum
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: <= ~(ip_csum_fold1_q[15:0]
+replace: <= (ip_csum_fold1_q[15:0]
+caught by: byte[10] IP header checksum
+
+# ---------------------------------------------------------------- commontrader_top
+# bad-frame counter and LED ignore tuser
+name: t_led_ignore
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: rx_fifo_tlast && rx_fifo_tuser &&
+replace: rx_fifo_tlast && 1'b0 &&
+caught by: T9 bad-frame count up by one, T9 bad-frame LED lit
+
+# bad-frame counter counts every frame
+name: t_led_any
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: rx_fifo_tlast && rx_fifo_tuser &&
+replace: rx_fifo_tlast && 1'b1 &&
+caught by: T6 good frames left bad-frame count at 0, T6 bad-frame LED off
+
+name: t_top_kill_deb
+bench: integration
+file: rtl/common/clk_rst_gen.sv
+find: kill_timer == DEBOUNCE_W'(DEBOUNCE_CYCLES)
+replace: kill_timer == DEBOUNCE_W'(DEBOUNCE_CYCLES / 2)
+caught by: T10 kill not active before the debounce time
+
+# parser never sees the bad-frame bit
+name: t_top_tuser
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: .s_axis_tuser  (rx_fifo_tuser),
+replace: .s_axis_tuser  (1'b0),
+caught by: T9 frame_bad pulsed once
+
+name: t_top_dropcnt
+bench: integration_crv
+file: rtl/top/commontrader_top.sv
+find: end else if (queue_drop &&
+replace: end else if (1'b0 &&
+caught by: C2 orders dropped during phase C
+
+# engine threshold, the integration bench trades a mid move of 800
+name: t_bm_threshold
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: ENGINE_THRESHOLD  = 100,
+replace: ENGINE_THRESHOLD  = 1000,
+caught by: integration T8b second order frame emitted (a mid move of 800 needs THRESHOLD below 1000)
+
+# status outputs that once had no check
+name: g_led_overflow
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: led_overflow_n <= 1'b0;
+replace: led_overflow_n <= 1'b1;
+caught by: integration T12 overflow LED lit
+
+name: g_led_drop
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: if (order_drop_count != last_drop_count_q) begin
+replace: if (1'b0) begin
+caught by: integration T12 drop LED lit
+
+name: g_tx_overflow
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: tx_fifo_overflow <= 1'b1;
+replace: tx_fifo_overflow <= 1'b0;
+caught by: integration T12 overflow flag set
+
+# ---------------------------------------------------------------- coverage closing
+# portfolio_state, a buy that closes a short books the loss as a gain
+name: ps_close_short_pnl
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: 64'(avg_entry) - 64'(p_price[4]);
+replace: 64'(p_price[4]) - 64'(avg_entry);
+caught by: portfolio_state T8 and T9 Realized PnL
+
+# portfolio_state, a sell that flips a long to short takes the wrong remainder
+name: ps_flip_short_rem
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: remaining     = signed'(p_quantity[4]) - p4_pos;
+replace: remaining     = p4_pos - signed'(p_quantity[4]);
+caught by: portfolio_state T7 Total Value and Avg Price
+
+# alpha_engine_core, the MSFT order carries a wrong ticker
+name: ae_ticker_msft
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: 3'd1:    return "MSFT    ";
+replace: 3'd1:    return "MSFX    ";
+caught by: alpha_engine D2 MSFT order ticker
+
+# portfolio_state, a trade for an unknown ticker is booked to AAPL
+name: ps_unknown_ticker
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: default:    return 3'd7;
+replace: default:    return 3'd0;
+caught by: portfolio_state T10 Cash unchanged
+
+# tx_mac_core, the underrun byte is not zero
+name: tm_underrun_data
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: gmii_txd   <= 8'h00;  // underrun, corrupt the frame on purpose
+replace: gmii_txd   <= 8'hFF;  // underrun, corrupt the frame on purpose
+caught by: tx_mac T7 payload passthrough and FCS
+
+# parser, a 1 byte message is no longer taken as complete at its type byte
+name: pa_short_msg
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: if (wire_msg_len <= 16'd1) begin
+replace: if (wire_msg_len <= 16'd0) begin
+caught by: parser P-p short then Add update count
+
+# top, the heartbeat LED never toggles
+name: top_heartbeat_stuck
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: heartbeat_q       <= ~heartbeat_q;
+replace: heartbeat_q       <= heartbeat_q;
+caught by: integration T12 heartbeat LED flips at the half period
+
+# top, the gateway ignores the trading hold
+name: hold_not_wired
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: .hw_kill_switch      (trading_hold_sync),
+replace: .hw_kill_switch      (1'b0),
+caught by: integration T10 kill switch suppressed the order, T15b no order frame left
+
+# top, LED2 comes from the core side copy, which is dark while the link is down
+name: led2_core_side
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: assign led_kill_n = ~trading_hold;
+replace: assign led_kill_n = ~trading_hold_sync;
+caught by: integration T16b LED2 lit while the link is down
+
+# ---------------------------------------------------------------- output coverage
+# top, the portfolio books a trade the TX generator has not accepted yet
+name: top_pf_tready
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: .s_axis_tx_tvalid  (tx_tvalid && trade_tready),
+replace: .s_axis_tx_tvalid  (tx_tvalid),
+caught by: integration T8b each order booked once in the portfolio
+
+# top, the kill key is read with the wrong polarity
+name: top_kill_pol
+bench: integration
+file: rtl/common/clk_rst_gen.sv
+find: kill_meta <= ~hw_kill_switch_n;
+replace: kill_meta <= hw_kill_switch_n;
+caught by: integration T2 order frame emitted (trading is off from the start)
+
+# top, the TX generator never sees the almost full flag
+name: top_fifo_room
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: .fifo_has_room       (~tx_fifo_almost_full),
+replace: .fifo_has_room       (1'b1),
+caught by: integration T8b no frame while the TX FIFO is almost full
+
+# portfolio_state, a buy lowers the net position
+name: ps_net_buy
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: assets[p_asset[4]].net_position <= p4_pos + signed'(p_quantity[4]);
+replace: assets[p_asset[4]].net_position <= p4_pos - signed'(p_quantity[4]);
+caught by: portfolio_state Net Position == 100
+
+# portfolio_state, a buy while long takes the close a short path
+name: ps_cond_gt
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: if (p4_pos < 0) begin
+replace: if (p4_pos > 0) begin
+caught by: portfolio_state Total Value == 32000
+
+# risk gateway, an order of exactly MAX_QTY is dropped
+name: gw_maxqty_ge
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: trade_in.quantity > MAX_QTY
+replace: trade_in.quantity >= MAX_QTY
+caught by: risk_gateway TEST 2b Quantity at MAX_QTY (Pass)
+
+# risk gateway, queue_drop never pulses
+name: gw_queue_drop
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: queue_drop <= push & queue_full;
+replace: queue_drop <= 1'b0;
+caught by: risk_gateway TEST 8f queue_drop pulses once per dropped order
+
+# risk gateway, an order is pushed into a full queue
+name: gw_push_full
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: assign push_ok        = push & ~queue_full;
+replace: assign push_ok        = push;
+caught by: SVA pre_trade_risk_gateway (a push into a full queue)
+
+# parser, the price of every update is off by one
+name: par_price
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: update.price     = update_price;
+replace: update.price     = update_price ^ 1;
+caught by: parser P1.add-bid price
+
+# parser, the side of every update is inverted
+name: par_side
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: update.side      = update_side;
+replace: update.side      = ~update_side;
+caught by: parser P1.add-bid side
+
+# parser, the symbol of every update is off by one
+name: par_symbol
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: update.symbol_id = update_symbol;
+replace: update.symbol_id = update_symbol ^ 1;
+caught by: parser P1.add-bid symbol_id
+
+# parser, a Stock Locate too large for the symbol id keeps its low byte
+name: par_locate_high
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: assign field_symbol = (stock_locate[15:SYMBOL_W] == '0) ? stock_locate[SYMBOL_W-1:0] : '1;
+replace: assign field_symbol = stock_locate[SYMBOL_W-1:0];
+caught by: parser P-t.locate-258 symbol_id, P-t.executed symbol_id
+
+# tx_mac, the inter-frame gap is one byte short
+name: txm_ifg
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: IFG_LEN      = 12;
+replace: IFG_LEN      = 11;
+caught by: tx_mac T4b minimum inter-frame gap is 12 byte times
+
+# tx_mac, the preamble is one byte long
+name: txm_preamble
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: PREAMBLE_LEN = 8;
+replace: PREAMBLE_LEN = 9;
+caught by: tx_mac T1 frame length
+
+# tx_mac, tready rises one state early
+name: txm_tready
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: assign s_axis_tready = (state == PAYLOAD);
+replace: assign s_axis_tready = (state == PAYLOAD) || (state == PREAMBLE);
+caught by: tx_mac T1 frame length
+
+# cdc_fifo, almost full one entry early
+name: cdc_almost
+bench: cdc_fifo
+file: rtl/common/cdc_fifo.sv
+find: (wr_occupancy > (ADDR_W+1)'(DEPTH - ALMOST_FULL_THRESH))
+replace: (wr_occupancy >= (ADDR_W+1)'(DEPTH - ALMOST_FULL_THRESH))
+caught by: cdc_fifo almost_full low at threshold boundary
+
+# order_book, the ask side orders its levels like the bid side
+name: ob_ask_better
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: is_bid ? update_higher_q[level] : update_lower_q[level]
+replace: is_bid ? update_higher_q[level] : update_higher_q[level]
+caught by: order_book asset1 tob_ask {price,qty}
+
+# order_book, an update with no room is not rejected
+name: ob_no_room
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: do_reject    = !target_found_q || is_miss || is_ignored;
+replace: do_reject    = is_miss || is_ignored;
+caught by: order_book T18 asset3 tob_bid {price,qty}
+
+# order_book, an insert does not move the bottom level down
+name: ob_shift_bottom
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: side_copy[NUM_LEVELS-1] <= side_copy[NUM_LEVELS-2];
+replace: side_copy[NUM_LEVELS-1] <= side_copy[NUM_LEVELS-1];
+caught by: order_book asset3 bid depth[15]
+
+# order_book, a removal leaves the bottom level in place
+name: ob_remove_bottom
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: side_copy[NUM_LEVELS-1] <= '0;
+replace: side_copy[NUM_LEVELS-1] <= side_copy[NUM_LEVELS-1];
+caught by: order_book T18 asset3 bid depth[15]
+
+# order_book, a DELETE is taken as an ADD
+name: ob_delete
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: is_ignored = !(is_add || is_reduce);
+replace: is_ignored = 1'b0;
+caught by: order_book asset4 tob_ask {price,qty}
+
+# tx_gen, the IP time to live is 63
+name: txg_ttl
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: IP_TTL      = 8'd64;
+replace: IP_TTL      = 8'd63;
+caught by: tx_gen byte[8]
+
+# tx_gen, the UDP destination port is wrong
+name: txg_dstport
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: DST_PORT    = 16'd50001;
+replace: DST_PORT    = 16'd50002;
+caught by: tx_gen byte[23]
+
+# alpha_engine, a sell fires at exactly THRESHOLD
+name: ae_sell_thr
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: (strategy_signal >  THR)
+replace: (strategy_signal >= THR)
+caught by: alpha_engine D3 delta equal to THRESHOLD emits nothing
+
+# alpha_engine, the order price comes from the wrong side
+name: ae_price
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: do_buy ? s2_ask_price : s2_bid_price
+replace: do_buy ? s2_bid_price : s2_ask_price
+caught by: alpha_engine A3 buy price
+
+# Added 2026-12-13, coverage gap closing (g1)
+# g1 mutants, new checks of risk_gateway (T9f, T12)
+
+name: rg_bl_entry5_off
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (entry < BLACKLIST_COUNT) begin : g_active
+replace: if (entry < BLACKLIST_COUNT && entry != 5) begin : g_active
+caught by: T9f scoreboard, INTC passes dut_bl
+
+name: rg_tdata_price_msb
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: queue_trade[wr_ptr[2:0]] <= trade[3];
+replace: queue_trade[wr_ptr[2:0]] <= trade[3] & ~144'h8000_0000;
+caught by: T12a, dut output word differs in price bit 31
+
+name: rg_tdata_qty_msb
+bench: risk_gateway
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: queue_trade[wr_ptr[2:0]] <= trade[3];
+replace: queue_trade[wr_ptr[2:0]] <= trade[3] & ~(144'h1 << 63);
+caught by: T12b, dut_t1k output word differs in quantity bit 31
+
+# Added 2026-12-13, coverage gap closing (g2)
+# g2 mutants: order book and alpha engine, new checks only
+
+# T19 full-width price kept in the update latch
+name: ob_price_24bit
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: update_price_q <= incoming.price;
+replace: update_price_q <= {8'b0, incoming.price[23:0]};
+caught by: T19 wide_walk tob and depth checks
+
+# T19 price compare treated as signed
+name: ob_cmp_signed
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: update_higher_q[level] <= (update_price_q > side_copy[level].price);
+replace: update_higher_q[level] <= ($signed(update_price_q) > $signed(side_copy[level].price));
+caught by: T19 wide_walk, 0xAAAAAAAA is above 0x55555555 unsigned
+
+# T20 symbol_id upper bits ignored by the range check
+name: ob_sym_low_bits
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: if (incoming.symbol_id < SYMBOL_W'(NUM_ASSETS)) begin
+replace: if (incoming.symbol_id[2:0] < 3'(NUM_ASSETS)) begin
+caught by: T20 dropped symbols 8, 16 and up change asset 0
+
+# T21 miss counter wraps instead of saturating
+name: ob_miss_wrap
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: if (is_miss && reduce_miss_count != '1) begin
+replace: if (is_miss) begin
+caught by: T21 reduce_miss_count saturated
+
+# T21 reset leaves the miss count
+name: ob_rst_miss_keep
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: reduce_miss_count <= '0;
+replace: reduce_miss_count <= reduce_miss_count;
+caught by: T21 reset clears reduce_miss_count
+
+# E1-E5 book_busy of the other assets is ignored
+name: ae_busy_asset2_only
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: if (tob_updated[asset] && !book_busy[asset]) begin
+replace: if (tob_updated[asset] && !book_busy[2]) begin
+caught by: E2 book_busy masks the strobe
+
+# E3 work width too narrow for large prices
+name: ae_work_w_narrow
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: localparam int WORK_W = PRICE_W + 2;
+replace: localparam int WORK_W = PRICE_W;
+caught by: E1 prime at 0xAAAAAAAA decides E3 and E4
+
+# E5 quantity test on the low half only
+name: ae_has_qty_low16
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s2_bid_has_qty <= (s1_bid_qty != '0);
+replace: s2_bid_has_qty <= (s1_bid_qty[15:0] != '0);
+caught by: E5 sell with bid quantity 0x10000
+
+# E4 order bid price truncated
+name: ae_bid_price_16bit
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s2_bid_price   <= s1_bid_price;
+replace: s2_bid_price   <= {16'b0, s1_bid_price[15:0]};
+caught by: E4 and E5 sell price
+
+# Added 2026-12-13, coverage gap closing (g3)
+# g3 mutants
+
+name: txm_rst_er
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: gmii_tx_er       <= 1'b0;
+replace: gmii_tx_er       <= 1'b1;
+caught by: T8 tx_er low as soon as reset asserts
+
+name: txm_bit7
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: gmii_txd <= s_axis_tdata;
+replace: gmii_txd <= {1'b0, s_axis_tdata[6:0]};
+caught by: verify_frame payload passthrough with bit 7 set
+
+name: clk_wl_noalive
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: if (!rx_clk_alive || seq_timer == SEQ_W'(LOCK_TIMEOUT_CYCLES - 1)) begin
+replace: if (seq_timer == SEQ_W'(LOCK_TIMEOUT_CYCLES - 1)) begin
+caught by: T6a back to waiting for the clock
+
+name: clk_run_noalive
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: assign link_lost = !lock_sync || !rx_clk_alive;
+replace: assign link_lost = !lock_sync;
+caught by: T6b core_rst_n asserted by the clock watchdog
+
+# Added 2026-12-13, coverage gap closing (g4)
+# g4 mutants, one per new check of the expression and toggle coverage pass
+
+# ---------------------------------------------------------------- parser
+name: g4_pf_off_reject
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: if (PKT_FILTER_EN && !filter_ok) begin
+replace: if (!filter_ok) begin
+caught by: P-q filter off, a wrong port packet must still give an update
+
+name: g4_pf_off_nostrip
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: && !(PKT_FILTER_EN && !filter_ok) && !s_axis_tlast;
+replace: && !(!filter_ok) && !s_axis_tlast;
+caught by: P-q filter off, the frame must still open on a wrong port
+
+name: g4_add_price_overrun
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: && msg_offset <= ADD_PRICE_LAST_OFF) begin
+replace: ) begin
+caught by: P-q.add price, extra bytes after an Add must not shift into the price
+
+name: g4_rep_price_overrun
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: && msg_offset <= REP_PRICE_LAST_OFF) begin
+replace: ) begin
+caught by: P-q.repl-add price, extra bytes after a Replace must not shift into the price
+
+name: g4_upd_price_top_bit
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: update.price     = update_price;
+replace: update.price     = {1'b0, update_price[30:0]};
+caught by: P2.add price, 0xFFFFFFFF
+
+name: g4_upd_qty_top_bit
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: update.quantity  = update_quantity;
+replace: update.quantity  = {1'b0, update_quantity[30:0]};
+caught by: P2.add quantity, 0xFFFFFFFF
+
+name: g4_upd_symbol_top_bit
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: update.symbol_id = update_symbol;
+replace: update.symbol_id = {1'b0, update_symbol[6:0]};
+caught by: P2.add symbol_id, locate 0x00E2
+
+name: g4_upd_ts_top_bits
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: update.timestamp = timestamp_now;
+replace: update.timestamp = {2'b00, timestamp_now[13:0]};
+caught by: P-q timestamp walk, the stamp past 0x4000 is compared by expect_upd
+
+# ---------------------------------------------------------------- tx_gen
+name: g4_tx_qty_top_bit
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: frame_qty_q      <= trade.quantity;
+replace: frame_qty_q      <= {1'b0, trade.quantity[30:0]};
+caught by: T4 all-ones quantity, byte compare
+
+name: g4_tx_price_top_bit
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: frame_price_q    <= trade.price;
+replace: frame_price_q    <= {1'b0, trade.price[30:0]};
+caught by: T4 all-ones price, byte compare
+
+name: g4_tx_latency_clamp
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: frame_latency_q  <= timestamp_now - trade.timestamp;
+replace: frame_latency_q  <= (timestamp_now > trade.timestamp) ? (timestamp_now - trade.timestamp) : 16'd0;
+caught by: T4 latency across the wrap
+
+# ---------------------------------------------------------------- portfolio
+name: g4_mult_no_hi_lo
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: product_hi_lo_q <= a_hi_q * b_lo_q;
+replace: product_hi_lo_q <= 36'sd0;
+caught by: T11 cost and value above 2^16
+
+name: g4_mult_no_lo_hi
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: product_lo_hi_q <= a_lo_q * b_hi_q;
+replace: product_lo_hi_q <= 36'sd0;
+caught by: T11 quantity above 2^16
+
+name: g4_mult_no_hi_hi
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: product_hi_hi_q <= a_hi_q * b_hi_q;
+replace: product_hi_hi_q <= 36'sd0;
+caught by: T11 price and quantity above 2^16
+
+name: g4_short_pnl_sign
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: assets[p_asset[4]].realized_pnl         <= assets[p_asset[4]].realized_pnl - p5_pnl_val;
+replace: assets[p_asset[4]].realized_pnl         <= assets[p_asset[4]].realized_pnl + p5_pnl_val;
+caught by: T12 buy back part of a short
+
+# ---------------------------------------------------------------- top
+name: g4_drop_count_wraps
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: end else if (queue_drop && order_drop_count != COUNT_SATURATED) begin
+replace: end else if (queue_drop) begin
+caught by: T13 drop count stays at 65535
+
+name: g4_rxbad_count_wraps
+bench: integration
+file: rtl/top/commontrader_top.sv
+find:                  rx_bad_frame_count != COUNT_SATURATED) begin
+replace:                  1'b1) begin
+caught by: T13 bad-frame count stays at 65535
+
+name: g4_rxbad_led_stuck
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: rx_bad_flash_count_q <= rx_bad_flash_count_q - 1'b1;
+replace: rx_bad_flash_count_q <= rx_bad_flash_count_q;
+caught by: T13 bad-frame LED off after the flash
+
+name: g4_ts_wrap_early
+bench: integration
+file: rtl/common/timestamp_counter.sv
+find: if (&timestamp_now) begin
+replace: if (&timestamp_now[14:0]) begin
+caught by: T13 timestamp has not wrapped yet
+
+name: g4_ts_wrapped_no_reset
+bench: integration
+file: rtl/common/timestamp_counter.sv
+find: wrapped       <= 1'b0;
+replace: wrapped       <= wrapped;
+caught by: T14 timestamp wrapped flag cleared
+
+name: g4_drop_count_no_reset
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: order_drop_count <= 16'd0;
+replace: order_drop_count <= order_drop_count;
+caught by: T14 drop count cleared
+
+name: g4_phy_rst_stuck_high
+bench: integration
+file: rtl/common/clk_rst_gen.sv
+find: phy_rst_timer <= '0;\n      eth_phy_rst_q <= 1'b0;
+replace: phy_rst_timer <= '0;
+caught by: T14 PHY reset pin low
+
+# ---------------------------------------------------------------- frame hold and RX framing
+# frame_bad no longer drops the orders held for the frame
+name: gw_bad_no_flush
+bench: risk_gateway integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: wr_ptr <= frame_bad ? confirmed_ptr : wr_inc;
+replace: wr_ptr <= wr_inc;
+caught by: risk_gateway TEST 8d frame_bad drops both, integration_crv B1
+
+# orders are released before their frame's verdict
+name: gw_confirm_early
+bench: risk_gateway integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (frame_good || push_confirmed) begin
+replace: if (1'b1) begin
+caught by: risk_gateway TEST 8c Held while the frame is open, integration_crv B1
+
+# a late order of a bad frame is kept
+name: gw_late_keep
+bench: risk_gateway integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: assign push_late      = push_ok & ~frame_open & last_bad;
+replace: assign push_late      = 1'b0;
+caught by: risk_gateway TEST 8d Late order after frame_bad dropped
+
+# RXER on a preamble byte or the SFD marks the frame bad. Two edits, because the sticky flag
+# is also cleared while hunting for the preamble, and either one alone changes nothing.
+name: rx_rxer_preamble
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: assign in_frame  = sdr_data_valid && (state == STRIP_HEADER || state == STREAM_PAYLOAD);
+replace: assign in_frame  = sdr_data_valid && (state == PREAMBLE_SYNC || state == STRIP_HEADER || state == STREAM_PAYLOAD);
+find: end else if (state == IDLE || state == PREAMBLE_SYNC) begin\n      rxer_seen_q <= 1'b0;
+replace: end else if (state == IDLE) begin\n      rxer_seen_q <= 1'b0;
+caught by: rx_mac T13 RXER on a preamble byte or the SFD is ignored
+
+# any byte after the preamble starts a frame, not only the SFD
+name: rx_sfd_any
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: if (sdr_data_valid && sdr_data == SFD_BYTE) begin
+replace: if (sdr_data_valid && sdr_data != PREAMBLE_BYTE) begin
+caught by: rx_mac T-o SFD 0xD4 no tvalid
+
+# ---------------------------------------------------------------- integration_crv decision path
+# the gateway never gets the kill, so orders leave after the kill key
+name: crv_kill_not_wired
+bench: integration_crv
+file: rtl/top/commontrader_top.sv
+find: .hw_kill_switch      (trading_hold_sync),
+replace: .hw_kill_switch      (1'b0),
+caught by: integration_crv D1 gateway offered no order after the kill, D2 egress frames after the kill
+
+# the value cap never rejects
+name: crv_value_off
+bench: integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: || (product_q[MAX_ORDER_VAL_W-1:0] > MAX_ORDER_VAL_W'(MAX_ORDER_VAL));
+replace: && 1'b0;
+caught by: integration_crv S10 value asset position after its rejected buy, C4 cg_gate.result
+
+# the quantity cap rejects a full lot
+name: crv_maxqty_low
+bench: integration_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: trade_in.quantity > MAX_QTY
+replace: trade_in.quantity > 32'd99
+caught by: integration_crv S7 position after fill 7, C7 orders that failed max quantity or blacklist
+
+# a sell does not lower the position
+name: crv_pos_sell_ignored
+bench: integration_crv
+file: rtl/portfolio_state/portfolio_state.sv
+find: assets[p_asset[4]].net_position <= p4_pos - signed'(p_quantity[4]);
+replace: assets[p_asset[4]].net_position <= p4_pos;
+caught by: integration_crv S2 position after fill 2
+
+# alpha_engine, a several-asset strobe is decided for the highest asset, not the lowest
+name: ae_crv_pick_highest
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: for (int asset = NUM_ASSETS - 1; asset >= 0; asset--) begin
+replace: for (int asset = 0; asset < NUM_ASSETS; asset++) begin
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, after a several-asset strobe
+
+# alpha_engine, a busy book of any asset masks every strobe
+name: ae_crv_busy_any
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: if (tob_updated[asset] && !book_busy[asset]) begin
+replace: if (tob_updated[asset] && book_busy == '0) begin
+caught by: alpha_engine_crv M2 dut_ema predicted order missing, a strobe while another asset's book is busy
+
+# alpha_engine, a buy with negative cash is allowed
+name: ae_crv_cash_nonzero
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s2_has_cash    <= (s1_cash > 0);
+replace: s2_has_cash    <= (s1_cash != 0);
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, a buy with negative cash
+
+# alpha_engine, a short position leans the EMA signal like a huge long one
+name: ae_crv_inventory_unsigned
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: logic signed [31:0]       s0_inventory;
+replace: logic [31:0]              s0_inventory;
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, a sell from a short position
+
+# alpha_engine, a buy fires at exactly -THRESHOLD
+name: ae_crv_buy_thr
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: (strategy_signal < -THR)
+replace: (strategy_signal <= -THR)
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, a signal of exactly -THRESHOLD
+
+# alpha_engine, a pairs buy caused by PAIR_B takes the ask quantity of PAIR_B
+name: ae_crv_pairs_ask_qty
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s0_ask_qty       <= tob_ask_qty[order_asset];
+replace: s0_ask_qty       <= tob_ask_qty[picked_asset];
+caught by: alpha_engine_crv M2 dut_pairs predicted order missing, a pairs buy triggered by PAIR_B
+
+# alpha_engine, a sell goes out with no bid quantity
+name: ae_crv_bid_qty_ignored
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s2_bid_has_qty <= (s1_bid_qty != '0);
+replace: s2_bid_has_qty <= 1'b1;
+caught by: alpha_engine_crv K3 dut_ema order of quantity 0
+
+# alpha_engine, the order strobe stays high after a buy
+name: ae_crv_valid_held
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: m_axis_order_tvalid <= 1'b0;  // a one-cycle strobe
+replace: m_axis_order_tvalid <= m_axis_order_tvalid && m_axis_order_tuser;  // a one-cycle strobe
+caught by: alpha_engine_crv K1 dut_pairs tvalid high two cycles in a row
+
+# a mid-run reset leaves the pairs average primed
+name: rv_ae_spread_primed_no_reset
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: spread_primed       <= 1'b0;
+replace: // spread_primed left out of the reset
+caught by: alpha_engine_crv M2 dut_pairs order the model did not predict, the first leg pick after a mid-run reset (cp_reprime)
+
+# the mid is formed with a logical shift of a signed difference, wrong when the ask is below the bid
+name: rv_ae_mid_logical_shift
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: assign mid       = signed'(price_sum >> 1);
+replace: assign mid       = s0_mid_bid + ((s0_mid_ask - s0_mid_bid) >> 1);
+caught by: alpha_engine_crv M1 dut_ema order, a pick with the ask below the bid (x_shape_priming, x_shape_leg)
+
+# the inventory lean uses only the low 16 bits of the position
+name: rv_ae_inventory_16bit
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: + WORK_W'(s0_inventory >>> SKEW_SHIFT);
+replace: + WORK_W'(signed'(s0_inventory[15:0]) >>> SKEW_SHIFT);
+caught by: alpha_engine_crv M1 dut_ema order, a position past 16 bits signed (cp_wide_position)
+
+# the order quantity logic is 16 bits wide
+name: rv_ae_qty_16bit
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: automatic logic [QTY_W-1:0] available, qty;
+replace: automatic logic [15:0]       available, qty;
+caught by: alpha_engine_crv M1 order quantity, a side quantity past 16 bits with a low half below LOT_SIZE (cp_wide_qty)
+
+# the delta that moves the EMA average is 16 bits wide
+name: rv_ae_ema_delta_16bit
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: logic signed [WORK_W-1:0] s1_ema_delta;
+replace: logic signed [15:0]        s1_ema_delta;
+caught by: alpha_engine_crv M2 dut_ema predicted order missing, decisions after a mid past 16 bits signed from its average (cp_wide_move)
+
+# alpha_engine, a sell needs cash too
+name: ae_crv_sell_needs_cash
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: : (do_sell && s2_bid_has_qty && s2_cooldown_ok);
+replace: : (do_sell && s2_bid_has_qty && s2_cooldown_ok && s2_has_cash);
+caught by: alpha_engine_crv M2 dut_ema predicted order missing, a sell with no cash
+
+# alpha_engine, a pairs order made by a PAIR_B pick reads the cooldown of PAIR_B, not PAIR_A
+name: ae_crv_pairs_cooldown
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s0_cooldown_ok   <= cooldown_ok[order_asset];
+replace: s0_cooldown_ok   <= cooldown_ok[picked_asset];
+caught by: alpha_engine_crv M2 dut_pairs order the model did not predict, a PAIR_B pick inside the PAIR_A cooldown (x_trigger_outcome)
+
+# alpha_engine, the first leg pick primes the pairs average with 0
+name: ae_crv_spread_prime_zero
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: spread_avg    <= s2_spread_value;
+replace: spread_avg    <= '0;
+caught by: alpha_engine_crv M2 dut_pairs, orders after the pairs average is primed
+
+# alpha_engine, the cooldown lets an order through one strobe cycle early
+name: ae_crv_cooldown_early
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: (cooldown_count[asset] <= COOLDOWN_W'(1))
+replace: (cooldown_count[asset] <= COOLDOWN_W'(2))
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, a buy on the last strobe the cooldown stops (cp_cooldown last_blocked)
+
+# alpha_engine, the cooldown lets an order through one strobe cycle late
+name: ae_crv_cooldown_late
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: (cooldown_count[asset] <= COOLDOWN_W'(1))
+replace: (cooldown_count[asset] == '0)
+caught by: alpha_engine_crv M2 dut_ema predicted order missing, a buy on the first strobe the cooldown lets through (cp_cooldown first_open)
+
+# alpha_engine, an order does not clear cooldown_ok at once, so a strobe 4 cycles later reads it open
+name: ae_crv_cooldown_no_override
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: cooldown_ok[s2_asset]    <= (RATE_LIMIT == 0);
+replace: // cooldown_ok left to the countdown
+caught by: alpha_engine_crv M2 dut_ema order the model did not predict, a buy MIN_GAP_CYCLES after an order of its asset (cp_cooldown min_gap)
+
+# alpha_engine, the order carries the timestamp of the traded asset, not the picked one
+name: ae_crv_pairs_timestamp
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: s0_timestamp     <= tob_timestamp[picked_asset];
+replace: s0_timestamp     <= tob_timestamp[order_asset];
+caught by: alpha_engine_crv M1 dut_pairs order timestamp, a pairs order made by a PAIR_B pick (x_trigger_outcome)
+
+# alpha_engine, S0 reads the pairs average one cycle late, stale for a leg pick 4 cycles after a leg pick
+name: ae_crv_spread_avg_late
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: logic                     spread_primed;
+replace: logic                     spread_primed;\n  logic signed [WORK_W-1:0] spread_avg_late;\n  always_ff @(posedge core_clk) begin\n    spread_avg_late <= spread_avg;\n  end
+find: s0_spread_avg    <= spread_avg;
+replace: s0_spread_avg    <= spread_avg_late;
+caught by: alpha_engine_crv M2 dut_pairs predicted order missing, the buy of send_spread_min_gap, a PAIR_B pick MIN_GAP_CYCLES after a PAIR_A pick
+
+# alpha_engine, S0 reads the EMA average two cycles late, stale for a pick 4 cycles after a pick of the same asset
+name: ae_crv_ema_avg_two_late
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: logic                     ema_primed [NUM_ASSETS];
+replace: logic                     ema_primed [NUM_ASSETS];\n  logic signed [WORK_W-1:0] ema_avg_late1 [NUM_ASSETS];\n  logic signed [WORK_W-1:0] ema_avg_late2 [NUM_ASSETS];\n  always_ff @(posedge core_clk) begin\n    ema_avg_late1 <= ema_avg;\n    ema_avg_late2 <= ema_avg_late1;\n  end
+find: s0_ema_avg       <= ema_avg[picked_asset];
+replace: s0_ema_avg       <= ema_avg_late2[picked_asset];
+caught by: alpha_engine_crv M1 or M2 dut_ema, a pick MIN_GAP_CYCLES after a pick of the same asset (cp_min_same_asset)
+
+# alpha_engine, the inventory lean shifts a short position with zeros, so it leans like a huge long one
+name: ae_crv_skew_logical
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: + WORK_W'(s0_inventory >>> SKEW_SHIFT);
+replace: + WORK_W'(s0_inventory >> SKEW_SHIFT);
+caught by: alpha_engine_crv M1 or M2 dut_skew, a decision on a short position (SKEW_SHIFT nonzero)
+
+# alpha_engine, the inventory lean rounds a short position toward 0, not down
+name: ae_crv_skew_round_to_zero
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: + WORK_W'(s0_inventory >>> SKEW_SHIFT);
+replace: + WORK_W'(s0_inventory / (32'sd1 <<< SKEW_SHIFT));
+caught by: alpha_engine_crv M2 dut_skew, a signal one past -THRESHOLD or at THRESHOLD from a short position the lean rounds down (cp_skew_round)
+
+# alpha_engine, the depth read port is enabled though no strategy reads depth
+name: ae_crv_depth_rd_en
+bench: alpha_engine_crv
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: assign depth_rd_en   = 1'b0;
+replace: assign depth_rd_en   = 1'b1;
+caught by: alpha_engine_crv M4 cycles with the depth port not at 0, every engine
+
+# risk gateway, an order of exactly MAX_ORDER_VAL is dropped
+name: rg_crv_value_at_cap
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: > MAX_ORDER_VAL_W'(MAX_ORDER_VAL)
+replace: >= MAX_ORDER_VAL_W'(MAX_ORDER_VAL)
+caught by: risk_gateway_crv C1 output cycles that differ (D1 orders at the value cap)
+
+# risk gateway, an order pushed in the first open cycle after a bad frame is dropped as late
+name: rg_crv_late_open
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: push_ok & ~frame_open & last_bad
+replace: push_ok & last_bad
+caught by: risk_gateway_crv C1 output cycles that differ (D3 push in the first open cycle after a bad verdict)
+
+# risk gateway, frame_open no longer clears last_bad, so a push in the next good verdict cycle is dropped
+name: rg_crv_open_keeps_late
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: end else if (frame_open) begin
+replace: end else if (1'b0) begin
+caught by: risk_gateway_crv C1 output cycles that differ (D3 push in a good verdict cycle after a bad frame)
+
+# risk gateway, the rate check does not see a check refund of the same cycle
+name: rg_crv_refund_unseen
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: assign bucket_empty  = (token_bucket == '0) & (tokens_fast == '0);
+replace: assign bucket_empty  = (token_bucket == '0) & ~refill_pulse;
+caught by: risk_gateway_crv C1 output cycles that differ (D2 order that takes the refund of its cycle)
+
+# risk gateway, the kill clears the output register in the cycle it is pressed, one edge early
+name: rg_crv_kill_early
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (~rst_n || kill_switch_violation) begin\n      m_axis_tx_tvalid <= 1'b0;
+replace: if (~rst_n || kill_switch_violation || hw_kill_switch) begin\n      m_axis_tx_tvalid <= 1'b0;
+caught by: risk_gateway_crv C1 output cycles that differ (D6 order taken in the first latched cycle)
+
+# risk gateway, a full queue keeps an order when its head leaves in the same cycle
+name: rg_crv_full_at_pop
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: assign queue_full     = (wr_ptr[2:0] == rd_ptr[2:0]) & (wr_ptr[3] != rd_ptr[3]);
+replace: assign queue_full     = (wr_ptr[2:0] == rd_ptr[2:0]) & (wr_ptr[3] != rd_ptr[3]) & ~((rd_ptr != confirmed_ptr) & (~m_axis_tx_tvalid | m_axis_tx_tready));
+caught by: risk_gateway_crv C1 output cycles that differ (D4 order that meets a full queue as tready rises, kept by the mutant)
+
+# risk gateway, the blacklist entries past BLACKLIST_N are compared too
+name: rg_crv_unused_entries
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (entry < BLACKLIST_COUNT) begin : g_active
+replace: if (entry < 8) begin : g_active
+caught by: risk_gateway_crv C1 output cycles that differ (orders with the ticker of an entry not in use)
+
+# risk gateway, a refill and a check refund in the same cycle add one token
+name: rg_crv_two_adds
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: assign tokens_fast   = 2'(refill_pulse) + 2'(refund_pulse);
+replace: assign tokens_fast   = 2'(refill_pulse | refund_pulse);
+caught by: risk_gateway_crv C1 output cycles that differ (D2 second order after a refill and a refund)
+
+# risk gateway, a check refund no longer needs a valid order at stage [3]
+name: rv_rg_refund_ungated
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: = tvalid[3] & non_rate_limit_violation
+replace: = non_rate_limit_violation
+caught by: risk_gateway_crv C1 output cycles that differ (D2 order after a listed order held on the bus)
+
+# risk gateway, the max quantity check reads only the low 16 bits of quantity
+name: rv_rg_qty_low16
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: trade_in.quantity > MAX_QTY
+replace: trade_in.quantity[15:0] > MAX_QTY
+caught by: risk_gateway_crv C1 output cycles that differ (D1 quantity over the cap with its low half 0)
+
+# risk gateway, the product is cut to 32 bits
+name: rv_rg_product_32
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: product_m  <= price_q * quantity_q;
+replace: product_m  <= {32'd0, price_q * quantity_q};
+caught by: risk_gateway_crv C1 output cycles that differ (D1 order over the value cap in the high word alone)
+
+# risk gateway, the value check skips the bit just above the cap's width
+name: rv_rg_value_bit20
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: (|product_q[63:MAX_ORDER_VAL_W])
+replace: (|product_q[63:MAX_ORDER_VAL_W+1])
+caught by: risk_gateway_crv C1 output cycles that differ (D1 order over the value cap in bit 20 alone)
+
+# risk gateway, a kill pressed during reset wins over the reset
+name: rv_rg_kill_in_reset
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: if (~rst_n) begin\n      kill_switch_violation <= 0;
+replace: if (~rst_n && ~hw_kill_switch) begin\n      kill_switch_violation <= 0;
+caught by: risk_gateway_crv C1 output cycles that differ (D6 order after a kill pressed only while rst_n is low)
+
+# risk gateway, frame_open clears last_bad one cycle late
+name: rv_rg_late_clear_slip
+bench: risk_gateway_crv
+file: rtl/risk_gateway/pre_trade_risk_gateway.sv
+find: logic        last_bad;
+replace: logic        frame_open_q;\n  logic        last_bad;
+find: end else if (frame_open) begin
+replace: end else if (frame_open_q) begin
+find: always_ff @(posedge core_clk) begin: Corrupt_Drop_Counter
+replace: always_ff @(posedge core_clk) begin\n    frame_open_q <= rst_n & frame_open;\n  end\n\n  always_ff @(posedge core_clk) begin: Corrupt_Drop_Counter
+caught by: risk_gateway_crv C1 output cycles that differ (D3 push in the good verdict cycle of a one-cycle frame after a bad one)
+
+# ---------------------------------------------------------------- test gap audit
+# the forwarded transmit clock is inverted
+name: tx_clock_inverted
+bench: tx_mac integration
+file: rtl/tx_mac/tx_mac_core.sv
+find: assign rgmii_txc    = gmii_tx_clk;
+replace: assign rgmii_txc    = ~gmii_tx_clk;
+caught by: tx_mac T6 DDR bytes match GMII bytes, integration T3 preamble + SFD
+
+# TX_ER never reaches the pins
+name: tx_error_not_at_pins
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: ctl_fall_q    <= gmii_tx_en ^ gmii_tx_er;
+replace: ctl_fall_q    <= gmii_tx_en;
+caught by: tx_mac T7 TX_CTL error on exactly 3 bytes
+
+# only the low half of the CRC residue is compared
+name: rx_fcs_low16
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: (crc_q != CRC_GOOD_RESIDUE)
+replace: (crc_q[15:0] != CRC_GOOD_RESIDUE[15:0])
+caught by: rx_mac T-p every one-bit residue ends bad
+
+# only one bit of the CRC residue is compared
+name: rx_fcs_one_bit
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: (crc_q != CRC_GOOD_RESIDUE)
+replace: (crc_q[1] != CRC_GOOD_RESIDUE[1])
+caught by: rx_mac T-p every one-bit residue ends bad
+
+# reset keeps the state machine where it was
+name: rx_rst_keeps_state
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: state          <= IDLE;
+replace: state          <= state;
+caught by: rx_mac T-r every reset leaves the MAC clean
+
+# the read side skips its second synchroniser stage
+name: fifo_read_sync_skipped
+bench: cdc_fifo
+file: rtl/common/cdc_fifo.sv
+find: rq2_wgray <= rq1_wgray;
+replace: rq2_wgray <= wgray;
+caught by: SVA cdc_fifo.a_read_sync
+
+# the write side skips its second synchroniser stage
+name: fifo_write_sync_skipped
+bench: cdc_fifo
+file: rtl/common/cdc_fifo.sv
+find: wq2_rgray <= wq1_rgray;
+replace: wq2_rgray <= rgray;
+caught by: SVA cdc_fifo.a_write_sync
+
+# the high byte of the UDP port is not compared
+name: pr_port_high_ignored
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: filter_ok <= filter_ok && (s_axis_tdata == ITCH_UDP_PORT[15:8]);
+replace: filter_ok <= filter_ok;
+caught by: parser P-a no update (port high byte wrong)
+
+# the IPv4 version and header length byte is not checked
+name: pr_version_ignored
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: filter_ok   <= (s_axis_tdata == IPV4_VER_IHL);
+replace: filter_ok   <= (s_axis_tdata == IPV4_VER_IHL) || 1'b1;
+caught by: parser P-a no update (IPv4 byte 0 is 0x46)
+
+# the ingest FSM keeps its state through a reset
+name: pr_rst_keeps_state
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: state           <= IDLE;\n      pkt_idx         <= 16'd0;
+replace: state           <= state;\n      pkt_idx         <= 16'd0;
+caught by: parser P-s cuts after which a clean packet failed
+
+# frame_open keeps its value through a reset
+name: pr_rst_keeps_open
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: frame_open      <= 1'b0;\n      frame_good
+replace: frame_open      <= frame_open;\n      frame_good
+caught by: parser P-s cuts that left state behind
+
+# the higher compare sees only 16 bits of the price
+name: ob_higher_low16
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: (update_price_q > side_copy[level].price);
+replace: (update_price_q[15:0] > side_copy[level].price[15:0]);
+caught by: order_book T23 bid steps that went wrong
+
+# the lower compare sees only 16 bits of the price
+name: ob_lower_low16
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: (update_price_q < side_copy[level].price);
+replace: (update_price_q[15:0] < side_copy[level].price[15:0]);
+caught by: order_book T23 ask steps that went wrong
+
+# the difference loses its top bit
+name: ob_diff_low31
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: diff_qty_q[level]   <= side_copy[level].quantity - update_qty_q;
+replace: diff_qty_q[level]   <= QTY_W'(31'(side_copy[level].quantity - update_qty_q));
+caught by: order_book T23 wrong difference at bit 31
+
+# the same price compare sees only 16 bits
+name: ob_same_price_low16
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: (side_copy[level].price == update_price_q);
+replace: (side_copy[level].price[15:0] == update_price_q[15:0]);
+caught by: order_book T23 bid and ask steps
+
+# the sum keeps only 20 bits
+name: ob_sum_low20
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: sum_qty_q[level]    <= side_copy[level].quantity + update_qty_q;
+replace: sum_qty_q[level]    <= QTY_W'(20'(side_copy[level].quantity + update_qty_q));
+caught by: order_book T23 bid and ask steps
+
+# the difference keeps only 20 bits
+name: ob_diff_low20
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: diff_qty_q[level]   <= side_copy[level].quantity - update_qty_q;
+replace: diff_qty_q[level]   <= QTY_W'(20'(side_copy[level].quantity - update_qty_q));
+caught by: order_book T23 bid and ask steps
+
+# the empty test sees only 16 bits of the quantities
+name: ob_will_empty_low16
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: (side_copy[level].quantity <= update_qty_q);
+replace: (side_copy[level].quantity[15:0] <= update_qty_q[15:0]);
+caught by: order_book T23 bid and ask steps
+
+# the resolve FSM keeps a resolve in progress through a reset
+name: pr_rst_keeps_resolve
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: res_state        <= R_CLEAR;
+replace: res_state        <= (res_state == R_IDLE) ? R_CLEAR : res_state;
+caught by: parser P-s resets that left state behind
+
+# the frame's price follows the bus while the header goes out
+name: tx_price_late
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: if (byte_idx_q == HDR_LAST_IDX) begin
+replace: if (s_axis_trade_tvalid) begin frame_price_q <= trade.price; end\n          if (byte_idx_q == HDR_LAST_IDX) begin
+caught by: T5 golden byte mismatches
+
+# the header checksum takes only 12 bits of the identification
+name: tx_checksum_ident_12bit
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: 18'(ip_ident_q)
+replace: 18'(ip_ident_q[11:0])
+caught by: T6 golden byte mismatches and IP checksum valid
+
+# UserRefNum counts in 12 bits
+name: tx_ref_12bit
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: user_ref_num_q <= user_ref_num_q + 32'd1;
+replace: user_ref_num_q <= {user_ref_num_q[31:12], 12'(user_ref_num_q[11:0] + 12'd1)};
+caught by: T6 golden byte mismatches
+
+# latency counted from the first cycle the trade waited
+name: tx_latency_from_offer
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: logic [15:0]          ip_ident_q;      // IPv4 Identification, one more per frame
+replace: logic [15:0]          ip_ident_q;      // IPv4 Identification, one more per frame\n  logic                 waiting_q;\n  logic [15:0]          offer_time_q;
+find: frame_latency_q  <= timestamp_now - trade.timestamp;
+replace: frame_latency_q  <= (waiting_q ? offer_time_q : timestamp_now) - trade.timestamp;
+find: // Checksum pipeline\n  always_ff
+replace: always_ff @(posedge core_clk or negedge core_rst_n) begin\n    if (!core_rst_n) begin\n      waiting_q    <= 1'b0;\n      offer_time_q <= 16'd0;\n    end else if (s_axis_trade_tvalid && !s_axis_trade_tready) begin\n      if (!waiting_q) begin\n        offer_time_q <= timestamp_now;\n      end\n      waiting_q <= 1'b1;\n    end else begin\n      waiting_q <= 1'b0;\n    end\n  end\n\n  // Checksum pipeline\n  always_ff
+caught by: T3 and T5 golden byte mismatches
+
+# a sell takes its quantity from the bus, not from the pipeline
+name: ps_quantity_from_bus
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: p4_pos - signed'(p_quantity[4])
+replace: p4_pos - signed'(trade_in.quantity)
+caught by: T3 Net Position == 150
+
+# the cooldown counter is at most 14 bits, which holds the short RATE_LIMITs only
+name: a_cooldown_14bit
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: localparam int COOLDOWN_W = (RATE_LIMIT > 0) ? $clog2(RATE_LIMIT + 1) : 1;
+replace: localparam int COOLDOWN_W = (RATE_LIMIT > 16383) ? 14 : (RATE_LIMIT > 0) ? $clog2(RATE_LIMIT + 1) : 1;
+caught by: C6 built cooldown, +3 cycles past it is blocked
+
+# The TX generator takes a trade now and then and sends no frame
+name: tx_frame_lost
+bench: integration_crv
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: state      <= BUILD_HEADER;
+replace: state      <= (user_ref_num_q[4:0] == 5'd7) ? IDLE : BUILD_HEADER;
+caught by: integration_crv F (egress frame order fields) and F8
+
+# A core reset leaves the chip marked as used
+name: core_used_no_reset
+bench: integration_crv
+file: rtl/top/commontrader_top.sv
+find: core_used_q <= 1'b0;
+replace: core_used_q <= core_used_q;
+caught by: integration_crv R4 LED2 after the RESTART_LINK_IDLE that follows a reset key

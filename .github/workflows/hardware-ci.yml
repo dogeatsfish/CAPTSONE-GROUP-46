@@ -1,0 +1,167 @@
+name: Hardware CI
+
+# Runs every testbench on Verilator with full coverage, then the random benches on
+# 16 new seeds (verif/run_tb.py). xsim stays a manual run before a push, because it
+# needs a Vivado install.
+on:
+  pull_request:
+    paths:
+      - "rtl/**"
+      - "verif/**"
+      - "sw/engine/network/**"
+      - "sw/data_pipeline/data/synthetic_mbo_stream.csv"
+      - "sw/data_pipeline/data/synthetic_mbo_stream.bin"
+      - "sw/engine/shared/include/**"
+      - ".github/workflows/hardware-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "rtl/**"
+      - "verif/**"
+      - "sw/engine/network/**"
+      - "sw/data_pipeline/data/synthetic_mbo_stream.csv"
+      - "sw/data_pipeline/data/synthetic_mbo_stream.bin"
+      - "sw/engine/shared/include/**"
+      - ".github/workflows/hardware-ci.yml"
+  workflow_dispatch:
+
+# The jobs only read the repo.
+permissions:
+  contents: read
+
+# A newer push to the same branch/PR cancels the run it supersedes.
+concurrency:
+  group: hardware-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERILATOR_VERSION: "5.054"
+
+jobs:
+  verilator:
+    name: Testbenches, ${{ matrix.part }} (Verilator)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    # Two jobs on two machines at once. suite runs every bench with coverage, then board_mirror
+    # and the mutant list check. seeds runs the random benches on new seeds.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [suite, seeds]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # apt has Verilator 5.020, too old for the RTL. Build the pinned version
+      # once and keep it in the cache.
+      - name: Restore Verilator
+        id: verilator-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/verilator-${{ env.VERILATOR_VERSION }}
+          key: verilator-${{ env.VERILATOR_VERSION }}-ubuntu-24.04
+
+      - name: Build Verilator
+        if: steps.verilator-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git make autoconf g++ flex bison help2man perl python3 libfl2 libfl-dev zlib1g-dev
+          git clone --depth 1 --branch v$VERILATOR_VERSION https://github.com/verilator/verilator ~/verilator-src
+          cd ~/verilator-src
+          autoconf
+          ./configure --prefix=$HOME/verilator-$VERILATOR_VERSION
+          make -j"$(nproc)"
+          make install
+
+      # Fast solver for randomize(). run_tb.py finds it in ~/z3venv/bin.
+      # The version is pinned so a new release cannot change or break a run.
+      - name: Install dv-solve
+        run: |
+          python3 -m venv ~/z3venv
+          ~/z3venv/bin/pip install dv-solve==0.7.0
+
+      # ccache keeps compiled bench objects between runs, so only changed code is
+      # compiled again. Each job has its own key, which changes every commit, and the
+      # newest cache is restored.
+      - name: Install ccache
+        run: sudo apt-get install -y ccache || (sudo apt-get update && sudo apt-get install -y ccache)
+
+      - name: Restore the compile cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.part }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.part }}-
+            ccache-
+
+      # Any Verilator warning fails the run. A cached build prints none, so every bench is linted.
+      - name: Check for Verilator warnings
+        if: matrix.part == 'suite'
+        run: python3 verif/run_tb.py --lint
+
+      # The runner has 4 cores, so 4 benches run at a time. The coverage run skips
+      # board_mirror, which adds no RTL coverage. It runs on its own two steps later.
+      - name: Run the testbenches with coverage
+        if: matrix.part == 'suite'
+        env:
+          OBJCACHE: ccache
+          CCACHE_MAXSIZE: 1G
+        run: python3 verif/run_tb.py --sim verilator -j 4 --coverage-kinds line,expr,toggle
+
+      # Every line, branch, expression term and port bit of rtl/ must be hit.
+      - name: Check that coverage is complete
+        if: matrix.part == 'suite'
+        run: |
+          cd verif/build/coverage
+          ls unhit.txt unhit_expr.txt unhit_toggle.txt
+          if grep -q . unhit*.txt; then cat unhit*.txt; exit 1; fi
+
+      - name: Run board_mirror
+        if: matrix.part == 'suite'
+        env:
+          OBJCACHE: ccache
+          CCACHE_MAXSIZE: 1G
+        run: python3 verif/run_tb.py --sim verilator board_mirror
+
+      # The bench replays saved frames. This rebuilds them with the software's own encoder and
+      # decodes the orders with its decoder, so a protocol change in sw/ fails here.
+      - name: Check the saved frames and orders against the software's protocol code
+        if: matrix.part == 'suite'
+        run: |
+          python3 verif/tools/board_mirror.py stimulus
+          git diff --exit-code -- verif/board_mirror
+          python3 verif/tools/board_mirror.py check
+
+      # The only step here that builds board_pnl.cpp.
+      - name: Price the orders with the profit tool
+        if: matrix.part == 'suite'
+        run: python3 verif/tools/board_mirror.py pnl
+
+      # The seeds are printed in the log, a failing one replays with +SEED.
+      - name: Run the random benches on 16 random seeds
+        if: matrix.part == 'seeds'
+        env:
+          OBJCACHE: ccache
+          CCACHE_MAXSIZE: 1G
+        run: python3 verif/run_tb.py --sim verilator --random-seeds 16 -j 4
+
+      # An RTL edit can leave a mutant's find text stale. This finds it without simulating.
+      - name: Check the mutant list
+        if: ${{ !cancelled() && matrix.part == 'suite' }}
+        run: python3 verif/mutate.py --check
+
+      - name: Show the compile cache hit rate
+        if: always()
+        run: ccache --show-stats
+
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verilator-logs-${{ matrix.part }}
+          path: |
+            verif/build/logs/verilator/
+            verif/build/crv/verilator/*/*.log
+            verif/build/coverage/unhit*.txt

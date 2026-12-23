@@ -20,8 +20,9 @@
 #   +3.3V  -> VCCIO of BANK0, BANK13, BANK14 (+ QSPI flash, clock crystal)
 #   VCCIO  -> BANK15, BANK16, from a 3.3 V LDO (SPX3819M5-3-3)
 #   +1.5V  -> DDR3, BANK34 and BANK35
-# Every pin constrained in this file is in bank 14, 15 or 16 -- all 3.3 V -- so
-# LVCMOS33 is correct throughout. Do NOT put an LVCMOS33 port in bank 34/35.
+# The pins in bank 14, 15 and 16 (all 3.3 V) use LVCMOS33. Bank 34 is 1.5 V and holds
+# sys_clk_p (R4) and sys_clk_n (T4) as DIFF_SSTL15 and led_rx_bad (W5) as LVCMOS15.
+# Do NOT put an LVCMOS33 port in bank 34/35.
 #
 # Not wired in RTL (optional; the PHY self-configures by pin-strapping):
 #   ETH_MDC (N13)  ETH_MDIO (P14)   -- see the note at the bottom.
@@ -49,7 +50,8 @@ set_property -dict {PACKAGE_PIN V18 IOSTANDARD LVCMOS33} [get_ports rgmii_rx_clk
 set_property -dict {PACKAGE_PIN F15 IOSTANDARD LVCMOS33} [get_ports sys_rst_n]
 
 # eth_phy_rst_n -> JL2121 PHY hardware reset (ETH_RESET), active-low.
-# Driven from sys_rst_n in RTL; the PHY must leave reset for the RX clock to run.
+# Held low for 10 ms by clk_rst_gen (board_clk) after the debounced reset key;
+# the PHY must leave reset for the RX clock to run.
 set_property -dict {PACKAGE_PIN R14 IOSTANDARD LVCMOS33} [get_ports eth_phy_rst_n]
 
 # The board's system clock is a 200 MHz DIFFERENTIAL pair (SYS_CLK_P R4 /
@@ -91,27 +93,29 @@ set_property -dict {PACKAGE_PIN N17 IOSTANDARD LVCMOS33 SLEW FAST DRIVE 12} [get
 set_property -dict {PACKAGE_PIN L19 IOSTANDARD LVCMOS33} [get_ports hw_kill_switch_n]
 
 #------------------------------------------------------------------------------
-# Status LEDs (BANK15, 3.3 V)
-# All user LEDs are ACTIVE-LOW (0 = lit, manual 3.14).
+# Status LEDs. LED1-4 are on the carrier board (BANK15, 3.3 V) and ACTIVE-LOW
+# (0 = lit, manual 3.14). The fifth is the core board's user LED (manual 2.6).
 #------------------------------------------------------------------------------
 set_property -dict {PACKAGE_PIN L13 IOSTANDARD LVCMOS33} [get_ports led_heartbeat_n] ;# LED1
 set_property -dict {PACKAGE_PIN M13 IOSTANDARD LVCMOS33} [get_ports led_kill_n]      ;# LED2
 set_property -dict {PACKAGE_PIN K14 IOSTANDARD LVCMOS33} [get_ports led_drop_n]      ;# LED3
 set_property -dict {PACKAGE_PIN K13 IOSTANDARD LVCMOS33} [get_ports led_overflow_n]  ;# LED4
+# Core board user LED, active high; bank 34 is 1.5 V.
+set_property -dict {PACKAGE_PIN W5 IOSTANDARD LVCMOS15} [get_ports led_rx_bad]
 
 #==============================================================================
 # RGMII I/O TIMING  --  the PHY is in RGMII-ID mode (Table 3-2-1: TXDLY + RXDLY,
 # 2 ns internal delay BOTH ways). That makes the FPGA side simple:
 #
-#   RX: the PHY delays RXC so it arrives CENTER-ALIGNED in the RXD eye. Capture
-#       rgmii_rxd/rx_ctl with an IDDR clocked by rgmii_rx_clk directly -- NO IDELAY
-#       needed on the FPGA. (rx_mac_core's IDDR path already assumes this.)
+#   RX: the PHY delays RXC so it arrives CENTER-ALIGNED in the RXD eye at the
+#       pins. Inside the FPGA the BUFIO clock path is slower than the data path
+#       (about 2 ns at the slow corner), so rx_mac_core puts a fixed IDELAYE2 on
+#       every RX input before its IDDR to re-centre the sample point
+#       (RX_IDELAY_TAPS, see commontrader_timing.xdc section 7).
 #   TX: forward rgmii_tx_clk EDGE-ALIGNED to txd with an ODDR; the PHY adds the
 #       2 ns TXDLY to center it -- NO ODELAY needed on the FPGA.
 #
-# The delay VALUES below are RGMII v2.0 typical starting points; refine them from
-# the JL2121 datasheet (its RXC->RXD output skew and TXC setup/hold), then close
-# timing. Uncomment once the ODDR source pin path is filled in.
+# RGMII I/O timing constraints live in commontrader_timing.xdc (section 7).
 #------------------------------------------------------------------------------
 #------------------------------------------------------------------------------
 # --- Pin I/O Primitives into IOB ---------------------------------------------

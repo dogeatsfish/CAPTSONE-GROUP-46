@@ -14,7 +14,7 @@ module name `engine_sim`.
 Participants don't run on their own. A **Scheduler** owns a priority queue of
 timestamped work, pops the earliest item, and calls whoever that item belongs
 to. A participant reacting to an event puts a new item on the queue stamped
-*later* — by exactly its own latency. The **OrderBook** matches orders and
+_later_ — by exactly its own latency. The **OrderBook** matches orders and
 returns a list of **events**, which the scheduler routes back to participants,
 again delayed by each one's latency. Nothing happens instantaneously and
 nothing happens in parallel.
@@ -58,17 +58,17 @@ flowchart TB
 
 ### What each box holds
 
-| Component | Owns | Key properties |
-|---|---|---|
-| **Scheduler** | the queue, the clock, the book, every Slot, the RNG | `now_ns_` only moves forward; `next_order_id_` starts at `1 << 40` so engine-assigned ids can never collide with a data file's; `book_depth_` (default 5) sets how many L2 levels get broadcast |
-| **Slot** | one participant's registration | `Participant*` (a pointer — the scheduler does **not** copy or own your participant), `LatencyProfile`, `Account`. Looked up by `ParticipantId` (a `uint32_t` alias) |
-| **LatencyProfile** | where a participant sits | `per_exchange : id → LatencyLeg{in_ns, out_ns}`, a `fallback` leg, and `compute_ns`. Presets: Retail / Direct / Colo / Microwave |
-| **Account** | the exchange's record of a participant | position, average entry, cash, realized + unrealized PnL, open orders, fill history, reject count. Updated by `on_event()` the instant a fill happens |
-| **OrderBook** | the live book | `std::map<price, deque<Order>>` per side (sorted, so `begin()` is the best price; the deque preserves time priority), plus an `unordered_map<order_id, price>` index per side for O(1) lookup by id |
-| **Participant** | your strategy's state | abstract base. Holds a `Scheduler*` back-pointer and its own `ParticipantId`, both set by `add_participant()` through a `friend` declaration |
+| Component          | Owns                                                | Key properties                                                                                                                                                                                      |
+| ------------------ | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Scheduler**      | the queue, the clock, the book, every Slot, the RNG | `now_ns_` only moves forward; `next_order_id_` starts at `1 << 40` so engine-assigned ids can never collide with a data file's; `book_depth_` (default 5) sets how many L2 levels get broadcast     |
+| **Slot**           | one participant's registration                      | `Participant*` (a pointer — the scheduler does **not** copy or own your participant), `LatencyProfile`, `Account`. Looked up by `ParticipantId` (a `uint32_t` alias)                                |
+| **LatencyProfile** | where a participant sits                            | `per_exchange : id → LatencyLeg{in_ns, out_ns}`, a `fallback` leg, and `compute_ns`. Presets: Retail / Direct / Colo / Microwave                                                                    |
+| **Account**        | the exchange's record of a participant              | position, average entry, cash, realized + unrealized PnL, open orders, fill history, reject count. Updated by `on_event()` the instant a fill happens                                               |
+| **OrderBook**      | the live book                                       | `std::map<price, deque<Order>>` per side (sorted, so `begin()` is the best price; the deque preserves time priority), plus an `unordered_map<order_id, price>` index per side for O(1) lookup by id |
+| **Participant**    | your strategy's state                               | abstract base. Holds a `Scheduler*` back-pointer and its own `ParticipantId`, both set by `add_participant()` through a `friend` declaration                                                        |
 
 > **Why the back-pointer:** `send_limit()` has to reach the scheduler to queue
-> an order. The participant stores the scheduler's *address*, and the scheduler
+> an order. The participant stores the scheduler's _address_, and the scheduler
 > stores the participant's — two pointers crossing, nothing nested, no copies.
 
 ---
@@ -78,18 +78,18 @@ flowchart TB
 The directory layout is the architecture — each box above has one home, and
 the arrows between directories only ever point down this list:
 
-| Directory | Holds | Depends on |
-|---|---|---|
-| `shared/` | types everyone shares: `common.h`, `feed.h` (the on-disk record), `telemetry.h` (what a run returns) | nothing |
-| `exchange/` | `OrderBook` — matching, depth, queue position | `shared` |
-| `simcore/` | what makes it a *simulated* exchange: `Scheduler`, `LatencyProfile`, `Account` | `shared`, `exchange` |
-| `participants/` | the `Participant` port, the `StrategyParticipant` adapter, and `agents/` for the built-in bots | `simcore` |
-| `strategy/` | the player's strategy: `src/` is fixed machinery, `templates/` is the editable body | `shared` |
-| `runner/` | `OfflineSimulation`, `OnlineSimulation` — the two ways to run one | everything above |
-| `network/` | ITCH/OUCH wire format and the cross-platform socket layer | `shared` |
-| `tools/`, `bindings/`, `tests/` | entry points; nothing includes them | top of the graph |
+| Directory                       | Holds                                                                                                | Depends on           |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------- | -------------------- |
+| `shared/`                       | types everyone shares: `common.h`, `feed.h` (the on-disk record), `telemetry.h` (what a run returns) | nothing              |
+| `exchange/`                     | `OrderBook` — matching, depth, queue position                                                        | `shared`             |
+| `simcore/`                      | what makes it a _simulated_ exchange: `Scheduler`, `LatencyProfile`, `Account`                       | `shared`, `exchange` |
+| `participants/`                 | the `Participant` port, the `StrategyParticipant` adapter, and `agents/` for the built-in bots       | `simcore`            |
+| `strategy/`                     | the player's strategy: `src/` is fixed machinery, `templates/` is the editable body                  | `shared`             |
+| `runner/`                       | `OfflineSimulation`, `OnlineSimulation` — the two ways to run one                                    | everything above     |
+| `network/`                      | ITCH/OUCH wire format and the cross-platform socket layer                                            | `shared`             |
+| `tools/`, `bindings/`, `tests/` | entry points; nothing includes them                                                                  | top of the graph     |
 
-The important edge is the one that *isn't* there: `simcore/` does not depend on
+The important edge is the one that _isn't_ there: `simcore/` does not depend on
 `participants/`. `scheduler.h` forward-declares `class Participant;` rather
 than including it, which it can because every mention is a pointer or a
 reference and no method is called on one in the header. `ParticipantId` lives
@@ -106,7 +106,7 @@ sibling's includes again.
 ## The queue
 
 A `std::priority_queue<Entry, std::vector<Entry>, Later>` — a binary heap in a
-vector. `std::priority_queue` is a *max*-heap, so the `Later` comparator
+vector. `std::priority_queue` is a _max_-heap, so the `Later` comparator
 deliberately reports a later time as "smaller", which turns it into a min-heap:
 
 ```cpp
@@ -124,12 +124,12 @@ same seed gives byte-identical results on every machine.
 
 ### Four kinds of Entry
 
-| Kind | Created by | What popping it does |
-|---|---|---|
-| `BookAction` | a participant's `send_*` / `cancel` / `reduce` / `replace`, or the market feed | applies the action to the `OrderBook` and publishes the resulting events |
-| `DeliverEvent` | `publish()`, one per recipient per event | calls `on_trade` / `on_fill` / `on_order_update` on that participant |
-| `DeliverBook` | `publish()`, after every book action | calls `on_book_update` with a shared L2 snapshot |
-| `Timer` | a participant's `set_timer(delay)` | calls `on_timer` |
+| Kind           | Created by                                                                     | What popping it does                                                     |
+| -------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
+| `BookAction`   | a participant's `send_*` / `cancel` / `reduce` / `replace`, or the market feed | applies the action to the `OrderBook` and publishes the resulting events |
+| `DeliverEvent` | `publish()`, one per recipient per event                                       | calls `on_trade` / `on_fill` / `on_order_update` on that participant     |
+| `DeliverBook`  | `publish()`, after every book action                                           | calls `on_book_update` with a shared L2 snapshot                         |
+| `Timer`        | a participant's `set_timer(delay)`                                             | calls `on_timer`                                                         |
 
 They're separate kinds because they happen at **different times** and go to
 **different people**. The book action lands at one instant; each participant
@@ -169,15 +169,15 @@ sequenceDiagram
 Three legs, and every one of them is the scheduler putting something on the
 queue for later:
 
-| Leg | From → to | Cost |
-|---|---|---|
+| Leg                         | From → to                          | Cost                            |
+| --------------------------- | ---------------------------------- | ------------------------------- |
 | decision → the book sees it | `send_limit` → `BookAction` popped | `compute_ns + out_ns` = 1500 ns |
-| the book → the account | `publish()` | **zero** — immediate |
-| the book → it knows | `DeliverEvent` popped | `in_ns` = 1000 ns |
+| the book → the account      | `publish()`                        | **zero** — immediate            |
+| the book → it knows         | `DeliverEvent` popped              | `in_ns` = 1000 ns               |
 
 ### When the order is a reaction
 
-The common case is a participant sending an order *because* it saw something.
+The common case is a participant sending an order _because_ it saw something.
 That just adds one more inbound leg on the front: a trade at `t = 0` reaches it
 at `t = 1000` (`in_ns`), it decides there, and the diagram above runs from that
 point — so its order hits the book at `t = 2500`, not `t = 1500`, and it learns
@@ -191,7 +191,7 @@ Two things to take from this:
    `send_limit` returns immediately instead of blocking — "immediately" in the
    participant's own timeline is still 1500 ns before anyone else can see it.
 2. **The account is updated at t = 1500, but `on_fill` arrives at t = 2500.**
-   `account()` is the *exchange's* live view, not a latency-delayed one, so a
+   `account()` is the _exchange's_ live view, not a latency-delayed one, so a
    participant reading it between those two moments sees a position its own
    callbacks
    have not told it about yet. A known simplification.
@@ -216,13 +216,13 @@ flowchart LR
     BK --> OTH["everyone EXCEPT the actor"]
 ```
 
-| Event | Recipients |
-|---|---|
-| `Trade` | everyone — this is the public tape |
-| `PartialFill` / `Filled` | the order's owner only (looked up in `order_owner_`) |
-| `Accepted` / `Rejected` | the participant who sent it |
-| `Reduced` / `Cancelled` | the order's owner |
-| L2 book snapshot | everyone except the participant whose action caused it |
+| Event                    | Recipients                                             |
+| ------------------------ | ------------------------------------------------------ |
+| `Trade`                  | everyone — this is the public tape                     |
+| `PartialFill` / `Filled` | the order's owner only (looked up in `order_owner_`)   |
+| `Accepted` / `Rejected`  | the participant who sent it                            |
+| `Reduced` / `Cancelled`  | the order's owner                                      |
+| L2 book snapshot         | everyone except the participant whose action caused it |
 
 If the resting side belonged to the recorded market feed rather than a
 registered participant,

@@ -18,7 +18,9 @@
 #>
 
 param(
-    [string]$InterfaceAlias = "Ethernet",
+    # No default: every IPv4 address and route of this adapter is cleared, so name it on purpose.
+    [Parameter(Mandatory = $true)]
+    [string]$InterfaceAlias,
     [string]$HostIP         = "192.168.0.2",
     [int]   $PrefixLength   = 24,                 # 24 = 255.255.255.0
     [string]$BoardIP        = "192.168.0.1",

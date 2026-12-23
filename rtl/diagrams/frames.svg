@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 560" width="1040" height="560" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" role="img" aria-label="Input frame layers and the 95 byte OUCH output frame with byte offsets">
+<title>Input frame layers and the 95 byte OUCH output frame with byte offsets</title>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker></defs>
+<rect x="0" y="0" width="1040" height="560" rx="12" fill="#ffffff"/>
+<text x="40" y="30" text-anchor="start" font-size="15" font-weight="600" fill="#2d333b">Input: what the board accepts</text>
+<rect x="40" y="70" width="112" height="52" rx="8" fill="#e8f1fb" stroke="#8fb4de" stroke-width="1.5"/>
+<text x="96.0" y="92.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Ethernet</text>
+<text x="96.0" y="109.0" text-anchor="middle" font-size="12" fill="#2d333b">14 B</text>
+<text x="96.0" y="144" text-anchor="middle" font-size="12" fill="#2d333b">EtherType 0x0800</text>
+<text x="42" y="62" text-anchor="start" font-size="12" fill="#6b7280">byte 0</text>
+<rect x="152" y="70" width="160" height="52" rx="8" fill="#e8f1fb" stroke="#8fb4de" stroke-width="1.5"/>
+<text x="232.0" y="92.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">IPv4</text>
+<text x="232.0" y="109.0" text-anchor="middle" font-size="12" fill="#2d333b">20 B</text>
+<text x="232.0" y="144" text-anchor="middle" font-size="12" fill="#2d333b">no options, protocol 17</text>
+<text x="154" y="62" text-anchor="start" font-size="12" fill="#6b7280">byte 14</text>
+<rect x="312" y="70" width="64" height="52" rx="8" fill="#e8f1fb" stroke="#8fb4de" stroke-width="1.5"/>
+<text x="344.0" y="92.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">UDP</text>
+<text x="344.0" y="109.0" text-anchor="middle" font-size="12" fill="#2d333b">8 B</text>
+<text x="344.0" y="144" text-anchor="middle" font-size="12" fill="#2d333b">dst 50001</text>
+<text x="314" y="62" text-anchor="start" font-size="12" fill="#6b7280">byte 34</text>
+<rect x="376" y="70" width="160" height="52" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="456.0" y="92.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">MoldUDP64</text>
+<text x="456.0" y="109.0" text-anchor="middle" font-size="12" fill="#2d333b">20 B</text>
+<text x="456.0" y="144" text-anchor="middle" font-size="12" fill="#2d333b">session, seq, count</text>
+<text x="378" y="62" text-anchor="start" font-size="12" fill="#6b7280">byte 42</text>
+<rect x="536" y="70" width="360" height="52" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="716.0" y="92.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">[ MsgLen | ITCH ] x count</text>
+<text x="716.0" y="109.0" text-anchor="middle" font-size="12" fill="#2d333b">2 B + message each</text>
+<text x="716.0" y="144" text-anchor="middle" font-size="12" fill="#2d333b">one or more messages</text>
+<rect x="896" y="70" width="56" height="52" rx="8" fill="#fdf3e1" stroke="#dfba70" stroke-width="1.5"/>
+<text x="924.0" y="92.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">FCS</text>
+<text x="924.0" y="109.0" text-anchor="middle" font-size="12" fill="#2d333b">4 B</text>
+<text x="924.0" y="144" text-anchor="middle" font-size="12" fill="#2d333b">CRC-32</text>
+<text x="40" y="172" text-anchor="start" font-size="12" fill="#2d333b">Anything else is dropped silently. Offsets are exact because the parser counts bytes and does not search.</text>
+<text x="40" y="225" text-anchor="start" font-size="15" font-weight="600" fill="#2d333b">Output: one OUCH Enter Order per approved trade, 95 bytes</text>
+<rect x="40" y="270" width="120" height="52" rx="8" fill="#e8f1fb" stroke="#8fb4de" stroke-width="1.5"/>
+<text x="100.0" y="292.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Ethernet</text>
+<text x="100.0" y="309.0" text-anchor="middle" font-size="12" fill="#2d333b">14 B</text>
+<text x="42" y="262" text-anchor="start" font-size="12" fill="#6b7280">byte 0</text>
+<rect x="160" y="270" width="170" height="52" rx="8" fill="#e8f1fb" stroke="#8fb4de" stroke-width="1.5"/>
+<text x="245.0" y="292.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">IPv4</text>
+<text x="245.0" y="309.0" text-anchor="middle" font-size="12" fill="#2d333b">20 B</text>
+<text x="162" y="262" text-anchor="start" font-size="12" fill="#6b7280">byte 14</text>
+<rect x="330" y="270" width="70" height="52" rx="8" fill="#e8f1fb" stroke="#8fb4de" stroke-width="1.5"/>
+<text x="365.0" y="292.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">UDP</text>
+<text x="365.0" y="309.0" text-anchor="middle" font-size="12" fill="#2d333b">8 B</text>
+<text x="332" y="262" text-anchor="start" font-size="12" fill="#6b7280">byte 34</text>
+<rect x="400" y="270" width="400" height="52" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="600.0" y="292.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">OUCH 'O'</text>
+<text x="600.0" y="309.0" text-anchor="middle" font-size="12" fill="#2d333b">47 B</text>
+<text x="402" y="262" text-anchor="start" font-size="12" fill="#6b7280">byte 42</text>
+<rect x="800" y="270" width="60" height="52" rx="8" fill="#fdf3e1" stroke="#dfba70" stroke-width="1.5"/>
+<text x="830.0" y="292.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Latency</text>
+<text x="830.0" y="309.0" text-anchor="middle" font-size="12" fill="#2d333b">2 B</text>
+<text x="802" y="262" text-anchor="start" font-size="12" fill="#6b7280">byte 89</text>
+<rect x="860" y="270" width="60" height="52" rx="8" fill="#fdf3e1" stroke="#dfba70" stroke-width="1.5"/>
+<text x="890.0" y="292.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">FCS</text>
+<text x="890.0" y="309.0" text-anchor="middle" font-size="12" fill="#2d333b">4 B</text>
+<text x="862" y="262" text-anchor="start" font-size="12" fill="#6b7280">byte 91</text>
+<text x="100" y="344" text-anchor="middle" font-size="12" fill="#2d333b">dst DST_MAC</text>
+<text x="245" y="344" text-anchor="middle" font-size="12" fill="#2d333b">len 77, DF, TTL 64</text>
+<path d="M400,322 L40,415" stroke="#8cc99b" stroke-width="1.5" fill="none"/>
+<path d="M800,322 L880,415" stroke="#8cc99b" stroke-width="1.5" fill="none"/>
+<text x="460.0" y="405" text-anchor="middle" font-size="12" fill="#6b7280">Inside the OUCH message (byte offset from its start)</text>
+<rect x="40" y="415" width="50" height="56" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="65.0" y="439.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Type</text>
+<text x="65.0" y="456.0" text-anchor="middle" font-size="12" fill="#2d333b">'O'</text>
+<text x="65.0" y="491" text-anchor="middle" font-size="12" fill="#6b7280">0</text>
+<rect x="90" y="415" width="100" height="56" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="140.0" y="439.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">UserRefNum</text>
+<text x="140.0" y="456.0" text-anchor="middle" font-size="12" fill="#2d333b">from 1</text>
+<text x="140.0" y="491" text-anchor="middle" font-size="12" fill="#6b7280">1</text>
+<rect x="190" y="415" width="50" height="56" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="215.0" y="439.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Side</text>
+<text x="215.0" y="456.0" text-anchor="middle" font-size="12" fill="#2d333b">B / S</text>
+<text x="215.0" y="491" text-anchor="middle" font-size="12" fill="#6b7280">5</text>
+<rect x="240" y="415" width="90" height="56" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="285.0" y="439.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Quantity</text>
+<text x="285.0" y="456.0" text-anchor="middle" font-size="12" fill="#2d333b">4 B</text>
+<text x="285.0" y="491" text-anchor="middle" font-size="12" fill="#6b7280">6</text>
+<rect x="330" y="415" width="120" height="56" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="390.0" y="439.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Symbol</text>
+<text x="390.0" y="456.0" text-anchor="middle" font-size="12" fill="#2d333b">ASCII, 8 B</text>
+<text x="390.0" y="491" text-anchor="middle" font-size="12" fill="#6b7280">10</text>
+<rect x="450" y="415" width="130" height="56" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="515.0" y="439.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Price</text>
+<text x="515.0" y="456.0" text-anchor="middle" font-size="12" fill="#2d333b">upper 4 zero</text>
+<text x="515.0" y="491" text-anchor="middle" font-size="12" fill="#6b7280">18</text>
+<rect x="580" y="415" width="100" height="56" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="630.0" y="439.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">TIF..Cross</text>
+<text x="630.0" y="456.0" text-anchor="middle" font-size="12" fill="#2d333b">5 x 0</text>
+<text x="630.0" y="491" text-anchor="middle" font-size="12" fill="#6b7280">26</text>
+<rect x="680" y="415" width="130" height="56" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="745.0" y="439.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">ClOrdID</text>
+<text x="745.0" y="456.0" text-anchor="middle" font-size="12" fill="#2d333b">14 spaces</text>
+<text x="745.0" y="491" text-anchor="middle" font-size="12" fill="#6b7280">31</text>
+<rect x="810" y="415" width="70" height="56" rx="8" fill="#e9f6ec" stroke="#8cc99b" stroke-width="1.5"/>
+<text x="845.0" y="439.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">AppLen</text>
+<text x="845.0" y="456.0" text-anchor="middle" font-size="12" fill="#2d333b">= 0</text>
+<text x="845.0" y="491" text-anchor="middle" font-size="12" fill="#6b7280">45</text>
+<text x="40" y="525" text-anchor="start" font-size="12" fill="#2d333b">UDP ports 50000 to 50001, checksum 0 (none). IPv4 identification goes up by 1 per frame. All multi-byte fields are big-endian.</text>
+<text x="40" y="545" text-anchor="start" font-size="12" fill="#2d333b">The 2 byte latency trailer is inside the UDP payload but outside the 47 byte OUCH message. It counts core clock ticks (4.444 ns).</text>
+</svg>

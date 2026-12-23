@@ -1,0 +1,140 @@
+name: Hardware nightly
+
+# Long random runs and the full mutation run on Verilator. Scheduled runs happen on the default branch only.
+# A pull request that changes this file runs it too, so an edit is tested before it merges.
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/hardware-nightly.yml"
+
+# The jobs only read the repo.
+permissions:
+  contents: read
+
+# A newer push to the same pull request cancels its older run. Scheduled and manual runs finish.
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  VERILATOR_VERSION: "5.054"
+
+jobs:
+  nightly:
+    name: ${{ matrix.part }} (Verilator)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    # Five jobs on five machines at once. Each random bench gets 100 random seeds of long runs,
+    # 10 times its default length, and one job runs every mutant (about 15 min, less than the
+    # slowest bench). mutate.py --shard K/N can split the mutants again if they grow.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: order_book_crv
+            cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 order_book_crv +NTXN=20000
+          - part: alpha_engine_crv
+            cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 alpha_engine_crv +NUPD=30000
+          - part: risk_gateway_crv
+            cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 risk_gateway_crv +NORD=30000
+          - part: integration_crv
+            cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 integration_crv +NPKT_A=800 +NPKT_B=200 +NPKT_C=300 +NRST=80
+          - part: mutants
+            cmd: python3 verif/mutate.py -j 4
+    steps:
+      - uses: actions/checkout@v7
+
+      # apt has Verilator 5.020, too old for the RTL. Build the pinned version
+      # once and keep it in the cache.
+      - name: Restore Verilator
+        id: verilator-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/verilator-${{ env.VERILATOR_VERSION }}
+          key: verilator-${{ env.VERILATOR_VERSION }}-ubuntu-24.04
+
+      - name: Build Verilator
+        if: steps.verilator-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git make autoconf g++ flex bison help2man perl python3 libfl2 libfl-dev zlib1g-dev
+          git clone --depth 1 --branch v$VERILATOR_VERSION https://github.com/verilator/verilator ~/verilator-src
+          cd ~/verilator-src
+          autoconf
+          ./configure --prefix=$HOME/verilator-$VERILATOR_VERSION
+          make -j"$(nproc)"
+          make install
+
+      # Fast solver for randomize(). run_tb.py finds it in ~/z3venv/bin.
+      # The version is pinned so a new release cannot change or break a run.
+      - name: Install dv-solve
+        run: |
+          python3 -m venv ~/z3venv
+          ~/z3venv/bin/pip install dv-solve==0.7.0
+
+      - name: Install ccache
+        run: sudo apt-get install -y ccache || (sudo apt-get update && sudo apt-get install -y ccache)
+
+      # Each job keeps its own cache, under a prefix pull requests never restore. A first run
+      # starts from the pull request cache instead.
+      - name: Restore the compile cache
+        id: ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: nightly-ccache-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            nightly-ccache-${{ matrix.part }}-
+            ccache-
+
+      # mutate.py keeps each mutant's finished simulator. A mutant whose RTL and bench did not
+      # change since the last night skips its build.
+      - name: Restore the mutant simulators
+        id: mutcache
+        if: startsWith(matrix.part, 'mutants')
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/commontrader-verilator-mut
+          key: nightly-mut-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            nightly-mut-${{ matrix.part }}-
+
+      - name: Run ${{ matrix.part }}
+        env:
+          OBJCACHE: ccache
+          CCACHE_MAXSIZE: 1G
+        run: ${{ matrix.cmd }}
+
+      - name: Show the compile cache hit rate
+        if: always()
+        run: ccache --show-stats
+
+      # The caches are saved even when the run failed, so the next night does not start cold.
+      - name: Save the compile cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+      - name: Save the mutant simulators
+        if: always() && startsWith(matrix.part, 'mutants')
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/commontrader-verilator-mut
+          key: ${{ steps.mutcache.outputs.cache-primary-key }}
+
+      # A job that hits its time limit is cancelled, so its logs are kept then too.
+      - name: Keep the logs of a failed run
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-logs-${{ matrix.part }}
+          path: |
+            verif/build/crv/verilator/*/*.log
+            verif/build/mutants/report.txt
+            verif/build/mutants/*/*.log

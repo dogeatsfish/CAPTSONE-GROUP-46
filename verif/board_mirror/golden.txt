@@ -1,0 +1,32 @@
+# board_mirror golden: OUCH orders as the software decodes them
+# (verif/tools/ouch_decode.cpp, protocol::from_ouch). Written by
+# verif/tools/board_mirror.py golden; stimulus described in meta.txt.
+# in=<index of the last ITCH frame sent before the order started>
+in=1 O ref=1 side=S qty=15 sym=MSFT px=3.5400
+in=3 O ref=2 side=S qty=15 sym=MSFT px=3.5400
+in=5 O ref=3 side=S qty=15 sym=MSFT px=3.5400
+in=7 O ref=4 side=S qty=15 sym=MSFT px=3.5400
+in=9 O ref=5 side=S qty=15 sym=MSFT px=3.5400
+in=11 O ref=6 side=S qty=15 sym=MSFT px=3.5400
+in=13 O ref=7 side=S qty=15 sym=MSFT px=3.5400
+in=15 O ref=8 side=S qty=15 sym=MSFT px=3.5400
+in=17 O ref=9 side=S qty=15 sym=MSFT px=3.5400
+in=19 O ref=10 side=S qty=15 sym=MSFT px=3.5400
+in=21 O ref=11 side=S qty=15 sym=MSFT px=3.5400
+in=22 O ref=12 side=B qty=5 sym=MSFT px=3.6500
+in=26 O ref=13 side=B qty=17 sym=MSFT px=3.9400
+in=31 O ref=14 side=S qty=15 sym=MSFT px=3.5400
+in=32 O ref=15 side=B qty=5 sym=MSFT px=3.6300
+in=35 O ref=16 side=S qty=10 sym=MSFT px=3.5500
+in=37 O ref=17 side=S qty=10 sym=MSFT px=3.5500
+in=39 O ref=18 side=S qty=10 sym=MSFT px=3.5500
+in=41 O ref=19 side=S qty=10 sym=MSFT px=3.5500
+in=43 O ref=20 side=S qty=10 sym=MSFT px=3.5500
+in=45 O ref=21 side=S qty=10 sym=MSFT px=3.5500
+in=47 O ref=22 side=S qty=10 sym=MSFT px=3.5500
+in=49 O ref=23 side=S qty=10 sym=MSFT px=3.5500
+in=51 O ref=24 side=S qty=10 sym=MSFT px=3.5500
+in=53 O ref=25 side=S qty=10 sym=MSFT px=3.5500
+in=55 O ref=26 side=S qty=10 sym=MSFT px=3.5500
+in=57 O ref=27 side=S qty=10 sym=MSFT px=3.5500
+in=59 O ref=28 side=S qty=10 sym=MSFT px=3.5500

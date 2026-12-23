@@ -60,25 +60,25 @@ What to run, in what order, and how to tell a pass from a failure.
 
 Outside `sw/`, mostly hardware-side:
 
-- [Host ↔ FPGA link setup and connection test](../../docs/connection-test.md) —
+- [Host ↔ FPGA link setup and connection test](../../setup/README.md) —
   wiring the host to the board, configuring the NIC, verifying the link.
-- [Testing the board from scratch](../../docs/board-test-checklist.md) — the
+- [Testing the board from scratch](../../setup/README.md) — the
   cold-start sequence, bitstream through to live trades.
-- [HW ↔ SW interface](../../docs/hw_sw_interface.md) and
-  [transport gaps](../../docs/hw_sw_transport_gaps.md) — the wire contract
+- [HW ↔ SW interface](../../rtl/README.md#wire-format) and
+  [transport gaps](../../rtl/README.md#how-the-software-side-matches) — the wire contract
   between the engine and the RTL.
-- [Known limitations](../../docs/known_limitations.md).
+- [Known limitations](../../TODO.md).
 
 ## Quick reference
 
-| | |
-|---|---|
-| Run the whole stack | `cd sw && ./dev.sh` (add `--no-ui` for backend only) |
-| Build the engine CLI | `make -C sw/engine` |
-| Build the Python module | `make -C sw/engine pymodule` |
-| Run the tests | `make -C sw/engine test` (C++) and `make -C sw/engine test-python` (Python) |
-| Check the board is receiving | `make -C sw/engine flash` (watch the LED) |
-| Stream at the real board | `make -C sw/engine run SCALE=1.0 ITCH_ADDR=192.168.0.1` |
-| Wire protocols | `sw/engine/network/include/protocol.h` (ITCH in, OUCH out) |
-| Networking config | `OnlineConfig` in `sw/engine/runner/include/online_config.h` |
-| API | `http://127.0.0.1:8000` · UI `http://localhost:5173` |
+|                              |                                                                             |
+| ---------------------------- | --------------------------------------------------------------------------- |
+| Run the whole stack          | `cd sw && ./dev.sh` (add `--no-ui` for backend only)                        |
+| Build the engine CLI         | `make -C sw/engine`                                                         |
+| Build the Python module      | `make -C sw/engine pymodule`                                                |
+| Run the tests                | `make -C sw/engine test` (C++) and `make -C sw/engine test-python` (Python) |
+| Check the board is receiving | `make -C sw/engine flash` (watch the LED)                                   |
+| Stream at the real board     | `make -C sw/engine run SCALE=1.0 ITCH_ADDR=192.168.0.1`                     |
+| Wire protocols               | `sw/engine/network/include/protocol.h` (ITCH in, OUCH out)                  |
+| Networking config            | `OnlineConfig` in `sw/engine/runner/include/online_config.h`                |
+| API                          | `http://127.0.0.1:8000` · UI `http://localhost:5173`                        |

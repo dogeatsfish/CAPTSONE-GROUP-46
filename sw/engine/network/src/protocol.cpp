@@ -88,8 +88,9 @@ std::string trim_ticker(const uint8_t* p, size_t len) {
 // ITCH encoding
 //
 // Byte layout matches cut_through_parser.sv exactly. The parser ignores the
-// Tracking Number and the 8-byte Stock ASCII field (symbol is taken from the
-// low byte of Stock Locate), so those are emitted as zero / spaces.
+// Tracking Number and the 8-byte Stock ASCII field, so those are emitted as
+// zero / spaces. It takes the symbol from Stock Locate. Only 0 to 4 have a
+// book on the chip, and it drops messages for any other value.
 // ---------------------------------------------------------
 std::vector<uint8_t> to_itch(const MBORecord& rec, uint16_t stock_locate) {
     std::vector<uint8_t> packet;

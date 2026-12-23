@@ -130,7 +130,7 @@ fi
 
 echo "==> Backend is up."
 echo "==> Reminder: setup/net_setup.sh must have already been run for this host session"
-echo "    (static IP + ARP entry for the board) -- see docs/connection-test.md."
+echo "    (static IP + ARP entry for the board) -- see setup/README.md."
 if [ "$START_UI" -eq 1 ]; then
     echo "==> Starting the UI dev server (npm run dev). Ctrl-C stops both."
     (cd ui && npm run dev)

@@ -1,7 +1,8 @@
 name: Software CI
 
 # Builds and tests the software side (sw/): the C++ engine, the FastAPI
-# service, and the React UI. The RTL has its own manual-only workflow (ci.yml).
+# service, and the React UI. The RTL has its own workflows, hardware-ci.yml and
+# hardware-nightly.yml.
 on:
   pull_request:
     paths:
@@ -45,6 +46,12 @@ jobs:
 
       - name: C++ unit tests
         run: make test
+
+      # verif/tools/board_pnl.cpp compiles the exchange and account code. A change there that
+      # breaks it fails here, because hardware CI does not run for those folders.
+      - name: Hardware profit tool still builds and runs
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 ../../verif/tools/board_mirror.py model --count 5000
 
       - name: Build Python module
         run: make pymodule

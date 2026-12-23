@@ -1,0 +1,13 @@
+generator       : verif/tools/itch_dump.cpp (sw/engine/network/src/protocol.cpp)
+source          : sw/data_pipeline/data/synthetic_mbo_stream.bin
+records         : 60 (skip 0)
+  ITCH Add      : 31
+  ITCH Cancel   : 29
+  not sent      : 0
+frames          : 60, 5863 bytes
+stock locate    : 1, session "", sequence 1..60
+addresses       : 192.168.0.2:40000 -> 192.168.0.1:50001
+pacing scale    : 1
+SW pacing total : 232218.000 ms
+gap cap         : 50 us, 27 of 60 gaps capped
+sim idle total  : 1.353 ms before token-bucket stretching
