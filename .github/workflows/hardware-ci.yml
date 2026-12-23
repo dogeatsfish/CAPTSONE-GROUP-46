@@ -134,6 +134,11 @@ jobs:
           git diff --exit-code -- verif/board_mirror
           python3 verif/tools/board_mirror.py check
 
+      # The only step here that builds board_pnl.cpp.
+      - name: Price the orders with the profit tool
+        if: matrix.part == 'suite'
+        run: python3 verif/tools/board_mirror.py pnl
+
       # The seeds are printed in the log, a failing one replays with +SEED.
       - name: Run the random benches on 16 random seeds
         if: matrix.part == 'seeds'

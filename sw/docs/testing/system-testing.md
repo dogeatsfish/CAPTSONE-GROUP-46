@@ -156,7 +156,7 @@ source of orders.
 
 **Before anything else**, work through the cold-start sequence in
 [`setup/README.md`](../../../setup/README.md): build and
-program the bitstream, run `setup/net_setup.sh`, and confirm the physical link.
+program the bitstream, set up the host link, and confirm the physical link.
 Do not skip the `make flash` step — if the board's activity LED doesn't blink,
 the problem is cabling, PHY or host TX, and no amount of software debugging
 will find it.
@@ -198,13 +198,18 @@ Sanity-check the tool itself against loopback first if you like:
 
 ### Engine ↔ board, without the UI
 
-The narrowest hardware test. Before every run, press RESET (F15) on the board, wait for
-LED1 to blink, then run `sudo ./setup/net_setup.sh`. RESET empties the order book and the
-positions, and after a link drop nothing trades until you press it. It also restarts the
-Ethernet link, which is why the network setup comes after it. Then two terminals:
+The narrowest hardware test. Before every run:
+
+1. Press RESET (F15) on the board and wait for LED1 to blink. RESET empties the order book
+   and the positions, and after a link drop nothing trades until you press it.
+2. Set up the host link again, with the command for your OS in step 1 of
+   [`setup/README.md`](../../../setup/README.md). RESET restarts the Ethernet link, and the
+   OS can then forget the address and the ARP entry.
+
+Then use two terminals:
 
 ```bash
-# Terminal A — watch for frames the board sends
+# Terminal A — watch for frames the board sends (use your interface)
 sudo tcpdump -i en5 -e -n ether src 00:0a:35:01:02:03
 
 # Terminal B — stream market data at the board, in real time
@@ -218,8 +223,8 @@ the engine matched those orders.
 ### Full stack against the board
 
 1. Press RESET (F15) on the board and wait for LED1 to blink, before every run.
-2. `sudo ./setup/net_setup.sh` (after every RESET — macOS wipes it whenever the
-   link restarts).
+2. Set up the host link again, with the command for your OS in step 1 of
+   [`setup/README.md`](../../../setup/README.md).
 3. `cd sw && ./dev.sh`.
 4. In the UI: **Mode = Online**, target **Real Board**, run.
 
@@ -233,18 +238,18 @@ browser.
 
 Work inward from the symptom.
 
-| Symptom                                                          | Most likely layer       | Next step                                                                                                                               |
-| ---------------------------------------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `ImportError: Could not import the compiled 'engine_sim' module` | engine build            | `make pymodule` in `sw/engine`; check `pybind11` is installed for the `python3` on `PATH`                                               |
-| `engine_sim` built but the venv can't import it                  | Python version mismatch | delete `sw/service/.venv` and re-run `dev.sh` — the module is built against whatever `python3` resolves to                              |
-| `ModuleNotFoundError: fastapi`                                   | API deps                | use `.venv/bin/pip`, not the system `pip`                                                                                               |
-| Dataset list empty in the UI                                     | data files              | confirm `.bin` files exist in `sw/data_pipeline/data`; `/datasets` lists exactly what's there                                           |
-| UI shows "Simulation failed: …"                                  | backend or engine       | read the API terminal — the real traceback is there                                                                                     |
-| `Address already in use` on 8000 or 5173                         | host                    | stop the other process, or move the port and update `API_TARGET` in `vite.config.js`                                                    |
-| Offline run works, loopback online shows no trades               | service config          | check `enable_local_strategy` is being set for loopback targets                                                                         |
-| Hardware run completes with **zero trades**                      | board or link           | If LED2 is lit, trading is off: press RESET and start again. Otherwise the board isn't sending OUCH, so go back to `tcpdump` + the activity LED; see [`setup/README.md`](../../../setup/README.md)                    |
-| `tcpdump` shows nothing from the board, LED blinks               | FPGA internals          | bitstream loaded? Put an ILA on the RGMII RX or `rx_mac_core`'s outputs; a rising `rx_bad_frame_count` (the red core board LED flashes) points at the RGMII RX clock-delay issue |
-| `/compile` (Alpha Engine) fails                                  | Vivado                  | not installed or not on `PATH` — expected outside a Vivado machine                                                                      |
+| Symptom                                                          | Most likely layer       | Next step                                                                                                                                                                                          |
+| ---------------------------------------------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ImportError: Could not import the compiled 'engine_sim' module` | engine build            | `make pymodule` in `sw/engine`; check `pybind11` is installed for the `python3` on `PATH`                                                                                                          |
+| `engine_sim` built but the venv can't import it                  | Python version mismatch | delete `sw/service/.venv` and re-run `dev.sh` — the module is built against whatever `python3` resolves to                                                                                         |
+| `ModuleNotFoundError: fastapi`                                   | API deps                | use `.venv/bin/pip`, not the system `pip`                                                                                                                                                          |
+| Dataset list empty in the UI                                     | data files              | confirm `.bin` files exist in `sw/data_pipeline/data`; `/datasets` lists exactly what's there                                                                                                      |
+| UI shows "Simulation failed: …"                                  | backend or engine       | read the API terminal — the real traceback is there                                                                                                                                                |
+| `Address already in use` on 8000 or 5173                         | host                    | stop the other process, or move the port and update `API_TARGET` in `vite.config.js`                                                                                                               |
+| Offline run works, loopback online shows no trades               | service config          | check `enable_local_strategy` is being set for loopback targets                                                                                                                                    |
+| Hardware run completes with **zero trades**                      | board or link           | If LED2 is lit, trading is off: press RESET and start again. Otherwise the board isn't sending OUCH, so go back to `tcpdump` + the activity LED; see [`setup/README.md`](../../../setup/README.md) |
+| `tcpdump` shows nothing from the board, LED blinks               | FPGA internals          | bitstream loaded? Put an ILA on the RGMII RX or `rx_mac_core`'s outputs; a rising `rx_bad_frame_count` (the red core board LED flashes) points at the RGMII RX clock-delay issue                   |
+| `/compile` (Alpha Engine) fails                                  | Vivado                  | not installed or not on `PATH` — expected outside a Vivado machine                                                                                                                                 |
 
 Two traps worth knowing:
 
@@ -261,11 +266,11 @@ Two traps worth knowing:
 
 `.github/workflows/software-ci.yml`, on every PR touching `sw/`:
 
-| Job                         | Covers                                                                                                                                      |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Engine** (ubuntu + macOS) | builds the CLI and the Python module, runs all C++ unit tests, the Python binding tests, an offline simulation, and a loopback `online_run` |
-| **API**                     | builds the module, starts the service, exercises `/`, `/datasets`, `/simulate` and `/runs`                                                  |
-| **UI**                      | `npm ci && npm run build`                                                                                                                   |
+| Job                         | Covers                                                                                                                                                                                |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Engine** (ubuntu + macOS) | builds the CLI and the Python module, runs all C++ unit tests, the Python binding tests, an offline simulation, a loopback `online_run`, and the hardware's profit tool (ubuntu only) |
+| **API**                     | builds the module, starts the service, exercises `/`, `/datasets`, `/simulate` and `/runs`                                                                                            |
+| **UI**                      | `npm ci && npm run build`                                                                                                                                                             |
 
 CI does **not** cover the hardware path, the SSE streaming path, the Vivado
 endpoint, or the browser itself. Those are manual, and this page is how you do

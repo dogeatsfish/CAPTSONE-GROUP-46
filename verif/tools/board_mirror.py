@@ -13,7 +13,8 @@ board_mirror.py -- stimulus, golden file and profit tools of the board_mirror be
         Build verif/tools/ouch_decode, decode the capture of the last bench run
         ($CAPTURE) with the software's from_ouch() and write
         verif/board_mirror/golden.txt. Refuses if any frame fails to decode, or if a
-        file in rtl/ is newer than the capture (unless you set $CAPTURE).
+        file in rtl/ or the input frames are newer than the capture (unless you set
+        $CAPTURE).
 
     python verif/tools/board_mirror.py check
         Decode $CAPTURE and diff it against golden.txt (exit 1 on a difference).
@@ -49,14 +50,17 @@ $CAPTURE defaults to the capture of the newer run, xsim or Verilator (by file ti
 golden, check, pnl and model-check first say on stderr which file they read and when it
 was written. To pick the Verilator run yourself use
   CAPTURE=verif/build/verilator/board_mirror/board_mirror_capture.txt
+The bench writes the name of its frames file into the capture. These four modes stop when
+that is not $OUT_DIR/frames.hex.
 $OUT_DIR (default verif/board_mirror) is where stimulus writes and where pnl
 and the bench read meta.txt and the hex files. A long run, outside the
 checked-in files (the bench needs +NO_GOLDEN=1, there is no golden for it):
   OUT_DIR=verif/build/board_mirror_long python verif/tools/board_mirror.py stimulus --count 5000
   python verif/run_tb.py --sim verilator board_mirror +NO_GOLDEN=1 \\
     +FRAMES=verif/build/board_mirror_long/frames.hex \\
-    +LENS=verif/build/board_mirror_long/lens.hex +GAPS=verif/build/board_mirror_long/gaps.hex
-  OUT_DIR=verif/build/board_mirror_long CAPTURE=verif/build/verilator/board_mirror/board_mirror_capture.txt \\
+    +LENS=verif/build/board_mirror_long/lens.hex +GAPS=verif/build/board_mirror_long/gaps.hex \\
+    +CAPTURE=verif/build/board_mirror_long/capture.txt
+  OUT_DIR=verif/build/board_mirror_long CAPTURE=verif/build/board_mirror_long/capture.txt \\
     python verif/tools/board_mirror.py pnl
 
 Typical regeneration after an intended change (RTL behaviour, or the wire
@@ -236,10 +240,11 @@ def newest_capture():
 
 
 def need_fresh_capture(capture):
-    """Stop when a source in rtl/ is newer than a capture that $CAPTURE did not name."""
+    """Stop when the RTL or the input frames are newer than a capture that $CAPTURE did not name."""
     if os.environ.get("CAPTURE"):
         return
     sources = [os.path.join(d, n) for d, _, names in os.walk("rtl") for n in names if n.endswith(".sv")]
+    sources += [p for p in (OUT_DIR + "/frames.hex",) if os.path.isfile(p)]
     newest = max(sources, key=os.path.getmtime)
     if os.path.getmtime(newest) > os.path.getmtime(capture):
         raise Fail("error: %s is newer than the capture; run the board_mirror bench again, "
@@ -249,6 +254,21 @@ def need_fresh_capture(capture):
 def say_capture(capture):
     written = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(capture)))
     say_err("capture: %s, written %s" % (capture, written))
+
+
+def need_own_frames(capture):
+    """Stop when the bench read a frames file other than OUT_DIR/frames.hex. The name is compared."""
+    want = OUT_DIR + "/frames.hex"
+    used = ""
+    for ln in text_lines(read_bytes(capture)):
+        if ln.startswith("# frames "):
+            used = ln[len("# frames "):]
+            break
+    # Verilator in WSL knows an absolute Windows path by its /mnt name
+    names = [os.path.normcase(os.path.abspath(p)) for p in (want, tool_path(want))]
+    if os.path.normcase(os.path.abspath(used)) not in names:
+        raise Fail("error: this capture was made from %s, not from %s; run the board_mirror bench again, "
+                   "or name another capture with CAPTURE" % (used or "unknown frames", want))
 
 
 def need_meta(out_dir):
@@ -289,6 +309,7 @@ def mode_golden(args):
     golden = OUT_DIR + "/golden.txt"
     need_capture(CAPTURE)
     say_capture(CAPTURE)
+    need_own_frames(CAPTURE)
     need_fresh_capture(CAPTURE)
     build("ouch_decode")
     try:
@@ -310,6 +331,7 @@ def mode_check(args):
     golden = OUT_DIR + "/golden.txt"
     need_capture(CAPTURE, hint=False)
     say_capture(CAPTURE)
+    need_own_frames(CAPTURE)
     build("ouch_decode")
     if not os.path.isfile(golden):
         raise Fail("error: no %s" % golden)
@@ -327,6 +349,7 @@ def mode_check(args):
 def mode_pnl(args):
     need_capture(CAPTURE)
     say_capture(CAPTURE)
+    need_own_frames(CAPTURE)
     need_meta(OUT_DIR)
     sel = records_selection(OUT_DIR)
     build("ouch_decode")
@@ -377,6 +400,7 @@ def mode_model(args):
 def mode_model_check(args):
     need_capture(CAPTURE)
     say_capture(CAPTURE)
+    need_own_frames(CAPTURE)
     need_meta(OUT_DIR)
     sel = records_selection(OUT_DIR)
     build("ouch_decode")
@@ -432,18 +456,16 @@ def mode_prove(args):
     mode_stimulus(["--skip", skip, "--count", count], out_dir=d, quiet=True)
     print("prove: %s records from record %s, stimulus in %s" % (count, skip, d))
     sys.stdout.flush()
+    OUT_DIR = d
+    CAPTURE = "%s/capture.txt" % d         # its own file, so golden never picks up this run
+    if os.path.isfile(CAPTURE):
+        os.remove(CAPTURE)                 # an old one must not pass for this run
     rc = subprocess.run([sys.executable, "verif/run_tb.py", "--sim", "verilator", "board_mirror",
                          "+NO_GOLDEN=1", "+FRAMES=%s/frames.hex" % d, "+LENS=%s/lens.hex" % d,
-                         "+GAPS=%s/gaps.hex" % d]).returncode
+                         "+GAPS=%s/gaps.hex" % d, "+CAPTURE=%s" % CAPTURE]).returncode
     if rc != 0:
         raise Fail("prove: the board_mirror bench failed, see "
                    "verif/build/logs/verilator/board_mirror.log")
-    src = "verif/build/verilator/board_mirror/board_mirror_capture.txt"
-    if not os.path.isfile(src):
-        raise Fail("error: no capture at %s" % src)
-    shutil.copyfile(src, "%s/capture.txt" % d)
-    OUT_DIR = d
-    CAPTURE = "%s/capture.txt" % d
     return mode_model_check([])
 
 

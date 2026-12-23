@@ -369,7 +369,7 @@ then book the real thing for the final measurement.
 
 1. **Several students per run.** Today the top level has one alpha engine
    ([commontrader_top.sv](../../../rtl/top/commontrader_top.sv)), but the chip is only
-   at about 5% LUT / FF use ([rtl/README.md](../../../rtl/README.md#timing)).
+   at about 8% LUT and 7% FF use ([rtl/README.md](../../../rtl/README.md#timing)).
    A batch bitstream could hold up to five students' engines, one per Stock Locate book,
    each student on their own book and scenario so they don't affect each other. That's up
    to 5x the capacity, at the cost of one scenario per student per run instead of 2–4. With
@@ -390,7 +390,7 @@ Part 3.
 
 Per scenario: profit points (PnL against a reference strategy's PnL on the same scenario,
 clipped, minus an inventory or drawdown penalty) plus latency points (median and p99 of the
-board's own parser-to-TX telemetry, in 4 ns ticks, over filled orders only). Latency points
+board's own parser-to-TX telemetry, in 4.444 ns ticks, over filled orders only). Latency points
 count only if profit points are ≥ 0. The total is the weighted sum over the season's 2–4
 scenarios. One board run per submission; the top of the leaderboard and close calls are
 re-run, and the median of those runs counts.

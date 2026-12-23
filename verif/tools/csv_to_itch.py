@@ -19,7 +19,7 @@ The mapping decisions encoded here are documented in rtl/README.md (Wire format)
 The two that are NOT settled are surfaced as command-line options rather than
 buried, so changing them is a flag and not an edit:
 
-  --symbols N     how many ITCH Stock Locates to spread events across.
+  --symbols N     how many ITCH Stock Locates to spread events across, 1 to 5.
                   The CSV has no symbol column at all (TODO.md, "Symbol identity").
   --only-ticker S route EVERY event to one symbol's Stock Locate (e.g. MSFT)
                   instead of spreading them. The remaining books stay empty
@@ -54,10 +54,10 @@ The parser indexes its order table with the low 10 bits of the order
 reference. If two live orders share those bits the DUT will disagree with this
 model, so the script counts that case and warns about it.
 
-Note that --only-ticker changes which book receives events, NOT how many
-top-of-book words are emitted per frame. That stride stays at --symbols
-because commontrader_replay_tb.sv indexes exp_tob[frame*NUM_ASSETS + asset]
-with ct_pkg::NUM_ASSETS -- shrinking it would misalign every check.
+Note that --symbols and --only-ticker change which books receive events, NOT how
+many top-of-book words are emitted per frame. That is always one word for each
+book of the chip, because commontrader_replay_tb.sv indexes
+exp_tob[frame*NUM_ASSETS + asset]. A book without events stays at zero.
 
 The reference book below is deliberately a PRICE-LEVEL book, matching
 rtl/order_book/order_book_array.sv -- not a matching engine. It never crosses
@@ -88,6 +88,7 @@ REF_ADDR_BITS = 10             # parser order table index (ct_pkg::REF_ADDR_W)
 
 SW_STOCK_LOCATE = 1            # protocol::DEFAULT_STOCK_LOCATE (MSFT)
 SW_SESSION = bytes(10)         # online_config.h session "" -> ten zero bytes
+NUM_ASSETS = 5                 # books on the chip, the same as in ct_pkg.sv
 
 
 def llround(x: float) -> int:
@@ -264,7 +265,7 @@ def main():
     ap.add_argument("--per-frame", type=int, default=8,
                     help="ITCH messages per Ethernet frame")
     ap.add_argument("--symbols", type=int, default=5,
-                    help="ITCH Stock Locates to spread events across "
+                    help="ITCH Stock Locates to spread events across, 1 to 5 "
                          "(the CSV has no symbol column -- see TODO.md, Symbol identity)")
     ap.add_argument("--only-ticker", metavar="SYM", default=None,
                     help="route every event to this one ticker's Stock Locate "
@@ -278,6 +279,10 @@ def main():
                          "datagram, locate 1, raw order ids, SW MoldUDP64 "
                          "session and sequence (see the module docstring)")
     args = ap.parse_args()
+
+    if not 1 <= args.symbols <= NUM_ASSETS:
+        sys.exit(f"ERROR: --symbols {args.symbols} is not from 1 to {NUM_ASSETS}, "
+                 f"the number of books on the chip.")
 
     tickers = ["AAPL", "MSFT", "AMZN", "GOOG", "TSLA"]
 
@@ -308,7 +313,7 @@ def main():
     # 'C' can be resolved.
     live = {}
     slot_owner = {}            # ref & table mask -> order_id holding that slot
-    books = {i: RefBook() for i in range(args.symbols)}
+    books = {i: RefBook() for i in range(NUM_ASSETS)}
 
     frames, lens, tobs = [], [], []
     pending = []
@@ -332,7 +337,7 @@ def main():
         # word each, emitted in asset order. The testbench walks
         # exp_tob[frame*NUM_ASSETS + asset], so all five books are checked
         # rather than just the one the last message happened to touch.
-        for a in range(args.symbols):
+        for a in range(NUM_ASSETS):
             bp, bq = books[a].l1(0)
             ap_, aq = books[a].l1(1)
             tobs.append((bp, bq, ap_, aq))

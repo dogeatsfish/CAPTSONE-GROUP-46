@@ -73,6 +73,9 @@ BM_FILES = ["frames.hex", "lens.hex", "gaps.hex", "golden.txt"]   # in verif/boa
 _rt = None                                 # run_tb as a module, loaded on first use
 _vexe = []                                 # [path, version text] of the Verilator
 _lock = threading.Lock()
+_procs = set()                             # running builds and simulators, killed on Ctrl-C
+_procs_lock = threading.Lock()
+_stopping = threading.Event()              # set on Ctrl-C, so no worker starts another one
 
 
 def run_tb():
@@ -322,12 +325,36 @@ class Timeout(Exception):
     pass
 
 
+class Stopped(BaseException):
+    """Ctrl-C. Not an Exception, so nothing reports it as a broken bench."""
+
+
+def kill_group(p):
+    """Kill a process of run_proc and everything it started."""
+    try:
+        os.killpg(p.pid, 9)
+    except OSError:
+        pass
+
+
+def stop_children():
+    """Kill every running build and simulator, and let no worker start another one."""
+    with _procs_lock:
+        _stopping.set()
+        for p in _procs:
+            kill_group(p)
+
+
 def run_proc(cmd, cwd, env, logf, deadline):
-    """Run cmd with its output appended to logf. Returns the exit code, raises Timeout."""
+    """Run cmd with its output appended to logf. Returns the exit code, raises Timeout or Stopped."""
     for attempt in range(20):             # a freshly written executable can be "text file busy"
         try:
-            p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=logf,
-                                 stderr=subprocess.STDOUT, start_new_session=True)
+            with _procs_lock:
+                if _stopping.is_set():
+                    raise Stopped()
+                p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=logf,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+                _procs.add(p)
             break
         except OSError as e:
             if e.errno != 26 or attempt == 19:
@@ -336,12 +363,14 @@ def run_proc(cmd, cwd, env, logf, deadline):
     try:
         p.wait(timeout=max(1, deadline - time.time()))
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, 9)
-        except OSError:
-            pass
+        kill_group(p)
         p.wait()
         raise Timeout()
+    finally:
+        with _procs_lock:
+            _procs.discard(p)
+    if _stopping.is_set():
+        raise Stopped()
     return p.returncode
 
 
@@ -358,12 +387,14 @@ def build_bench(m, bench, top, srcfile, work, exe, logf, args):
     shutil.rmtree(objdir, ignore_errors=True)
     logf.write("--- verilator ---\n")
     logf.flush()
-    rc = run_proc(cmd, REPO, env, logf, time.time() + args.timeout)
-    built = os.path.join(objdir, "sim_" + bench)
-    ok = rc == 0 and os.path.isfile(built)
-    if ok:
-        shutil.copy2(built, exe)
-    shutil.rmtree(objdir, ignore_errors=True)
+    try:
+        rc = run_proc(cmd, REPO, env, logf, time.time() + args.timeout)
+        built = os.path.join(objdir, "sim_" + bench)
+        ok = rc == 0 and os.path.isfile(built)
+        if ok:
+            shutil.copy2(built, exe)
+    finally:
+        shutil.rmtree(objdir, ignore_errors=True)
     return "" if ok else "build failed"
 
 
@@ -546,7 +577,8 @@ def run_baseline(mutants, args, benches, tops):
     try:
         results = list(ex.map(one, names))
     except BaseException:
-        ex.shutdown(wait=False, cancel_futures=True)     # Ctrl-C drops the benches not started
+        stop_children()
+        ex.shutdown(wait=False, cancel_futures=True)     # drops the benches not started
         raise
     finally:
         ex.shutdown(wait=True)
@@ -626,7 +658,8 @@ def run_all(mutants, args):
             progress()
         results = [f.result() for f in futs]
     except BaseException:
-        ex.shutdown(wait=False, cancel_futures=True)     # Ctrl-C drops the mutants not started
+        stop_children()
+        ex.shutdown(wait=False, cancel_futures=True)     # drops the mutants not started
         raise
     finally:
         ex.shutdown(wait=True)
@@ -689,18 +722,15 @@ def shard_of(mutants, spec):
     return [mut for i, mut in enumerate(mutants) if i % n == k - 1]
 
 
-def run_in_wsl(argv):
-    if not shutil.which("wsl.exe"):
-        sys.exit("error: Verilator runs inside WSL and wsl.exe was not found. See verif/README.md.")
-    distro = os.environ.get("WSL_DISTRO")
-    memo = os.path.join(REPO, "verif", "build", "wsl_distro.txt")
-    if not distro and os.path.isfile(memo):
-        distro = read_lf(memo).strip()
-    cmd = ["wsl.exe", "-d", distro or "Ubuntu-24.04", "--cd", REPO, "--exec", "python3",
-           "verif/mutate.py"] + argv
-    print("verilator: re-running inside WSL distro " + (distro or "Ubuntu-24.04"))
-    sys.stdout.flush()
-    return subprocess.call(cmd)
+def at_least_one(text):
+    """The argparse type of -j and --timeout."""
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError("needs a whole number, 1 or more")
+    return n
 
 
 def main(argv=None):
@@ -715,8 +745,8 @@ def main(argv=None):
                     help="mutant list to read (verif/mutants.txt), repo-relative")
     ap.add_argument("--out", default=DEFAULT_OUT, metavar="DIR",
                     help="report and logs folder (%s)" % DEFAULT_OUT)
-    ap.add_argument("-j", "--jobs", type=int, default=4, metavar="N", help="mutants at once (4)")
-    ap.add_argument("--timeout", type=int, default=600, metavar="S", help="seconds for each build and each run (600)")
+    ap.add_argument("-j", "--jobs", type=at_least_one, default=4, metavar="N", help="mutants at once (4)")
+    ap.add_argument("--timeout", type=at_least_one, default=600, metavar="S", help="seconds for each build and each run (600)")
     ap.add_argument("--shard", default=None, metavar="K/N",
                     help="run only shard K of N (every Nth mutant from the Kth on)")
     args = ap.parse_args(argv)
@@ -737,9 +767,13 @@ def main(argv=None):
         return 0
     if args.check:
         return do_check(mutants)
-    if IS_WIN:
-        return run_in_wsl(argv)
-    return run_all(mutants, args)
+    try:
+        if IS_WIN:
+            return run_tb().run_in_wsl(argv, "verif/mutate.py")
+        return run_all(mutants, args)
+    except KeyboardInterrupt:
+        sys.stderr.write("\ninterrupted\n")
+        return 130
 
 
 if __name__ == "__main__":

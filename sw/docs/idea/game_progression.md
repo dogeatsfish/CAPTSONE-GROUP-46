@@ -337,7 +337,7 @@ The student writes one strategy (the HLS function from #45/#46). It is scored on
 
 - **Profit**, from the account the scheduler keeps for the board participant.
 - **Latency**, from the telemetry the board already sends: each OUCH datagram carries a
-  2-byte trailer with the time from parser to TX in 4 ns ticks (see
+  2-byte trailer with the time from parser to TX in 4.444 ns ticks (see
   [rtl/README.md](../../../rtl/README.md#how-the-software-side-matches)). This is measured on
   the chip, so it excludes network and OS jitter. That's the right number to score.
 
@@ -347,7 +347,7 @@ agrees.
 
 ### Four scenarios at once
 
-The board keeps `NUM_ASSETS = 5` independent order books, selected by the low byte of the
+The board keeps `NUM_ASSETS = 5` independent order books, selected by the
 ITCH Stock Locate field, and every OUCH order it sends names its asset with an 8-byte ticker
 (`0→AAPL … 4→TSLA`, from `alpha_engine_core.sv`). That's enough to run four scenarios at
 the same time without changing the RTL:
@@ -363,9 +363,9 @@ the same time without changing the RTL:
 - **OUCH demux by ticker.** An incoming order's ticker maps back to a locate, then to its
   scenario's mailbox.
 
-This is a concrete answer to the open symbol-identity question in
-[rtl/README.md](../../../rtl/README.md#wire-format): option (a), with locates assigned
-per scenario rather than per real ticker.
+This is a concrete answer to the open question in [TODO.md](../../../TODO.md), "Symbol
+identity": every market gets its own Stock Locate, assigned per scenario rather than per
+real ticker.
 
 Four separate schedulers avoid waiting on #21. Once #21 lands, one scheduler with four
 symbols would also work, but separate ones keep the scenarios isolated, so keep them.
@@ -463,7 +463,7 @@ Not yet in `CommonTrader_market_sim_tickets.xlsx`:
 | Room server: WebSocket, lobby, accounts, reconnecting                       | game framework           | Biggest non-engine item                                                 |
 | Room action log + replay                                                    | rooms                    | Reuses the replay endpoint                                              |
 | `FpgaParticipant` (ITCH out, OUCH in, latency trailer)                      | tap, #58                 |                                                                         |
-| Multi-scenario board run (locates 0–3, OUCH demux by ticker)                | `FpgaParticipant`        | Settles symbol identity as option (a)                                   |
+| Multi-scenario board run (locates 0–3, OUCH demux by ticker)                | `FpgaParticipant`        | Settles symbol identity, one locate each                                |
 | Board challenge scoring + leaderboard                                       | multi-scenario run       | Reference runs per scenario                                             |
 
 ## Open questions

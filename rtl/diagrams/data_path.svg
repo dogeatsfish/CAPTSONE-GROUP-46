@@ -42,7 +42,7 @@
 <text x="210.0" y="346.5" text-anchor="middle" font-size="12" fill="#2d333b">MoldUDP64 + ITCH decode</text>
 <rect x="450" y="285" width="200" height="80" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
 <text x="550.0" y="312.5" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">pre_trade_risk_gateway</text>
-<text x="550.0" y="329.5" text-anchor="middle" font-size="12" fill="#2d333b">6 checks, 8-entry</text>
+<text x="550.0" y="329.5" text-anchor="middle" font-size="12" fill="#2d333b">5 checks, 8-entry</text>
 <text x="550.0" y="346.5" text-anchor="middle" font-size="12" fill="#2d333b">order queue</text>
 <rect x="730" y="285" width="200" height="80" rx="8" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
 <text x="830.0" y="312.5" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">outbound_tx_generator</text>

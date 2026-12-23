@@ -32,8 +32,8 @@ Each folder has a README that explains it.
 Simulate the hardware after every change to `rtl/` or `verif/`. The script runs in any terminal.
 
 ```bash
-python verif/run_tb.py --sim verilator   # about 2 minutes once built (up to 9 the first time), needs Verilator (setup in verif/README.md)
-python verif/run_tb.py                   # the same benches on xsim, about 10 minutes, needs Vivado 2025.2
+python verif/run_tb.py --sim verilator   # about 3 minutes once built (up to 9 the first time), needs Verilator (setup in verif/README.md)
+python verif/run_tb.py -j 4              # on xsim, two benches also with the real Xilinx primitives, about 14 minutes, needs Vivado 2025.2
 ```
 
 GitHub runs the Verilator suite on every pull request that touches `rtl/` or `verif/`. What to run before a push is in [`verif/README.md`](verif/README.md).

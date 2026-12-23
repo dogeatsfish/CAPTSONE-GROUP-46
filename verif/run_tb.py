@@ -89,10 +89,9 @@ MIN_VERILATOR = (5, 54)          # Verilator 5.054
 # Extra run-time arguments for one Verilator bench.
 #   clk_rst_gen: Verilator has no X, and two reset flops of this bench have no
 #   initial value. The bench needs them to start NONZERO (xsim starts them at X).
-#   "+verilator+rand+reset+1" starts every uninitialised flop at all ones: 58/58
-#   pass, and it does not depend on a seed. ("+rand+reset+2", random values, only
-#   passes for some seeds: with the default seed 12 checks fail, with
-#   +verilator+seed+7 all pass.)
+#   "+verilator+rand+reset+1" starts every uninitialised flop at all ones, so the
+#   bench passes whatever the seed is. ("+rand+reset+2", random values, passes for
+#   some seeds only.)
 VERILATOR_EXTRA_ARGS = {
     "clk_rst_gen": ["+verilator+rand+reset+1"],
 }
@@ -1758,14 +1757,15 @@ def wsl_distros():
     return [n for n in names if n and not n.startswith("docker-desktop")]
 
 
-def wsl_cmd(distro, script_args):
+def wsl_cmd(distro, script_args, script="verif/run_tb.py"):
     cmd = ["wsl.exe"]
     if distro:
         cmd += ["-d", distro]
-    return cmd + ["--cd", REPO, "--exec", "python3", "verif/run_tb.py"] + script_args
+    return cmd + ["--cd", REPO, "--exec", "python3", script] + script_args
 
 
-def run_in_wsl(argv):
+def run_in_wsl(argv, script="verif/run_tb.py"):
+    """Run a script of verif/ again inside the WSL distro that has Verilator."""
     if not shutil.which("wsl.exe"):
         sys.exit("error: Verilator runs inside WSL and wsl.exe was not found. See verif/README.md.")
     forced = os.environ.get("WSL_DISTRO")
@@ -1798,7 +1798,7 @@ def run_in_wsl(argv):
                      % MIN_VERILATOR)
     print("verilator: re-running inside WSL distro " + distro)
     sys.stdout.flush()
-    return subprocess.call(wsl_cmd(distro, argv))
+    return subprocess.call(wsl_cmd(distro, argv, script))
 
 
 #------------------------------------------------------------------------------

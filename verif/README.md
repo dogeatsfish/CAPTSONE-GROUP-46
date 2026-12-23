@@ -246,7 +246,7 @@ WSL_DISTRO=Ubuntu-24.04 python verif/tools/board_mirror.py stimulus   # rebuild 
 WSL_DISTRO=Ubuntu-24.04 python verif/tools/board_mirror.py golden     # accept a new golden
 ```
 
-When the chip's output changes on purpose (strategy, risk limits, TX format), the golden check fails. Confirm the new orders are right, run `golden`, then rerun the bench. `golden` takes the newest run of the bench, on either simulator, and prints which one. It stops if the RTL has changed since that run.
+When the chip's output changes on purpose (strategy, risk limits, TX format), the golden check fails. Confirm the new orders are right, run `golden`, then rerun the bench. `golden` takes the newest run of the bench, on either simulator, and prints which one. It stops if the RTL or the input frames have changed since that run, or if the run used other frames.
 
 ## Profit
 

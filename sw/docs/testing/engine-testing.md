@@ -223,10 +223,12 @@ the numbers here in the same commit.
 
 1. `make` — build the CLI
 2. `make test` — the four C++ binaries
-3. `make pymodule` — build the extension
-4. `make test-python` — the binding tests
-5. an offline simulation through Python, asserting the PnL curve isn't empty
-6. a loopback `online_run` end-to-end run, grepping for `Simulation finished successfully`
+3. the hardware's profit tool, `verif/tools/board_mirror.py model` (ubuntu only) — it
+   compiles the exchange and account code
+4. `make pymodule` — build the extension
+5. `make test-python` — the binding tests
+6. an offline simulation through Python, asserting the PnL curve isn't empty
+7. a loopback `online_run` end-to-end run, grepping for `Simulation finished successfully`
    — the only check that exercises the real socket path (ITCH framing, UDP
    send, the OUCH listener thread); everything above it runs in-process
 

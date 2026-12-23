@@ -458,6 +458,7 @@ module commontrader_board_mirror_tb
       $display("  [warn] cannot write %s", capture_file);
     end
     $fdisplay(capture_fd, "# board_mirror capture: <last ITCH frame index> <frame bytes from preamble to FCS>");
+    $fdisplay(capture_fd, "# frames %s", frames_file);  // board_mirror.py checks this name
 
     sys_rst_n        = 1'b0;
     rgmii_rxd        = 4'h0;
