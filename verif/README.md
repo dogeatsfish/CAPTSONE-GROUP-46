@@ -215,7 +215,7 @@ This table lists the results a mutant can get.
 | `EQUIVALENT`                | survived, with a reason in the list why it can't change behaviour |
 | `BROKEN`, `STALE`           | didn't build in time, or its `find` text no longer matches        |
 
-The score is caught / (mutants − broken − equivalent). In the last full run (nightly of 2026-12-22, commit `a96f6ad`) 205 of 208 mutants were caught and 3 are equivalent, so the score was 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it. The list is written by hand, so 100 % means that the benches catch every mutant someone thought of. It can't show a check that nobody thought of.
+The score is caught / (mutants − broken − equivalent). In the last full run (nightly jobs of 2026-12-23, commit `5fc19cf`) 242 of 245 mutants were caught and 3 are equivalent, so the score was 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it. The list is written by hand, so 100 % means that the benches catch every mutant someone thought of. It can't show a check that nobody thought of.
 
 ## Assertions (SVA)
 
