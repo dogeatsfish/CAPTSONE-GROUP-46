@@ -352,10 +352,12 @@ module commontrader_replay_tb
     #10_000;  // reset held 10 us, longer than the 5 us debounce of SIM_FAST_TIMERS
     sys_rst_n = 1'b1;
 
-    // The RX and TX MACs leave reset after the core, so wait for both
-    wait(dut.core_rst_n && dut.phy_rst_n);
-    @(posedge dut.core_clk);
+    // The timestamp counter starts when the core leaves reset. The RX and TX MACs leave reset
+    // about 5 us later, once the parser has cleared its order table.
+    wait (dut.core_rst_n);
     start_time = $realtime;
+    wait (dut.phy_rst_n);
+    @(posedge dut.core_clk);
 
     // Replay. Each frame is followed by the checks of R2 and the egress decode of R6.
     offset = 0;
@@ -428,7 +430,7 @@ module commontrader_replay_tb
     // R4. The wrap flag is set exactly when the replay outlasts the 16-bit counter. Within 1 us
     // of the wrap point the reset release alignment decides it, so the check is skipped there.
     begin
-      realtime elapsed, wrap_ns;  // time since both resets released, wrap time of the 16-bit counter
+      realtime elapsed, wrap_ns;  // time since the core reset released, wrap time of the 16-bit counter
       elapsed = $realtime - start_time;
       wrap_ns = 65536.0 * CORE_PERIOD_NS;
       $display("  elapsed %0.1f us, counter range %0.1f us", elapsed / 1000.0, wrap_ns / 1000.0);

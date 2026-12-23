@@ -273,16 +273,72 @@ bench: clk_rst_gen
 file: rtl/common/clk_rst_gen.sv
 find: phy_rst_req_n <= core_rst_req_n & core_up_sync;
 replace: phy_rst_req_n <= core_rst_req_n;
-caught by: ALL phy_rst_n request only released after core_rst_n (bench counter, the SVA samples phy_rst_n and sees nothing)
+caught by: ALL phy_rst_n request only released after core_rst_n and core_ready (bench counter, the SVA samples phy_rst_n and sees nothing)
 
-# core_up copy goes high before the core reset is released (cannot be seen at the fixed clocks)
+# core_up copy ignores the synchronised core reset (core_ready is already low by then)
 name: c_up_int
 bench: clk_rst_gen
 file: rtl/common/clk_rst_gen.sv
-find: core_up_q     <= core_rst_sync;
-replace: core_up_q     <= 1'b1;
-caught by: none, a race of a few ns
-equivalent: phy_rst_req_n needs 2 board clocks for core_up_sync and one more, core_rst_n needs 3 core clocks from the same edge, so the order holds at the fixed clocks
+find: core_up_q     <= core_rst_sync && core_ready;
+replace: core_up_q     <= core_ready;
+caught by: none, core_ready is already low
+equivalent: the core clock runs for a few cycles before the reset request is released, so core_ready is 0 by then
+
+# PHY domain released without waiting for core_ready
+name: up_no_ready
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: core_up_q     <= core_rst_sync && core_ready;
+replace: core_up_q     <= core_rst_sync;
+caught by: P phy_rst_n released after core_ready, SVA clk_rst_gen.a_phy_after_core
+
+# a reset leaves the book as it was
+name: ob_rst_keeps_book
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: book_write_en_q <= '1;
+replace: book_write_en_q <= '0;
+caught by: T21 reset empties the book, T22
+
+# the reset writes the old side copy to the book
+name: ob_rst_keeps_copy
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: side_copy       <= '{default: '0};
+replace: side_copy       <= side_copy;
+caught by: T22 iterations with anything left after a one cycle reset
+
+# a reset leaves the top of book outputs
+name: ob_rst_keeps_tob
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: tob             <= '{default: '0};
+replace: tob             <= tob;
+caught by: T21 reset empties the book, T22
+
+# the order table clear stops halfway
+name: pr_clear_half
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: if (clear_addr_q == '1) begin
+replace: if (clear_addr_q == REF_ADDR_W'(NUM_LIVE_ORDERS / 2)) begin
+caught by: first reset used_table_entries and clear time, P-r
+
+# the order table clear writes nothing
+name: pr_clear_no_write
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: ref_we       <= 1'b1;\n          ref_waddr    <= clear_addr_q;
+replace: ref_we       <= 1'b0;\n          ref_waddr    <= clear_addr_q;
+caught by: P-r a reset clears the order table
+
+# frames are let in before the order table is clear
+name: top_ready_tied
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: .core_ready    (table_ready),
+replace: .core_ready    (1'b1),
+caught by: SVA cut_through_parser.a_clear_quiet
 
 name: t_clk_debounce
 bench: clk_rst_gen

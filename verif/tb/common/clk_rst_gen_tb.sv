@@ -8,7 +8,8 @@
 // the release. link_up lets a test stop the clock on its own to model a link flap.
 // The behavioural MMCM in clk_rst_gen loses lock when its input clock stops and relocks
 // after its reset is released. core_used comes from a bench flop in reset with the core, which
-// use_core sets.
+// use_core sets. core_ready comes from a bench counter in reset with the core, and goes high
+// about READY_NS after the core reset is released.
 //
 // Monitors time-stamp every edge of the reset signals. Each test checks the order and
 // the spacing of those edges against the delays of clk_rst_gen.
@@ -27,7 +28,8 @@
 //   T7   the RX clock stops with the core in use, trading_hold is set and stays
 //   T8   a later lock loss with the core unused leaves trading_hold set
 //   T9   the reset key clears trading_hold, then a lock loss with the core in use sets it
-//   ALL  the PHY reset request waits for core_rst_n, and each release is on its own clock edge
+//   ALL  the PHY reset request waits for core_rst_n and core_ready, and each release is on its
+//        own clock edge
 //
 // Clock is a 200 MHz board_clk and a 125 MHz rgmii_rx_clk. A full pass takes about 115 ms
 // of simulated time and a watchdog stops the run at 180 ms.
@@ -47,6 +49,10 @@ module clk_rst_gen_tb;
 
   localparam realtime PHY_ANEG_NS = 20_000.0;  // PHY model, from the PHY reset release to the clock start
   localparam realtime STEP_NS     = 1_000.0;   // slack for synchroniser delays
+
+  // Core model, core_ready rises READY_CYCLES core_clk edges after the core reset release
+  localparam int      READY_CYCLES = 101;
+  localparam realtime READY_NS     = 440.0;  // just under READY_CYCLES in ns
 
   // 200 MHz board clock
   logic board_clk;
@@ -79,6 +85,7 @@ module clk_rst_gen_tb;
   logic phy_rst_n;
   logic eth_phy_rst_n;
   logic core_used;
+  logic core_ready;
   logic trading_hold;
 
   clk_rst_gen dut (
@@ -86,6 +93,7 @@ module clk_rst_gen_tb;
     .sys_rst_n     (sys_rst_n),
     .rgmii_rx_clk  (rgmii_rx_clk),
     .core_used     (core_used),
+    .core_ready    (core_ready),
     .core_clk      (core_clk),
     .core_rst_n    (core_rst_n),
     .phy_rst_n     (phy_rst_n),
@@ -101,6 +109,20 @@ module clk_rst_gen_tb;
       core_used <= 1'b0;
     end else if (use_core) begin
       core_used <= 1'b1;
+    end
+  end
+
+  // core_ready rises READY_CYCLES edges after the core reset release
+  int ready_count;  // edges seen since the release
+
+  always_ff @(posedge core_clk or negedge core_rst_n) begin
+    if (!core_rst_n) begin
+      ready_count <= 0;
+      core_ready  <= 1'b0;
+    end else if (ready_count < READY_CYCLES - 1) begin
+      ready_count <= ready_count + 1;
+    end else begin
+      core_ready <= 1'b1;
     end
   end
 
@@ -197,14 +219,14 @@ module clk_rst_gen_tb;
     n_phy_fall++;
   end
 
-  // The PHY-side reset request may only be released once the core domain is out of reset.
-  // Otherwise a frame could reach the RX CDC FIFO while its read side is still in reset.
+  // The PHY-side reset request may only be released once the core is out of reset and ready.
+  // Otherwise a frame could reach the RX CDC FIFO while the core cannot take it.
   int n_phy_req_rise  = 0;  // releases seen
-  int n_phy_req_early = 0;  // releases while core_rst_n was low
+  int n_phy_req_early = 0;  // releases while core_rst_n or core_ready was low
 
   always @(posedge dut.phy_rst_req_n) begin
     n_phy_req_rise++;
-    if (core_rst_n !== 1'b1) begin
+    if (core_rst_n !== 1'b1 || core_ready !== 1'b1) begin
       n_phy_req_early++;
     end
   end
@@ -252,8 +274,8 @@ module clk_rst_gen_tb;
     check({label, " core_rst_n released after lock"},
           delta > 0 && delta < STEP_NS, $sformatf("(%s)", us(delta)));
     delta = t_phy_rise - t_core_rise;
-    check({label, " phy_rst_n released after core_rst_n"},
-          delta > 0 && delta < STEP_NS, $sformatf("(%s)", us(delta)));
+    check({label, " phy_rst_n released after core_ready"},
+          delta >= READY_NS && delta < READY_NS + STEP_NS, $sformatf("(%s)", us(delta)));
     check({label, " all outputs released"},
           core_rst_n === 1'b1 && phy_rst_n === 1'b1 && eth_phy_rst_n === 1'b1);
   endtask
@@ -545,7 +567,7 @@ module clk_rst_gen_tb;
     check("T9 trading_hold set by a lock loss with the core in use", trading_hold === 1'b1);
 
     // Checks over the whole run, twelve bring-ups (P, T1, T2c, T3 to T8, T9 twice)
-    check("ALL phy_rst_n request only released after core_rst_n (every bring-up)",
+    check("ALL phy_rst_n request only released after core_rst_n and core_ready (every bring-up)",
           n_phy_req_rise == 12 && n_phy_req_early == 0,
           $sformatf("(%0d releases, %0d early)", n_phy_req_rise, n_phy_req_early));
     check("Every reset release is on its own clock edge",

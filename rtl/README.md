@@ -118,7 +118,7 @@ Keys read low when pressed. LED1 to LED4 on the carrier board are active-low. Th
 
 | Pin | Name           | Does                                                                                                                                      |
 | --- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| F15 | RESET key      | full restart of the PHY, MMCM and both clock domains (5 ms debounce)                                                                      |
+| F15 | RESET key      | full restart of the PHY, MMCM and both clock domains (5 ms debounce). Empties the order book                                              |
 | L19 | KEY1, kill     | stops all trading (5 ms debounce). The kill is latched until the RESET key                                                                |
 | L13 | LED1           | 1 Hz heartbeat. The core clock is running and out of reset, which needs a gigabit link                                                    |
 | M13 | LED2           | lit while KEY1 is held, and after a link drop that stopped trading. Then it stays lit until the RESET key                                 |
@@ -130,7 +130,9 @@ Keys read low when pressed. LED1 to LED4 on the carrier board are active-low. Th
 
 Everything is timed from the 200 MHz board clock (`clk_rst_gen.sv`). If the RX clock stops (cable pulled) or the MMCM loses lock, both domains go back into reset together and the sequence restarts from step 3. The clocks and the link recover on their own.
 
-Trading does not. If the chip had accepted a packet or the kill was on before the drop, no order leaves until you press RESET, and LED2 stays lit. The restart clears the kill, the position and the order numbers, and the order book has missed messages, so trading on would be wrong. A drop before the first packet changes nothing, because the RX clock may stop while the link comes up. The PHY's datasheet does not say what that clock does without a link.
+Trading does not. If the chip had accepted a packet or the kill was on before the drop, no order leaves until you press RESET, and LED2 stays lit. The restart clears the kill, the position, the order numbers and the order book, but the market still holds the orders from before the drop. Trading on without them would be wrong. A drop before the first packet changes nothing, because the RX clock may stop while the link comes up. The PHY's datasheet does not say what that clock does without a link.
+
+Every restart also clears the chip's memory of the market, the cash and the positions. The order book clears while the core is in reset. The parser then clears its order table, one entry per cycle, which takes about 5 us. The MACs stay in reset until it is done, so no packet can arrive in between.
 
 ![Reset sequence from the RESET key to released clock domains, with the restart loop](diagrams/reset_sequence.svg)
 
@@ -193,18 +195,18 @@ The two sides also differ on purpose. The SW order book is a matching engine, an
 
 ## Timing
 
-Slack is the time to spare on a path. Positive slack means the path meets timing. The last build (H7, 2026-12-21, RTL of commit `eb5ceb0`) met all constraints at 225 MHz. Its reports are in `vivado/build/impl_reports/`, which is gitignored.
+Slack is the time to spare on a path. Positive slack means the path meets timing. The last build (H8, 2026-12-22, the bitstream in `vivado/bitstream/`) met all constraints at 225 MHz. Its reports are in `vivado/build/impl_reports/`, which is gitignored.
 
 | Clock            | Worst setup slack | Worst hold slack |
 | ---------------- | ----------------- | ---------------- |
-| core 225 MHz     | +0.043 ns         | +0.036 ns        |
-| RGMII RX 125 MHz | +0.469 ns         | +0.115 ns        |
-| board 200 MHz    | +1.464 ns         | +0.159 ns        |
+| core 225 MHz     | +0.078 ns         | +0.074 ns        |
+| RGMII RX 125 MHz | +0.469 ns         | +0.121 ns        |
+| board 200 MHz    | +1.630 ns         | +0.121 ns        |
 | RGMII TX pins    | +0.181 ns         | +0.221 ns        |
 
-The design uses 10,472 LUTs (7.8 %), 18,346 flip-flops (6.8 %), 3.5 block RAM tiles (1 %) and 8 DSPs (1 %).
+The design uses 10,563 LUTs (7.8 %), 18,407 flip-flops (6.8 %), 3.5 block RAM tiles (1 %) and 8 DSPs (1 %).
 
-The CDC report has no Critical item. 79 CDC-1, 14 CDC-7 and 225 CDC-15 endpoints are waived, each with its reason in the constraint file. `vivado/scripts/check_warnings.py` checks the warnings of a build ([`vivado/README.md`](../vivado/README.md), section 2).
+The CDC report has no Critical item. 79 CDC-1, 15 CDC-7 and 225 CDC-15 endpoints are waived, each with its reason in the constraint file. `vivado/scripts/check_warnings.py` checks the warnings of a build ([`vivado/README.md`](../vivado/README.md), section 2).
 
 ### Why 225 MHz and not 250 MHz
 
@@ -214,21 +216,19 @@ The spec says 250 MHz. Nineteen rounds of pipelining in July 2026 got the design
 
 The margin is thin and nobody is chasing it. Fix a path when a build fails. This table lists the tightest setup paths of this build, in order.
 
-| Slack     | Path                                                                                        |
-| --------- | ------------------------------------------------------------------------------------------- |
-| +0.043 ns | order book quantity select into a side copy (`qty_source_q` to `side_copy`, 4 logic levels) |
-| +0.062 ns | RX FIFO read side into the parser's checksum adder (`u_rx_fifo` to `csum_acc`)              |
-| +0.082 ns | order book asset to a write enable copy (1 logic level, mostly routing)                     |
-| +0.086 ns | alpha engine, EMA difference sum (`s0_mid_bid` to `s1_ema_delta_raw`, 12 logic levels)      |
-| +0.101 ns | parser checksum into `frame_bad`                                                            |
-| +0.110 ns | order book state to a side copy's clock enable (2 logic levels)                             |
+| Slack     | Path                                                                                                |
+| --------- | --------------------------------------------------------------------------------------------------- |
+| +0.078 ns | alpha engine, EMA difference sum (`s0_ema_avg` to `s1_ema_delta_raw`, 9 logic levels)               |
+| +0.104 ns | order book reset into a side copy (`rst_q` to the reset pins of `side_copy`, no logic, all routing) |
+| +0.107 ns | order book shift direction into a side copy (`remove_q` to `side_copy`, 2 logic levels)             |
+| +0.123 ns | order book reset into the compare registers (`rst_q` to `level_used_q`, no logic)                   |
 
-The order changes from build to build, because placement moves a path by tenths of a nanosecond. If the checksum adder path fails, register what goes into the add so the add starts from flops. The sum is then ready one cycle later, and the frame verdict already waits longer than that. The router fixes hold on every build, so do not add logic for it.
+The order changes from build to build, because placement moves a path by tenths of a nanosecond. The parser's checksum adder (`u_rx_fifo` to `csum_acc`) can also end up near the top. If it fails, register what goes into the add so the add starts from flops. The sum is then ready one cycle later, and the frame verdict already waits longer than that. The router fixes hold on every build, so do not add logic for it.
 
 ### Other timing notes
 
 - The RGMII pin constraints use the JL2121 datasheet (preliminary) numbers and assume matched board traces. `RX_IDELAY_TAPS` sets the RX sample point (11 today). RX pins have setup +0.469 ns and hold +0.405 ns.
-- The order book (`order_book_array.sv`) is about 10k flops spread over the die, so wires limited it, not logic. Each update works on a local copy of one asset and side (`side_copy`), in short stages. Sums and compares are done ahead for every level. Write enables are registered (`book_write_en_q`, `shift_en_q`, `write_en_q`). The busiest controls have `max_fanout`. The book has no runtime reset, because a reset net to that many flops failed timing.
+- The order book (`order_book_array.sv`) is about 10k flops spread over the die, so wires limited it, not logic. Each update works on a local copy of one asset and side (`side_copy`), in short stages. Sums and compares are done ahead for every level. Write enables are registered (`book_write_en_q`, `shift_en_q`, `write_en_q`). The busiest controls have `max_fanout`. A reset net to that many flops failed timing, so a reset clears the book through its write port. It holds `side_copy` at 0 and every write enable high.
 - RTL comments give each register stage's reason in a few words.
 
 How to build and check timing is in [`vivado/README.md`](../vivado/README.md).

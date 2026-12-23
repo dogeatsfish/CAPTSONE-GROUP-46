@@ -7,8 +7,9 @@
 // side and symbol, so a block RAM table indexed by the low order reference bits holds them
 // for Executed, Cancel, Delete and Replace.
 //
-// The logic relies on five rules.
+// The logic relies on six rules.
 //   The byte stream cannot be stalled, s_axis_tready is always high.
+//   No byte arrives between a reset and table_ready.
 //   An IPv4 header is 20 bytes (IHL is 5), so the fixed offsets hold.
 //   The shortest message (Delete, 19 bytes plus a 2 byte length) takes 21 cycles.
 //   The resolve FSM needs about 14 cycles at most (a Replace, busy book).
@@ -19,6 +20,8 @@
 // an ADD, and a Cancel or Executed is cut to the shares left. The symbol id is the low byte
 // of Stock Locate. Packets not IPv4, UDP and ITCH_UDP_PORT are dropped. A bad checksum
 // pulses frame_bad and never stalls an update.
+//
+// A reset clears the table, one entry per cycle, and table_ready rises when it is done.
 //
 // Clock is core_clk. An update leaves 2 cycles after the last byte of an Add, 4 for a Delete
 // or the first half of a Replace, 5 for Cancel or Executed. A rejected packet is dropped to tlast.
@@ -61,7 +64,10 @@ module cut_through_parser
   // Frame verdict to the pre-trade risk gateway
   output logic                     frame_open,       // accepted packet in progress
   output logic                     frame_good,       // pulse, the frame ended good
-  output logic                     frame_bad         // pulse, the frame ended bad
+  output logic                     frame_bad,        // pulse, the frame ended bad
+
+  // Order table status
+  output logic                     table_ready       // the table is clear, bytes may arrive
 );
 
   // Ingest FSM states
@@ -76,6 +82,7 @@ module cut_through_parser
 
   // Resolve FSM states. E0 is the edge that samples the last byte of the message.
   typedef enum logic [2:0] {
+    R_CLEAR,  // after a reset, write 0 to every entry of the table
     R_IDLE,   // E1  copy the message, an Add is sent and written to the table here
     R_WAIT,   // E2  the table read lands in ref_rdata_q
     R_READ,   // E3  Delete and Replace send their REDUCE, Executed and Cancel register diff
@@ -450,6 +457,8 @@ module cut_through_parser
   logic [QTY_W-1:0]    shares_diff_q;     // table shares minus message shares, registered for the E4 mux
   logic                shares_greater_q;  // table shares above message shares, registered for the E4 mux
 
+  logic [REF_ADDR_W-1:0] clear_addr_q;  // table entry that R_CLEAR writes next
+
   // The message being resolved, copied at E1
   logic [7:0]          pending_type;
   logic [SYMBOL_W-1:0] pending_symbol;
@@ -491,7 +500,9 @@ module cut_through_parser
   // pending_ref drive the table address pins.
   always_ff @(posedge core_clk) begin
     if (!core_rst_n) begin
-      res_state        <= R_IDLE;
+      res_state        <= R_CLEAR;
+      clear_addr_q     <= '0;
+      table_ready      <= 1'b0;
       m_axis_tvalid    <= 1'b0;
       update_q         <= '0;
       ref_we           <= 1'b0;
@@ -514,6 +525,17 @@ module cut_through_parser
       ref_we <= 1'b0;
 
       case (res_state)
+
+        R_CLEAR: begin
+          ref_we       <= 1'b1;
+          ref_waddr    <= clear_addr_q;
+          ref_wdata    <= '0;
+          clear_addr_q <= clear_addr_q + 1'b1;
+          if (clear_addr_q == '1) begin
+            table_ready <= 1'b1;
+            res_state   <= R_IDLE;
+          end
+        end
 
         R_IDLE: begin
           if (msg_done) begin
@@ -550,7 +572,6 @@ module cut_through_parser
             // Delete and Replace beat 1 reduce by the whole order. A Replace inherits
             // its side and symbol from the table, the message does not repeat them.
             ITCH_DELETE, ITCH_REPLACE: begin
-              // Tested as valid first so an unwritten entry (X in simulation) counts as not valid
               if (ref_rdata_q.valid) begin
                 // Unreachable as msg_done needs a free output register (a_msg_done_out_free)
                 // verilator coverage_off
@@ -647,7 +668,7 @@ module cut_through_parser
           end
         end
 
-        // Unreachable as states 6 and 7 are not used
+        // Unreachable as state 7 is not used
         // verilator coverage_off
         default: res_state <= R_IDLE;
         // verilator coverage_on

@@ -23,7 +23,8 @@
 //   T19      every asset and side with full-width price, quantity and timestamp patterns
 //            (0x55555555 and 0xAAAAAAAA): two ADDs, then two removals that promote the levels
 //   T20      updates for assets 5 and up are dropped, whatever bits of symbol_id are set
-//   T21      reduce_miss_count saturates at 0xFFFF and a reset clears it, keeping the book
+//   T21      reduce_miss_count saturates at 0xFFFF, a reset clears it and empties the book
+//   T22      a reset of one cycle empties the book at any point of an update
 //
 // Clock is core_clk. The run takes about 2.1 ms, nearly all of it T21, and a watchdog stops it
 // at 6 ms.
@@ -186,6 +187,39 @@ module order_book_array_tb
     entry.price    = price;
     entry.quantity = qty;
     return entry;
+  endfunction
+
+  // Book entries and top outputs that are not 0, an unknown value counts too
+  localparam int NUM_SIDES = 2;  // bid, ask
+
+  function automatic int used_entries();
+    int count;
+    count = 0;
+    for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
+      for (int unsigned side = 0; side < NUM_SIDES; side++) begin
+        for (int unsigned level = 0; level < NUM_LEVELS; level++) begin
+          if (dut.book[asset][side][level] !== '0) begin
+            count++;
+          end
+        end
+      end
+      if (tob_bid_price[asset] !== '0) begin
+        count++;
+      end
+      if (tob_bid_qty[asset] !== '0) begin
+        count++;
+      end
+      if (tob_ask_price[asset] !== '0) begin
+        count++;
+      end
+      if (tob_ask_qty[asset] !== '0) begin
+        count++;
+      end
+      if (tob_timestamp[asset] !== '0) begin
+        count++;
+      end
+    end
+    return count;
   endfunction
 
   task automatic expect_tob_bid(input int asset, input logic [31:0] price, input logic [31:0] qty);
@@ -551,8 +585,8 @@ module order_book_array_tb
 
     // T21. A REDUCE miss on an empty side counts up to 0xFFFF and stays there, with no wrap to 0.
     // The loop sends every miss for real, so it takes about 65,000 updates. A reset then clears
-    // the count and leaves the book as it was.
-    $display("\n[T21] reduce_miss_count saturates at 0xFFFF, a reset clears it");
+    // the count and empties the book.
+    $display("\n[T21] reduce_miss_count saturates at 0xFFFF, a reset clears it and empties the book");
     begin
       automatic int stall_count;
       for (int unsigned n = 0; n < 65540; n++) begin
@@ -564,6 +598,7 @@ module order_book_array_tb
       repeat (30) @(posedge core_clk);
       check_hex("T21 one more miss stays at 0xFFFF", 64'(reduce_miss_count), 64'h0000_FFFF);
     end
+    check_int("T21 book not empty before the reset", (used_entries() > 0) ? 1 : 0, 1);
     @(negedge core_clk);
     core_rst_n = 1'b0;
     repeat (3) @(posedge core_clk);
@@ -573,9 +608,35 @@ module order_book_array_tb
     check_int("T21 reset clears reduce_miss_count", int'(reduce_miss_count), 0);
     check_int("T21 s_axis_tready high after reset", int'(s_axis_tready), 1);
     check_int("T21 book_busy idle after reset", int'(book_busy), 0);
-    expect_tob_bid(3, 32'd16, 32'd100);  // a reset leaves the book and tob as they were
-    expect_depth(3, SIDE_BID, 13, 32'd3,  32'd100);
-    expect_depth(3, SIDE_BID, 14, 32'd0,  32'd0);
+    check_int("T21 reset empties the book", used_entries(), 0);
+    send(3, SIDE_BID, 32'd5, 32'd7, MSG_ADD, 16'hF202);
+    expect_tob_bid(3, 32'd5, 32'd7);
+    expect_depth(3, SIDE_BID, 1, 32'd0, 32'd0);
+
+    // T22. A reset of one cycle, started at each point of an update, leaves nothing behind.
+    // The extra ADD goes to asset 1 and the reset starts delay cycles after it is taken.
+    $display("\n[T22] A reset of one cycle empties the book at any point of an update");
+    begin
+      automatic int bad = 0;
+      automatic int stall_count;
+      for (int delay = 0; delay < 12; delay++) begin
+        send(1, SIDE_BID, 32'd50, 32'd10, MSG_ADD, 16'hF300);
+        send(1, SIDE_BID, 32'd60, 32'd10, MSG_ADD, 16'hF301);
+        send(4, SIDE_ASK, 32'd70, 32'd10, MSG_ADD, 16'hF302);
+        push(1, SIDE_BID, 32'd65, 32'd10, MSG_ADD, 16'hF303, stall_count);
+        repeat (delay) @(negedge core_clk);
+        core_rst_n = 1'b0;  // low for exactly one rising edge
+        @(negedge core_clk);
+        core_rst_n = 1'b1;
+        repeat (4) @(posedge core_clk);
+        if (used_entries() != 0 || s_axis_tready !== 1'b1 || book_busy !== '0) begin
+          bad++;
+        end
+      end
+      check_int("T22 iterations with anything left after a one cycle reset", bad, 0);
+    end
+    send(2, SIDE_BID, 32'd80, 32'd3, MSG_ADD, 16'hF304);
+    expect_tob_bid(2, 32'd80, 32'd3);
 
     // Summary
     $display("\n==================================================");

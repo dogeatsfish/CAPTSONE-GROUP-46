@@ -105,6 +105,7 @@ module commontrader_top
   logic board_clk;
   logic core_used_q;   // the chip was in use since its last reset
   logic trading_hold;  // on board_clk, a link drop while in use keeps trading off
+  logic table_ready;   // the parser's order table is clear, so frames may arrive
 
 `ifdef SYNTHESIS
   logic board_clk_ibuf;
@@ -160,6 +161,7 @@ module commontrader_top
     .sys_rst_n     (sys_rst_n),
     .rgmii_rx_clk  (rgmii_rx_clk_bufg),
     .core_used     (core_used_q),
+    .core_ready    (table_ready),
     .core_clk      (core_clk),
     .core_rst_n    (core_rst_n),
     .phy_rst_n     (phy_rst_n),
@@ -300,7 +302,8 @@ module commontrader_top
     .r_valid       (),  // unused, the gateway takes the verdict from frame_good and frame_bad
     .frame_open    (frame_open),
     .frame_good    (frame_good),
-    .frame_bad     (frame_bad)
+    .frame_bad     (frame_bad),
+    .table_ready   (table_ready)
   );
 
   // Core in use. Set by the first accepted frame or by the kill switch. A link drop after

@@ -21,6 +21,7 @@
 //
 // Clock is core_clk. An update takes 10 cycles, or 6 if it is rejected.
 // An update for an asset >= NUM_ASSETS is dropped in 1 cycle and not counted as a miss.
+// A reset empties every book.
 // See TODO.md, "Bigger order book and engine".
 //==============================================================================
 
@@ -80,8 +81,8 @@ module order_book_array
   book_update_t incoming;  // s_axis_tdata as a struct
   assign incoming = book_update_t'(s_axis_tdata);
 
-  // Storage has no reset because a reset net to every storage flop was too slow.
-  // It starts at 0 at power-up. A reset leaves the book and tob as they were.
+  // A reset net to every flop of the book was too slow. A reset clears the book through its
+  // write port instead, by writing a side_copy of 0 to every side.
   level_t book [NUM_ASSETS][NUM_SIDES][NUM_LEVELS] = '{default: '0};
 
   // Copy of level 0 and its time, driving the outputs so they are not wired into the book
@@ -133,7 +134,7 @@ module order_book_array
   level_t new_top_q;      // top after the update
   logic   top_changed_q;
 
-  // Book write enable, one bit per asset and side, set in CHECK_TOP. Registered and copied
+  // Book write enable, one bit per asset and side, set in CHECK_TOP and in reset. Registered and copied
   // for fanout, because decoding the asset and side in STORE was too slow.
   (* max_fanout = 32 *) logic [NUM_ASSETS-1:0][NUM_SIDES-1:0] book_write_en_q;
 
@@ -230,6 +231,12 @@ module order_book_array
       tob_updated       <= '0;
       reduce_miss_count <= '0;
 
+      // Empty the book and its top. The write-back block copies side_copy to every side.
+      side_copy       <= '{default: '0};
+      book_write_en_q <= '1;
+      tob             <= '{default: '0};
+      tob_time        <= '{default: '0};
+
       // These don't matter until set. They reset only because a register here without
       // one would need rst_q in its enable. Changing the list changes timing.
       update_asset_q      <= '0;
@@ -241,7 +248,6 @@ module order_book_array
       qty_source_q        <= QTY_FROM_UPDATE;
       target_level_dup_q  <= '0;
       remove_q            <= 1'b0;
-      book_write_en_q     <= '0;
       shift_en_q          <= '0;
       write_en_q          <= '0;
       old_top_q           <= '0;
@@ -400,8 +406,8 @@ module order_book_array
     end
   end
 
-  // Book write-back at the end of STORE, the only time book_write_en_q is high.
-  // No reset. Each enable bit drives one asset and side directly.
+  // Book write-back. One enable is high in STORE, and all of them in a reset, which clears
+  // the book. Each enable bit drives one asset and side directly.
   always_ff @(posedge core_clk) begin
     for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
       for (int unsigned side = 0; side < NUM_SIDES; side++) begin

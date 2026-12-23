@@ -13,8 +13,8 @@
 //
 // Sequence. sys_rst_n is debounced, the PHY is held in reset, and the MMCM waits for a
 // steady rgmii_rx_clk. On lock core_rst_n is released, then phy_rst_n (which also resets the
-// TX MAC). The RX MAC cannot be back-pressured, so no frame may reach the RX CDC FIFO while
-// its read side is in reset.
+// TX MAC) once core_ready is high. The RX MAC cannot be back-pressured, so no frame may reach
+// the RX CDC FIFO while the core is in reset or still clearing its memories.
 //
 // Watchdog. A stopped rgmii_rx_clk or lost mmcm_locked asserts both resets and restarts at
 // the MMCM reset. Gigabit is required, as 100 and 10 Mb/s clocks never lock. The core
@@ -42,6 +42,7 @@ module clk_rst_gen #(
   input  logic sys_rst_n,       // board reset, active low, bouncy
   input  logic rgmii_rx_clk,    // 125 MHz from the PHY
   input  logic core_used,       // from core_clk, the chip was in use since its last reset
+  input  logic core_ready,      // from core_clk, low from a core reset until frames may arrive
   output logic core_clk,        // 225 MHz
   output logic core_rst_n,      // synchronous to core_clk
   output logic phy_rst_n,       // synchronous to rgmii_rx_clk
@@ -138,14 +139,14 @@ module clk_rst_gen #(
 
   assign rx_clk_alive = (rx_idle_timer != RX_IDLE_W'(RX_IDLE_CYCLES));
 
-  // Synchronisers into board_clk for the MMCM lock, the core reset release and core_used
+  // Synchronisers into board_clk for the MMCM lock, the core being up and core_used
   (* ASYNC_REG = "TRUE" *) logic lock_meta      = 1'b0;
   (* ASYNC_REG = "TRUE" *) logic lock_sync      = 1'b0;
   (* ASYNC_REG = "TRUE" *) logic core_up_meta   = 1'b0;
   (* ASYNC_REG = "TRUE" *) logic core_up_sync   = 1'b0;
   (* ASYNC_REG = "TRUE" *) logic core_used_meta = 1'b0;
   (* ASYNC_REG = "TRUE" *) logic core_used_sync = 1'b0;
-  logic core_up_q;  // copy of core_rst_n on a core_clk flop, so no LUT feeds core_up_meta
+  logic core_up_q;  // core out of reset and ready, on a core_clk flop so no LUT feeds core_up_meta
 
   always_ff @(posedge board_clk) begin
     lock_meta    <= mmcm_locked;
@@ -177,8 +178,8 @@ module clk_rst_gen #(
       phy_rst_req_n  <= 1'b0;
       trading_hold_q <= 1'b0;
     end else begin
-      // The PHY side follows the core side. It releases only once core_rst_n is seen
-      // high and asserts together with it.
+      // The PHY side follows the core side. It releases only once the core is seen out of
+      // reset and ready, and asserts together with it.
       phy_rst_req_n <= core_rst_req_n & core_up_sync;
 
       case (seq)
@@ -329,7 +330,7 @@ module clk_rst_gen #(
       core_rst_meta <= 1'b1;
       core_rst_sync <= core_rst_meta;
       core_rst_q    <= ~core_rst_sync;
-      core_up_q     <= core_rst_sync;
+      core_up_q     <= core_rst_sync && core_ready;
     end
   end
 

@@ -23,7 +23,8 @@
 //   P-p         a 1 byte message is skipped, whether more messages follow or not
 //   P-q         timestamp wrap, an Add and a Replace with extra bytes after their fields, and a
 //               second parser with PKT_FILTER_EN 0 that takes a packet to the wrong port
-// Clock is core_clk. A run takes about 19 us and a watchdog fails it at 500 us.
+//   P-r         a reset clears the order table
+// Clock is core_clk. A run takes about 35 us and a watchdog fails it at 500 us.
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -61,6 +62,7 @@ module cut_through_parser_tb
   logic                     frame_open;
   logic                     frame_good;
   logic                     frame_bad;
+  logic                     table_ready;
 
   // Clock
   initial begin
@@ -94,7 +96,8 @@ module cut_through_parser_tb
     .r_valid       (r_valid),
     .frame_open    (frame_open),
     .frame_good    (frame_good),
-    .frame_bad     (frame_bad)
+    .frame_bad     (frame_bad),
+    .table_ready   (table_ready)
   );
 
   // Second parser with the packet filter off. It sees the stream only while nf_en is set.
@@ -107,6 +110,7 @@ module cut_through_parser_tb
   logic                     nf_frame_open;
   logic                     nf_frame_good;
   logic                     nf_frame_bad;
+  logic                     nf_table_ready;
   int                       nf_count = 0;       // updates taken from the second parser
   int                       nf_good_count = 0;  // its frame_good pulses
   book_update_t             nf_update;          // the latest update taken from it
@@ -128,7 +132,8 @@ module cut_through_parser_tb
     .r_valid       (nf_r_valid),
     .frame_open    (nf_frame_open),
     .frame_good    (nf_frame_good),
-    .frame_bad     (nf_frame_bad)
+    .frame_bad     (nf_frame_bad),
+    .table_ready   (nf_table_ready)
   );
 
   always @(posedge core_clk) begin
@@ -494,6 +499,39 @@ module cut_through_parser_tb
     latency             = (captured_count > 0) ? (captured_cycle[0] - latency_beat_cycle) : -1;
   endtask
 
+  // Reset both parsers and count the cycles until the order table is clear
+  localparam int CLEAR_TIMEOUT_CYCLES = 2000;
+
+  task automatic reset_parser(output int clear_cycles);
+    @(negedge core_clk);
+    core_rst_n = 1'b0;
+    repeat (2) @(posedge core_clk);
+    check_int("table_ready low in reset", int'(table_ready), 0);
+    repeat (3) @(posedge core_clk);
+    @(negedge core_clk);
+    core_rst_n   = 1'b1;
+    clear_cycles = 0;
+    while (table_ready !== 1'b1 && clear_cycles < CLEAR_TIMEOUT_CYCLES) begin
+      @(posedge core_clk);
+      clear_cycles++;
+    end
+    repeat (2) @(posedge core_clk);
+  endtask
+
+  // Order table entries that are not 0, an unknown value counts too
+  function automatic int used_table_entries();
+    int count;
+    count = 0;
+    for (int unsigned entry = 0; entry < NUM_LIVE_ORDERS; entry++) begin
+      if (dut.ref_table[entry] !== '0) begin
+        count++;
+      end
+    end
+    return count;
+  endfunction
+
+  int clear_cycles;  // cycles from a reset release to table_ready
+
   initial begin
     s_axis_tdata   = 8'h00;
     s_axis_tvalid  = 1'b0;
@@ -501,12 +539,12 @@ module cut_through_parser_tb
     s_axis_tuser   = 1'b0;
     captured_count = 0;
 
-    // Reset
+    // Reset. It is low from time 0, so no assertion sees an unknown reset at the first edge.
     core_rst_n = 1'b0;
-    repeat (5) @(posedge core_clk);
-    @(negedge core_clk);
-    core_rst_n = 1'b1;
-    repeat (2) @(posedge core_clk);
+    reset_parser(clear_cycles);
+    check_int($sformatf("table_ready after about one cycle per entry (%0d cycles)", clear_cycles),
+              (clear_cycles >= NUM_LIVE_ORDERS && clear_cycles <= NUM_LIVE_ORDERS + 2) ? 1 : 0, 1);
+    check_int("order table empty after the reset", used_table_entries(), 0);
 
     check_int("s_axis_tready tied high", int'(s_axis_tready), 1);
 
@@ -1113,6 +1151,42 @@ module cut_through_parser_tb
     check_int("P-q filter off: quantity", int'(nf_update.quantity),  5);
     check_int("P-q filter off: symbol",   int'(nf_update.symbol_id), 9);
     check_int("P-q filter off: one frame_good", nf_good_count, 1);
+
+    // P-r. A reset empties the order table. The references are the first and last entries and
+    // the two around the middle. A Delete of each is silent afterwards, and the table works again.
+    $display("\n[P-r] a reset clears the order table");
+    captured_count = 0;
+    build_encap(16'd4);
+    itch_add(16'd2, 64'd0,    "B", 32'd10, STOCK, 32'd1000);
+    itch_add(16'd2, 64'd511,  "S", 32'd20, STOCK, 32'd2000);
+    itch_add(16'd2, 64'd512,  "B", 32'd30, STOCK, 32'd3000);
+    itch_add(16'd2, 64'd1023, "S", 32'd40, STOCK, 32'd4000);
+    finalize_packet();
+    send_packet();
+    repeat (40) @(posedge core_clk);  // the busy book takes the updates
+    check_int("P-r four Adds: update count", captured_count, 4);
+    check_int("P-r order table not empty before the reset", (used_table_entries() > 0) ? 1 : 0, 1);
+
+    reset_parser(clear_cycles);
+    check_int("P-r order table empty after the reset", used_table_entries(), 0);
+    send_delete_probe(64'd0);
+    check_int("P-r Delete of ref 0 silent", captured_count, 0);
+    send_delete_probe(64'd511);
+    check_int("P-r Delete of ref 511 silent", captured_count, 0);
+    send_delete_probe(64'd512);
+    check_int("P-r Delete of ref 512 silent", captured_count, 0);
+    send_delete_probe(64'd1023);
+    check_int("P-r Delete of ref 1023 silent", captured_count, 0);
+
+    captured_count = 0;
+    build_encap(16'd2);
+    itch_add   (16'd2,  64'd1023, "S", 32'd40, STOCK, 32'd4000);
+    itch_delete(16'd99, 64'd1023);
+    finalize_packet();
+    send_packet();
+    repeat (40) @(posedge core_clk);
+    check_int("P-r Add and Delete after the clear: update count", captured_count, 2);
+    expect_upd(1, "P-r.delete", 8'd2, SIDE_ASK, 32'd4000, 32'd40, MSG_REDUCE);
 
     // Summary
     $display("\n==================================================");

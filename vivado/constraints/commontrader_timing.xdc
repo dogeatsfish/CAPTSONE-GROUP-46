@@ -171,10 +171,12 @@ create_waiver -type CDC -id {CDC-15} -user CommonTrader \
 # stages. When the preset releases, D is still 1 (sync has not risen yet),
 # so q stays 1 whatever the recovery timing and only falls one cycle after
 # the ASYNC_REG sync stage. ASYNC_REG on q itself would block replication.
+# core_up_q is cleared the same way and has core_ready gated into its D. On
+# release its D is 0 (sync has not risen yet), so it stays 0 in the same way.
 create_waiver -type CDC -id {CDC-7} -user CommonTrader \
   -from [get_pins -hierarchical -filter {NAME =~ u_clk_rst/core_rst_req_n_reg*/C || NAME =~ u_clk_rst/phy_rst_req_n_reg*/C}] \
-  -to   [get_pins -hierarchical -filter {NAME =~ u_clk_rst/core_rst_q_reg*/PRE || NAME =~ u_clk_rst/phy_rst_q_reg*/PRE}] \
-  -description {Reset output flop: async assert; on release D is still 1, so q only falls after the ASYNC_REG sync stage (clk_rst_gen.sv)}
+  -to   [get_pins -hierarchical -filter {NAME =~ u_clk_rst/core_rst_q_reg*/PRE || NAME =~ u_clk_rst/phy_rst_q_reg*/PRE || NAME =~ u_clk_rst/core_up_q_reg*/CLR}] \
+  -description {Reset output flop: async assert; on release D still equals q, so q only changes after the ASYNC_REG sync stage (clk_rst_gen.sv)}
 
 #------------------------------------------------------------------------------
 # 6. Unclocked status outputs. The five LEDs and the PHY hardware reset are

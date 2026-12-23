@@ -211,22 +211,22 @@ This table lists the results a mutant can get.
 | `EQUIVALENT`                | survived, with a reason in the list why it can't change behaviour |
 | `BROKEN`, `STALE`           | didn't build in time, or its `find` text no longer matches        |
 
-The score is caught / (mutants − broken − equivalent). In the last full run (nightly of 2026-12-22, commit `bad2a07`) 200 of 203 mutants were caught and 3 are equivalent, so the score was 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it.
+The score is caught / (mutants − broken − equivalent). In the last full run (nightly of 2026-12-22, commit `a96f6ad`) 205 of 208 mutants were caught and 3 are equivalent, so the score was 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it.
 
 ## Assertions (SVA)
 
 SVA is SystemVerilog Assertions, small checkers that watch signals in every bench. Each `tb/sva/<module>_sva.sv` holds a checker and a `bind`, so every instance of the module is checked in every bench that lists the file. The RTL doesn't change. A failure prints `[SVA-FAIL] <module>.<property>`. A cover point counts how often a situation occurred, and the counts print as `[SVA-COVER]` at the end. When `run_tb.py` runs the whole suite, with no bench named, it adds up each cover point over every bench and fails if one is still 0. The failure lists the checker and the cover point.
 
-| Checker                  | Checks                                                                                                                   |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| `cdc_fifo`               | no write when full, no read when empty, Gray pointers move one bit                                                       |
-| `rx_mac_core`            | bad-frame bit only on the last beat, valid only while streaming                                                          |
-| `cut_through_parser`     | spacing between messages, output holds until taken, frame verdicts well-formed, checksum flags match their byte compares |
-| `order_book_array`       | output holds until taken, `book_busy` 8 cycles or fewer, `tob_updated` only after a store                                |
-| `alpha_engine_core`      | an order exactly 4 cycles after its trigger, never without one                                                           |
-| `pre_trade_risk_gateway` | output holds, queue of 8 or fewer, nothing out once killed, bucket within its limit                                      |
-| `outbound_tx_generator`  | one 77-byte frame per trade                                                                                              |
-| `clk_rst_gen`            | RX reset releases after core reset, each on its own clock                                                                |
+| Checker                  | Checks                                                                                                                                                         |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cdc_fifo`               | no write when full, no read when empty, Gray pointers move one bit                                                                                             |
+| `rx_mac_core`            | bad-frame bit only on the last beat, valid only while streaming                                                                                                |
+| `cut_through_parser`     | spacing between messages, output holds until taken, frame verdicts well-formed, checksum flags match their byte compares, no byte while the order table clears |
+| `order_book_array`       | output holds until taken, `book_busy` 8 cycles or fewer, `tob_updated` only after a store                                                                      |
+| `alpha_engine_core`      | an order exactly 4 cycles after its trigger, never without one                                                                                                 |
+| `pre_trade_risk_gateway` | output holds, queue of 8 or fewer, nothing out once killed, bucket within its limit                                                                            |
+| `outbound_tx_generator`  | one 77-byte frame per trade                                                                                                                                    |
+| `clk_rst_gen`            | RX reset releases after core reset and the order table clear, each on its own clock                                                                            |
 
 ## Stimulus generators
 

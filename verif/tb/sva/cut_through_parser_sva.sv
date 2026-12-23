@@ -16,6 +16,7 @@
 //   a_open_no_pending    frame_open never rises while the last verdict is pending
 //   a_csum_len_lo        csum_len_lo equals pkt_idx == 25 in every cycle
 //   a_csum_on            csum_on equals pkt_idx >= 12 in every cycle
+//   a_clear_quiet        no byte arrives before table_ready
 //
 // See cdc_fifo_sva.sv for the [SVA-FAIL] and [SVA-COVER] conventions.
 //==============================================================================
@@ -38,7 +39,8 @@ module cut_through_parser_sva
   input logic                     csum_on,           // pkt_idx >= 12, the checksum start
   input logic                     m_axis_tvalid,
   input logic                     m_axis_tready,
-  input logic [BOOK_UPDATE_W-1:0] m_axis_tdata
+  input logic [BOOK_UPDATE_W-1:0] m_axis_tdata,
+  input logic                     table_ready        // the order table is clear
 );
 
   default clocking cb @(posedge core_clk); endclocking
@@ -87,6 +89,19 @@ module cut_through_parser_sva
   a_csum_on: assert property (disable iff (!core_rst_n)
       csum_on == (pkt_idx >= 16'd12))
     else $error("[SVA-FAIL] cut_through_parser.a_csum_on: csum_on differs from pkt_idx >= 12");
+
+  // In simulation no flop holds a meaningful value before the first reset is clocked in
+  bit reset_seen = 1'b0;
+
+  always @(posedge core_clk) begin
+    if (!core_rst_n) begin
+      reset_seen <= 1'b1;
+    end
+  end
+
+  a_clear_quiet: assert property (disable iff (!core_rst_n)
+      (reset_seen && !table_ready) |-> !s_axis_tvalid)
+    else $error("[SVA-FAIL] cut_through_parser.a_clear_quiet: a byte arrived before the order table was clear");
 
   // Cover counters, printed at the end of the run
   int unsigned c_msg_done = 0;

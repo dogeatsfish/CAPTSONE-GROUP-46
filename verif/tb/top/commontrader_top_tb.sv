@@ -20,7 +20,8 @@
 //   T12  status LEDs the other tests never light, TX FIFO overflow, order drop and heartbeat
 //   T13  16-bit counters stop at 65535, timestamp wrap, bad-frame LED falls. Runs before T10
 //   T10  kill switch (FS-10) suppresses the outbound path
-//   T14  reset key pressed mid-run clears every counter and flag, then a good frame is counted good
+//   T14  reset key pressed mid-run clears every counter, flag, the book and the order table,
+//        then the chip trades as it did after power-up
 //   T15  a link drop after the chip was in use (T15b a packet, T15d the kill key) keeps trading
 //        off until the reset key (T15c). A drop before that (T15a) does not
 //
@@ -841,18 +842,55 @@ module commontrader_top_tb
     wait_link_up("T15 reset key");
   endtask
 
-  // One packet with two bids on asset 4. After a core reset the first primes the average and the
-  // second moves the mid by 300, over THRESHOLD, so the engine sells at the second bid.
+  // One packet with two bids on asset 4, sent to an empty book. The first primes the average with
+  // no ask and the second moves the mid by 300, over THRESHOLD, so the engine sells at it.
+  localparam logic [31:0] MOVE_FIRST_BID = 32'd5000;
+  localparam logic [31:0] MOVE_STEP      = 32'd600;
   logic [63:0] move_ref = 64'd1000;  // next unused order reference
 
-  task automatic move_market(input logic [31:0] first_bid);
+  task automatic move_market();
     build_encap(16'd2);
-    itch_add(16'd4, move_ref,         "B", 32'd100, "TSLA    ", first_bid);
-    itch_add(16'd4, move_ref + 64'd1, "B", 32'd100, "TSLA    ", first_bid + 32'd600);
+    itch_add(16'd4, move_ref,         "B", 32'd100, "TSLA    ", MOVE_FIRST_BID);
+    itch_add(16'd4, move_ref + 64'd1, "B", 32'd100, "TSLA    ", MOVE_FIRST_BID + MOVE_STEP);
     move_ref = move_ref + 64'd2;
     finalize_packet();
     send_frame();
   endtask
+
+  // Book and order table entries and top of book values that are not 0, an unknown value counts
+  localparam int NUM_SIDES = 2;  // bid, ask
+
+  function automatic int used_state();
+    int count;
+    count = 0;
+    for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
+      for (int unsigned side = 0; side < NUM_SIDES; side++) begin
+        for (int unsigned level = 0; level < NUM_LEVELS; level++) begin
+          if (dut.u_order_book.book[asset][side][level] !== '0) begin
+            count++;
+          end
+        end
+      end
+      if (dut.tob_bid_qty[asset] !== '0) begin
+        count++;
+      end
+      if (dut.tob_ask_qty[asset] !== '0) begin
+        count++;
+      end
+      if (dut.tob_bid_price[asset] !== '0) begin
+        count++;
+      end
+      if (dut.tob_ask_price[asset] !== '0) begin
+        count++;
+      end
+    end
+    for (int unsigned entry = 0; entry < NUM_LIVE_ORDERS; entry++) begin
+      if (dut.u_parser.ref_table[entry] !== '0) begin
+        count++;
+      end
+    end
+    return count;
+  endfunction
 
   // Test sequence
   bit          got;             // the last wait_tx_frame saw a frame
@@ -1256,10 +1294,11 @@ module commontrader_top_tb
               tx_frame_count - frames_before, 0);
 
     // T14. A reset key press in the middle of a run. The PHY reset pin and the core reset fall,
-    // every counter, flag and latch clears, and the chip then works again.
+    // every counter, flag, latch and memory clears, and the chip then works again.
     // The reset key is the only way to make eth_phy_rst_n and sys_rst_n fall after power-up.
     $display("\n[T14] Reset key pressed mid-run");
     hw_kill_switch_n = 1'b1;  // release the kill key first, or the kill latches again
+    check_int("T14 book and table not empty before the reset", (used_state() > 0) ? 1 : 0, 1);
     @(negedge dut.core_clk);
     sys_rst_n = 1'b0;
     #(RESET_HOLD_NS);
@@ -1275,38 +1314,45 @@ module commontrader_top_tb
     check_int("T14 overflow flag cleared",    int'(tx_fifo_overflow),         0);
     check_int("T14 overflow LED off",         int'(led_overflow_n),           1);
     check_int("T14 bad-frame LED off",        int'(led_rx_bad),               0);
+    check_int("T14 book and table cleared",   used_state(),                   0);
 
-    // The RX path works again. The order book keeps its levels over a reset (order_book_array),
-    // so no order is expected here, only a good verdict for a good frame.
-    good_before = frame_good_count;
-    bad_before  = frame_bad_count;
-    build_encap(16'd1);
-    itch_add(16'd0, 64'd80, "B", 32'd100, "AAPL    ", 32'd4000);
+    // The chip behaves as after power-up, so the two Adds of T2 give the same order
+    good_before   = frame_good_count;
+    bad_before    = frame_bad_count;
+    frames_before = tx_frame_count;
+    build_encap(16'd2);
+    itch_add(16'd0, 64'd1, "B", 32'd500, "AAPL    ", 32'd5000);
+    itch_add(16'd0, 64'd2, "S", 32'd500, "AAPL    ", 32'd5100);
     finalize_packet();
     send_frame();
+    wait_tx_frame(2000, got);
     repeat (1500) @(posedge rgmii_rx_clk);
     check_int("T14 good frame after the reset: frame_good", frame_good_count - good_before, 1);
     check_int("T14 good frame after the reset: no frame_bad", frame_bad_count - bad_before, 0);
+    check_int("T14 one order frame after the reset", tx_frame_count - frames_before, 1);
+    check_order_frame("T14", 8'h53 /* 'S' */, 32'd100, "AAPL    ",
+                      32'd5000, 32'd1 /* first UserRefNum */);
 
     // T15. A link drop after the chip was in use keeps trading off until the reset key.
-    // The order book keeps its levels over a reset, so each move_market needs bids above all
-    // earlier ones, or its bids do not move the top of the book.
+    // The same two bids give an order every time only because each reset and link drop empties
+    // the book.
     $display("\n[T15] Trading stays off after a link drop");
 
     // T15a. A drop before any packet does not stop trading
     press_reset();
     drop_link();
     check_int("T15a LED2 off after a drop before any packet", int'(led_kill_n), 1);
-    move_market(32'd5000);
+    move_market();
     wait_tx_frame(2000, got);
     check_int("T15a order frame left", int'(got), 1);
 
     // T15b. The chip is now in use, so the next drop stops trading
     drop_link();
+    check_int("T15b link drop clears the book and table", used_state(), 0);
     check_int("T15b LED2 lit after a drop in use", int'(led_kill_n), 0);
     frames_before = tx_frame_count;
     order_before  = order_count;
-    move_market(32'd5800);
+    move_market();
     repeat (1500) @(posedge rgmii_rx_clk);
     check_int("T15b alpha engine produced an order", (order_count > order_before) ? 1 : 0, 1);
     check_int("T15b no order frame left", tx_frame_count - frames_before, 0);
@@ -1314,7 +1360,7 @@ module commontrader_top_tb
     // T15c. The reset key lets trading start again
     press_reset();
     check_int("T15c LED2 off after the reset key", int'(led_kill_n), 1);
-    move_market(32'd6600);
+    move_market();
     wait_tx_frame(2000, got);
     check_int("T15c order frame left", int'(got), 1);
     check_int("T15c first UserRefNum", int'(captured32(OUCH_OFF+1)), 1);
@@ -1331,7 +1377,7 @@ module commontrader_top_tb
     check_int("T15d LED2 lit after a drop", int'(led_kill_n), 0);
     frames_before = tx_frame_count;
     order_before  = order_count;
-    move_market(32'd7400);
+    move_market();
     repeat (1500) @(posedge rgmii_rx_clk);
     check_int("T15d alpha engine produced an order", (order_count > order_before) ? 1 : 0, 1);
     check_int("T15d no order frame left", tx_frame_count - frames_before, 0);

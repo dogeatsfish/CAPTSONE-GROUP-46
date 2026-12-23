@@ -35,8 +35,9 @@
 <path d="M915,115 L935,115" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
 <text x="850" y="58" text-anchor="middle" font-size="12" fill="#6b7280">step 6</text>
 <rect x="935" y="70" width="130" height="90" rx="8" fill="#e8f1fb" stroke="#8fb4de" stroke-width="1.5"/>
-<text x="1000.0" y="111.0" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Release RX</text>
-<text x="1000.0" y="128.0" text-anchor="middle" font-size="12" fill="#2d333b">domain (RX clock)</text>
+<text x="1000.0" y="102.5" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Release RX</text>
+<text x="1000.0" y="119.5" text-anchor="middle" font-size="12" fill="#2d333b">domain, once the</text>
+<text x="1000.0" y="136.5" text-anchor="middle" font-size="12" fill="#2d333b">order table is clear</text>
 <text x="1000" y="58" text-anchor="middle" font-size="12" fill="#6b7280">step 7</text>
 <path d="M1000,160 L1000,240 L400,240 L400,162" fill="none" stroke="#6b7280" stroke-width="2" marker-end="url(#ah)"/>
 <text x="700.0" y="228" text-anchor="middle" font-size="13" font-weight="600" fill="#2d333b">Restart: the RX clock stops or the MMCM loses lock</text>
