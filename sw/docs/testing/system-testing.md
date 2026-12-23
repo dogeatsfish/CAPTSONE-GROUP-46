@@ -157,7 +157,7 @@ source of orders.
 **Before anything else**, work through the cold-start sequence in
 [`setup/README.md`](../../../setup/README.md): build and
 program the bitstream, run `setup/net_setup.sh`, and confirm the physical link.
-Do not skip the flood-ping step — if the board's activity LED doesn't blink,
+Do not skip the `make flash` step — if the board's activity LED doesn't blink,
 the problem is cabling, PHY or host TX, and no amount of software debugging
 will find it.
 
@@ -198,7 +198,10 @@ Sanity-check the tool itself against loopback first if you like:
 
 ### Engine ↔ board, without the UI
 
-The narrowest hardware test. Two terminals:
+The narrowest hardware test. Before every run, press RESET (F15) on the board, wait for
+LED1 to blink, then run `sudo ./setup/net_setup.sh`. RESET empties the order book and the
+positions, and after a link drop nothing trades until you press it. It also restarts the
+Ethernet link, which is why the network setup comes after it. Then two terminals:
 
 ```bash
 # Terminal A — watch for frames the board sends
@@ -214,10 +217,11 @@ the engine matched those orders.
 
 ### Full stack against the board
 
-1. `sudo ./setup/net_setup.sh` (per session — macOS wipes it on every USB
-   Ethernet re-enumeration).
-2. `cd sw && ./dev.sh`.
-3. In the UI: **Mode = Online**, target **Real Board**, run.
+1. Press RESET (F15) on the board and wait for LED1 to blink, before every run.
+2. `sudo ./setup/net_setup.sh` (after every RESET — macOS wipes it whenever the
+   link restarts).
+3. `cd sw && ./dev.sh`.
+4. In the UI: **Mode = Online**, target **Real Board**, run.
 
 Trades appearing in the blotter means the whole chain worked: UI → service →
 engine → ITCH over the wire → FPGA → OUCH back → matched → streamed to the
@@ -238,8 +242,8 @@ Work inward from the symptom.
 | UI shows "Simulation failed: …"                                  | backend or engine       | read the API terminal — the real traceback is there                                                                                     |
 | `Address already in use` on 8000 or 5173                         | host                    | stop the other process, or move the port and update `API_TARGET` in `vite.config.js`                                                    |
 | Offline run works, loopback online shows no trades               | service config          | check `enable_local_strategy` is being set for loopback targets                                                                         |
-| Hardware run completes with **zero trades**                      | board or link           | board isn't sending OUCH. Go back to `tcpdump` + the activity LED; see [`setup/README.md`](../../../setup/README.md)                    |
-| `tcpdump` shows nothing from the board, LED blinks               | FPGA internals          | bitstream loaded? Put an ILA on the RGMII RX or `rx_mac_core`'s outputs; persistent `rx_error` points at the RGMII RX clock-delay issue |
+| Hardware run completes with **zero trades**                      | board or link           | If LED2 is lit, trading is off: press RESET and start again. Otherwise the board isn't sending OUCH, so go back to `tcpdump` + the activity LED; see [`setup/README.md`](../../../setup/README.md)                    |
+| `tcpdump` shows nothing from the board, LED blinks               | FPGA internals          | bitstream loaded? Put an ILA on the RGMII RX or `rx_mac_core`'s outputs; a rising `rx_bad_frame_count` (the red core board LED flashes) points at the RGMII RX clock-delay issue |
 | `/compile` (Alpha Engine) fails                                  | Vivado                  | not installed or not on `PATH` — expected outside a Vivado machine                                                                      |
 
 Two traps worth knowing:
