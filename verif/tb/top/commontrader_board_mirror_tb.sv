@@ -14,7 +14,7 @@
 // It differs from the board in two ways.
 //   Pacing. Gaps between frames are capped, then the bench idles while the token bucket is
 //   empty or an alpha cooldown runs, until the software's real gap is used up.
-//   Reset. The real reset timers run, about 27 ms before the first frame.
+//   Reset. The real reset timers run, about 22 ms before the first frame.
 // Tests
 //   M1  every ITCH message reaches the order book, one per frame. A stimulus that starts after
 //       record 0 opens with Cancels for orders it never added, and the parser ignores those.
@@ -25,7 +25,7 @@
 //   M6  at least one OUCH order. M7 the decoded orders match golden.txt
 //   M8  no accepted order is left without a frame. M9 the portfolio matches the accepted orders
 //
-// Slowest bench of the set, about 39 ms of simulated time.
+// Slowest bench of the set, about 34 ms of simulated time.
 // See TODO.md, "Symbol identity".
 //==============================================================================
 

@@ -48,6 +48,11 @@ proc newest_checkpoint {runs} {
 
 set ckp ""
 if {$have_design} {
+    # Another design, such as the synthesized one, would get the stamp of the routed checkpoint
+    if {$cd ne "impl_1"} {
+        puts "ERROR: make_reports: the open design is $cd, not impl_1. Open the implemented design (Open Implemented Design) and run this again."
+        return -code error
+    }
     puts "make_reports: using the open design $cd"
 } else {
     cd $repo

@@ -1,7 +1,8 @@
 name: Software CI
 
 # Builds and tests the software side (sw/): the C++ engine, the FastAPI
-# service, and the React UI. The RTL has its own manual-only workflow (ci.yml).
+# service, and the React UI. The RTL has its own workflows, hardware-ci.yml and
+# hardware-nightly.yml.
 on:
   pull_request:
     paths:

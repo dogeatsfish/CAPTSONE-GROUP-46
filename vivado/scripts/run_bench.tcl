@@ -118,7 +118,8 @@ proc run_bench {simset {plusargs {}} {runtime -all}} {
 proc run_all_bench {{plusargs {}}} {
   # Unit-first / integration-last, matching verif/tools/benches.txt BENCH_ORDER.
   set order {clk_rst_gen cdc_fifo rx_mac tx_mac parser order_book order_book_crv \
-             alpha_engine risk_gateway portfolio_state tx_gen integration replay \
+             alpha_engine alpha_engine_crv risk_gateway risk_gateway_crv \
+             portfolio_state tx_gen integration replay \
              integration_crv board_mirror}
   # Append any other sim_* sets that exist but aren't listed, so none are missed.
   foreach fs [lsort [get_filesets -quiet sim_*]] {

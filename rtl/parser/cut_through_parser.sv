@@ -17,9 +17,9 @@
 //
 // The ingest FSM takes one byte per cycle and pulses msg_done on a message's last byte. The
 // resolve FSM then reads the table and sends ADD or REDUCE updates. Replace is a REDUCE then
-// an ADD, and a Cancel or Executed is cut to the shares left. The symbol id is the low byte
-// of Stock Locate. Packets not IPv4, UDP and ITCH_UDP_PORT are dropped. A bad checksum
-// pulses frame_bad and never stalls an update.
+// an ADD, and a Cancel or Executed is cut to the shares left. The symbol id is Stock Locate,
+// or 255 when it does not fit in a byte. Packets not IPv4, UDP and ITCH_UDP_PORT are dropped.
+// A bad checksum pulses frame_bad and never stalls an update.
 //
 // A reset clears the table, one entry per cycle, and table_ready rises when it is done.
 //
@@ -170,12 +170,15 @@ module cut_through_parser
   // Fields of the current message, shifted in big-endian
   logic [63:0]         order_ref;     // order reference number
   logic [63:0]         new_ref;       // Replace, the new order reference number
-  logic [15:0]         stock_locate;  // only the low byte is used downstream
+  logic [15:0]         stock_locate;
   logic [PRICE_W-1:0]  field_price;
   logic [QTY_W-1:0]    field_shares;
   logic                field_side;
-  logic [SYMBOL_W-1:0] field_symbol;  // the low byte of Stock Locate
-  assign field_symbol = stock_locate[SYMBOL_W-1:0];
+
+  // A Stock Locate too large for the symbol id gives the highest id, which has no book. Its low
+  // byte alone would put another stock's orders into one of ours.
+  logic [SYMBOL_W-1:0] field_symbol;
+  assign field_symbol = (stock_locate[15:SYMBOL_W] == '0) ? stock_locate[SYMBOL_W-1:0] : '1;
 
   // Packet filter and end of packet
   logic        filter_ok;         // every header byte checked so far matched

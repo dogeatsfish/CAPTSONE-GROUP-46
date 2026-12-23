@@ -29,7 +29,7 @@ buried, so changing them is a flag and not an edit:
                   on every message it sends to the board.
   --price-scale   fixed-point multiplier, default 10^4 to match OUCH 5.0's
                   four implied decimal places (TODO.md, "Price range").
-  --sw-compat     build the stream the way `make hardware-test` sends it
+  --sw-compat     build the stream the way `make run ITCH_ADDR=192.168.0.1` sends it
                   (sw/engine/runner/src/online_simulation.cpp and
                   sw/engine/network/src/protocol.cpp): one ITCH message per
                   datagram, every message on Stock Locate 1 (MSFT,
@@ -61,7 +61,7 @@ with ct_pkg::NUM_ASSETS -- shrinking it would misalign every check.
 
 The reference book below is deliberately a PRICE-LEVEL book, matching
 rtl/order_book/order_book_array.sv -- not a matching engine. It never crosses
-trades. See interface doc item 5.
+trades. See rtl/README.md, "How the software side matches".
 """
 
 import argparse
@@ -265,7 +265,7 @@ def main():
                     help="ITCH messages per Ethernet frame")
     ap.add_argument("--symbols", type=int, default=5,
                     help="ITCH Stock Locates to spread events across "
-                         "(the CSV has no symbol column -- see interface doc)")
+                         "(the CSV has no symbol column -- see TODO.md, Symbol identity)")
     ap.add_argument("--only-ticker", metavar="SYM", default=None,
                     help="route every event to this one ticker's Stock Locate "
                          "(e.g. MSFT, which is locate 1 and matches the live "
@@ -274,7 +274,7 @@ def main():
     ap.add_argument("--price-scale", type=int, default=10000,
                     help="fixed-point multiplier (OUCH 5.0 uses 4 decimals)")
     ap.add_argument("--sw-compat", action="store_true",
-                    help="match what `make hardware-test` sends: 1 message per "
+                    help="match what `make run ITCH_ADDR=192.168.0.1` sends: 1 message per "
                          "datagram, locate 1, raw order ids, SW MoldUDP64 "
                          "session and sequence (see the module docstring)")
     args = ap.parse_args()

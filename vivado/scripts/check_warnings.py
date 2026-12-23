@@ -12,7 +12,7 @@ about 1 to 2 minutes, no synthesis or implementation), writes
 vivado/build/impl_reports/ and then checks it. It reads
 
   REPORT_DIR   cdc_details.rpt (or cdc.rpt), methodology.rpt, drc.rpt,
-               timing_summary.rpt, build_info.txt
+               timing_summary.rpt, bus_skew.rpt, build_info.txt
                (default: vivado/build/impl_reports)
   the logs     vivado/CAPSTONE.runs/synth_1/commontrader_top.vds and
                impl_1/commontrader_top.vdi (runme.log if those are missing)
@@ -26,8 +26,10 @@ the maximum. A new known warning needs a reason in the table.
 Always exit 1, never "known": any ERROR (log line or Error row in a report), any
 ID in NEVER_KNOWN (Timing 38-282, design did not meet timing), a failing
 timing_summary.rpt (WNS, TNS endpoints, WHS, THS endpoints, WPWS or TPWS endpoints
-negative or failing), and a missing report: CDC (or one without the ID summary),
-methodology.rpt, drc.rpt or timing_summary.rpt. WNS and WHS print on every run.
+negative or failing), a failing bus_skew.rpt (a negative slack, or not one row per
+set_bus_skew constraint), and a missing report: CDC (or one without the ID summary),
+methodology.rpt, drc.rpt, timing_summary.rpt or bus_skew.rpt. WNS, WHS and the worst
+bus skew slack print on every run.
 A missing or skipped log is only a note.
 
 The logs in CAPSTONE.runs belong to one build only. They are skipped, with a one
@@ -57,7 +59,7 @@ MAKE_LOG = "vivado/build/make_reports.log"
 # Report IDs are plain (CDC-15). Log IDs carry the tool name (Synth 8-7129).
 KNOWN = {
     # report_cdc
-    "CDC-3":  (6, "1-bit ASYNC_REG synchronisers in clk_rst_gen, the kill switch and the trading hold"),
+    "CDC-3":  (6, "1-bit ASYNC_REG synchronisers of clk_rst_gen (with the kill key) and the trading hold"),
     "CDC-6":  (4, "gray pointers of the two CDC FIFOs, checked by set_bus_skew 4.0 ns"),
     "CDC-9":  (2, "reset synchronisers in clk_rst_gen"),
     "CDC-15": (0, "FIFO memory read into parser and tx_mac: all 225 are waived in the timing XDC, so any count is new"),
@@ -80,12 +82,14 @@ KNOWN = {
     "Synth 8-3332":  (1, "clk_rst_gen FSM_onehot_seq bit unused"),
     "Synth 8-11357": (1, "order book array book_reg, 10240 registers: slow to synthesise only"),
     # implementation log
-    "Timing 38-436": (2, "reminder that set_bus_skew exists: run report_bus_skew"),
+    "Timing 38-436": (2, "reminder that set_bus_skew exists, bus_skew.rpt is checked here"),
     "Power 33-332":  (1, "power estimate uses default switching activity: ignored"),
 }
 
 # Never accepted, even if someone adds them to KNOWN.
 NEVER_KNOWN = {"Timing 38-282"}  # the design did not meet its timing requirements
+
+SKEW_CONSTRAINTS = 4   # the set_bus_skew lines of commontrader_timing.xdc
 
 SLACK = 3600       # a log may be at most this much newer than the reports (seconds)
 MAX_AGE = 86400    # and at most this much older
@@ -204,6 +208,20 @@ def parse_timing(text):
     return vals, bad
 
 
+def parse_bus_skew(text):
+    """Return (slacks, failing reasons list) from the summary table of bus_skew.rpt."""
+    # The titles followed by dashes, the table of contents has them without
+    m = re.search(r"^1\. Bus Skew Report Summary\s*\n-+\s*$(.*?)^2\. Bus Skew Report Per Constraint\s*\n-+\s*$",
+                  text, re.M | re.S)
+    # A row ends with: corner, requirement, actual, slack
+    rows = re.findall(r"\b(?:Slow|Fast)\s+-?[\d.]+\s+-?[\d.]+\s+(-?[\d.]+)\s*$", m.group(1), re.M) if m else []
+    slacks = [float(s) for s in rows]
+    bad = [f"slack {s:.3f} ns is negative" for s in slacks if s < 0]
+    if len(slacks) != SKEW_CONSTRAINTS:
+        bad.append(f"{len(slacks)} constraints in the summary, expected {SKEW_CONSTRAINTS}")
+    return slacks, bad
+
+
 def never(key):
     return key.split(" (")[0] in NEVER_KNOWN
 
@@ -316,6 +334,14 @@ def main():
     else:
         missing.append(("timing_summary.rpt", "timing"))
 
+    skew, skew_bad = None, []
+    sp = os.path.join(report, "bus_skew.rpt")
+    if os.path.isfile(sp):
+        skew, skew_bad = parse_bus_skew(read(sp))
+        used.append(sp)
+    else:
+        missing.append(("bus_skew.rpt", "bus skew"))
+
     report_files = [os.path.join(report, f) for f in os.listdir(report) if os.path.isfile(os.path.join(report, f))]
     logs = log_paths(runs)
     skipped = None
@@ -347,6 +373,9 @@ def main():
             return "NA" if timing[n] is None else f"{timing[n]:g}"
         print(f"  timing: WNS {f('WNS')} ns  WHS {f('WHS')} ns  (TNS fail {f('TNS fail')}, "
               f"THS fail {f('THS fail')}, WPWS {f('WPWS')} ns)")
+    if skew is not None:
+        worst = f"{min(skew):.3f}" if skew else "NA"
+        print(f"  bus skew: {len(skew)} constraints, worst slack {worst} ns")
     if waived:
         print("  waived (not counted): " + ", ".join(f"{k} {v}" for k, v in sorted(waived.items())))
 
@@ -367,7 +396,7 @@ def main():
     if gone:
         print("Known but not seen this time: " + ", ".join(sorted(gone)))
 
-    if bad or errors or timing_bad or missing:
+    if bad or errors or timing_bad or skew_bad or missing:
         print("\n" + "!" * 70)
         for key in sorted(errors):
             count, sources = found[key]
@@ -377,6 +406,8 @@ def main():
             print(f"!! MISSING {name}: {what} not checked")
         for reason in timing_bad:
             print(f"!! TIMING FAILED: {reason} ({os.path.basename(tp)})")
+        for reason in skew_bad:
+            print(f"!! BUS SKEW FAILED: {reason} ({os.path.basename(sp)})")
         for key in bad:
             count, sources = found[key]
             base = key.split(" (")[0]
@@ -392,9 +423,10 @@ def main():
                 print(f"!! NEW {key}: {count} found in {', '.join(sources)}"
                       + (f": {samples[key]}" if key in samples else ""))
         print("!" * 70)
-        print(f"{len(errors)} errors, {len(timing_bad)} timing failures, {len(bad)} new or increased, "
+        print(f"{len(errors)} errors, {len(timing_bad)} timing failures, {len(skew_bad)} bus skew failures, "
+              f"{len(bad)} new or increased, "
               f"{len(missing)} missing reports. Fix it, or add it to KNOWN with a reason "
-              "(errors, timing, missing reports and Timing 38-282 are never known).")
+              "(errors, timing, bus skew, missing reports and Timing 38-282 are never known).")
         sys.exit(1)
     print("\nOK: every warning is known.")
 

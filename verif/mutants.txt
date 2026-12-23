@@ -336,8 +336,8 @@ caught by: P-r a reset clears the order table
 name: top_ready_tied
 bench: integration
 file: rtl/top/commontrader_top.sv
-find: .core_ready    (core_ready),
-replace: .core_ready    (1'b1),
+find: .core_ready       (table_ready),
+replace: .core_ready       (1'b1),
 caught by: SVA cut_through_parser.a_clear_quiet
 
 name: t_clk_debounce
@@ -359,16 +359,16 @@ caught by: P one release each for core_rst_n and phy_rst_n, P outputs held in re
 name: hold_never_set
 bench: clk_rst_gen
 file: rtl/common/clk_rst_gen.sv
-find: trading_hold_q <= 1'b1;
-replace: trading_hold_q <= 1'b0;
+find: end else if (seq == S_RUN && link_lost && core_used_sync) begin\n      trading_hold_q <= 1'b1;
+replace: end else if (seq == S_RUN && link_lost && core_used_sync) begin\n      trading_hold_q <= 1'b0;
 caught by: T7 trading_hold set while the clock is stopped
 
 # every drop sets the trading hold, in use or not
 name: hold_any_drop
 bench: clk_rst_gen
 file: rtl/common/clk_rst_gen.sv
-find: if (core_used_sync) begin
-replace: if (1'b1) begin
+find: if (seq == S_RUN && link_lost && core_used_sync) begin
+replace: if (seq == S_RUN && link_lost) begin
 caught by: T3 and T4 no trading_hold after a drop with the core unused
 
 # the reset key leaves the trading hold set
@@ -377,7 +377,31 @@ bench: clk_rst_gen
 file: rtl/common/clk_rst_gen.sv
 find: trading_hold_q <= 1'b0;
 replace: trading_hold_q <= trading_hold_q;
-caught by: T9 trading_hold cleared by the reset key
+caught by: T9 and T12 trading_hold cleared by the reset key
+
+# a kill press only counts while the RX clock runs
+name: kill_needs_link
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: if (kill_debounced_q) begin
+replace: if (kill_debounced_q && rx_clk_alive) begin
+caught by: T10 trading_hold set 5 ms after the press
+
+# the hold is lost again while the domains are not running
+name: hold_follows_key
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: end else if (!rst_debounced_n) begin
+replace: end else if (!rst_debounced_n || seq != S_RUN) begin
+caught by: T10 trading_hold still set after the key is released
+
+# the reset key clears the hold while the kill key is down
+name: reset_beats_kill
+bench: clk_rst_gen
+file: rtl/common/clk_rst_gen.sv
+find: if (kill_debounced_q) begin
+replace: if (kill_debounced_q && rst_debounced_n) begin
+caught by: T11 trading_hold never dropped
 
 # ---------------------------------------------------------------- alpha_engine_core
 # order quantity taken from the wrong side
@@ -723,9 +747,9 @@ caught by: T6 good frames left bad-frame count at 0, T6 bad-frame LED off
 
 name: t_top_kill_deb
 bench: integration
-file: rtl/top/commontrader_top.sv
-find: kill_debounce_count_q == KILL_DEBOUNCE_W'(KILL_DEBOUNCE_CYCLES)
-replace: kill_debounce_count_q == KILL_DEBOUNCE_W'(KILL_DEBOUNCE_CYCLES / 2)
+file: rtl/common/clk_rst_gen.sv
+find: kill_timer == DEBOUNCE_W'(DEBOUNCE_CYCLES)
+replace: kill_timer == DEBOUNCE_W'(DEBOUNCE_CYCLES / 2)
 caught by: T10 kill not active before the debounce time
 
 # parser never sees the bad-frame bit
@@ -834,17 +858,17 @@ caught by: integration T12 heartbeat LED flips at the half period
 name: hold_not_wired
 bench: integration
 file: rtl/top/commontrader_top.sv
-find: assign stop_trading = kill_debounced_q | trading_hold_sync;
-replace: assign stop_trading = kill_debounced_q;
-caught by: integration T15b LED2 lit after a drop in use, T15b no order frame left
+find: .hw_kill_switch      (trading_hold_sync),
+replace: .hw_kill_switch      (1'b0),
+caught by: integration T10 kill switch suppressed the order, T15b no order frame left
 
-# top, the kill switch does not count as use
-name: used_no_kill
+# top, LED2 comes from the core side copy, which is dark while the link is down
+name: led2_core_side
 bench: integration
 file: rtl/top/commontrader_top.sv
-find: end else if (frame_open || kill_debounced_q) begin
-replace: end else if (frame_open) begin
-caught by: integration T15d LED2 lit after a drop, T15d no order frame left
+find: assign led_kill_n = ~trading_hold;
+replace: assign led_kill_n = ~trading_hold_sync;
+caught by: integration T16b LED2 lit while the link is down
 
 # ---------------------------------------------------------------- output coverage
 # top, the portfolio books a trade the TX generator has not accepted yet
@@ -858,10 +882,10 @@ caught by: integration T8b each order booked once in the portfolio
 # top, the kill key is read with the wrong polarity
 name: top_kill_pol
 bench: integration
-file: rtl/top/commontrader_top.sv
-find: kill_meta   <= ~hw_kill_switch_n;
-replace: kill_meta   <= hw_kill_switch_n;
-caught by: integration T8 second order frame emitted (the kill is on from the start)
+file: rtl/common/clk_rst_gen.sv
+find: kill_meta <= ~hw_kill_switch_n;
+replace: kill_meta <= hw_kill_switch_n;
+caught by: integration T2 order frame emitted (trading is off from the start)
 
 # top, the TX generator never sees the almost full flag
 name: top_fifo_room
@@ -934,6 +958,14 @@ file: rtl/parser/cut_through_parser.sv
 find: update.symbol_id = update_symbol;
 replace: update.symbol_id = update_symbol ^ 1;
 caught by: parser P1.add-bid symbol_id
+
+# parser, a Stock Locate too large for the symbol id keeps its low byte
+name: par_locate_high
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: assign field_symbol = (stock_locate[15:SYMBOL_W] == '0) ? stock_locate[SYMBOL_W-1:0] : '1;
+replace: assign field_symbol = stock_locate[SYMBOL_W-1:0];
+caught by: parser P-t.locate-258 symbol_id, P-t.executed symbol_id
 
 # tx_mac, the inter-frame gap is one byte short
 name: txm_ifg
@@ -1165,8 +1197,8 @@ caught by: T6a back to waiting for the clock
 name: clk_run_noalive
 bench: clk_rst_gen
 file: rtl/common/clk_rst_gen.sv
-find: if (!lock_sync || !rx_clk_alive) begin
-replace: if (!lock_sync) begin
+find: assign link_lost = !lock_sync || !rx_clk_alive;
+replace: assign link_lost = !lock_sync;
 caught by: T6b core_rst_n asserted by the clock watchdog
 
 # Added 2026-12-13, coverage gap closing (g4)
@@ -1375,12 +1407,12 @@ replace: if (sdr_data_valid && sdr_data != PREAMBLE_BYTE) begin
 caught by: rx_mac T-o SFD 0xD4 no tvalid
 
 # ---------------------------------------------------------------- integration_crv decision path
-# the kill switch is not latched, so a released key lets orders out again
-name: crv_kill_unlatched
+# the gateway never gets the kill, so orders leave after the kill key
+name: crv_kill_not_wired
 bench: integration_crv
-file: rtl/risk_gateway/pre_trade_risk_gateway.sv
-find: hw_kill_switch || kill_switch_violation;
-replace: hw_kill_switch;
+file: rtl/top/commontrader_top.sv
+find: .hw_kill_switch      (trading_hold_sync),
+replace: .hw_kill_switch      (1'b0),
 caught by: integration_crv D1 gateway offered no order after the kill, D2 egress frames after the kill
 
 # the value cap never rejects
@@ -1783,30 +1815,6 @@ file: rtl/common/cdc_fifo.sv
 find: wq2_rgray <= wq1_rgray;
 replace: wq2_rgray <= rgray;
 caught by: SVA cdc_fifo.a_write_sync
-
-# frames are let in before the kill key was read
-name: top_ready_no_kill
-bench: integration
-file: rtl/top/commontrader_top.sv
-find: assign core_ready   = table_ready && kill_settled_q;
-replace: assign core_ready   = table_ready;
-caught by: integration T16 LED2 lit as soon as packets can arrive
-
-# nothing settles with the key released, so core_ready never rises and the chip never comes up
-name: kill_first_count_skipped
-bench: integration
-file: rtl/top/commontrader_top.sv
-find: if (kill_sync != kill_debounced_q || !kill_settled_q) begin
-replace: if (kill_sync != kill_debounced_q) begin
-caught by: integration T1 power-up: resets released
-
-# the first read of the kill key after a reset takes one sample
-name: kill_first_read_once
-bench: integration
-file: rtl/top/commontrader_top.sv
-find: if (!kill_settled_q && kill_sync != kill_sync_q) begin
-replace: if (1'b0) begin
-caught by: integration T16b LED2 lit after a glitch of the held key
 
 # the high byte of the UDP port is not compared
 name: pr_port_high_ignored

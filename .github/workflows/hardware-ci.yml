@@ -125,6 +125,15 @@ jobs:
           CCACHE_MAXSIZE: 1G
         run: python3 verif/run_tb.py --sim verilator board_mirror
 
+      # The bench replays saved frames. This rebuilds them with the software's own encoder and
+      # decodes the orders with its decoder, so a protocol change in sw/ fails here.
+      - name: Check the saved frames and orders against the software's protocol code
+        if: matrix.part == 'suite'
+        run: |
+          python3 verif/tools/board_mirror.py stimulus
+          git diff --exit-code -- verif/board_mirror
+          python3 verif/tools/board_mirror.py check
+
       # The seeds are printed in the log, a failing one replays with +SEED.
       - name: Run the random benches on 16 random seeds
         if: matrix.part == 'seeds'

@@ -9,12 +9,11 @@
 # Clock domains (rtl/common/clk_rst_gen.sv):
 #   rgmii_rx_clk  125 MHz  input from the PHY; clocks RX MAC, TX MAC, FIFO PHY sides
 #   core_clk      225 MHz  MMCM output (VCO 1125 MHz, /5); clocks parser/book/alpha/risk/tx_gen
-#   board_clk     200 MHz  board oscillator; reset debounce, PHY reset timer,
-#                          MMCM sequencer and link-flap watchdog (clk_rst_gen)
+#   board_clk     200 MHz  board oscillator; reset and kill key debounce, PHY reset
+#                          timer, MMCM sequencer and link-flap watchdog (clk_rst_gen)
 # The only legal crossings are the two CDC FIFOs (rtl/common/cdc_fifo.sv), the
-# kill_switch and trading_hold synchronisers (commontrader_top) and the
-# reset/status and core_used synchronisers in clk_rst_gen. Everything below
-# exists to constrain them.
+# trading_hold synchroniser (commontrader_top) and the reset/status and core_used
+# synchronisers in clk_rst_gen. Everything below exists to constrain them.
 #==============================================================================
 
 #------------------------------------------------------------------------------
@@ -55,13 +54,13 @@ set_clock_groups -name async_phy_core -asynchronous \
 #
 #    - RX/TX FIFO gray-pointer syncs: wq1/wq2_rgray (read ptr -> write domain),
 #      rq1/rq2_wgray (write ptr -> read domain), inside each cdc_fifo.
-#    - Control syncs: kill_meta/sync, trading_hold_meta/sync (commontrader_top).
+#    - Control syncs: trading_hold_meta/sync (commontrader_top).
 #    - Reset syncs: core_rst_meta/sync, phy_rst_meta/sync (clk_rst_gen). The
 #      output stages core_rst_q / phy_rst_q (active high) and core_up_q are
 #      deliberately NOT marked: the first two drive the whole domain and must
 #      stay replicable (max_fanout).
-#    - board_clk syncs (clk_rst_gen): sys_rst_sync_1/2, rx_tog_meta/sync,
-#      lock_meta/sync, core_up_meta/sync, core_used_meta/sync.
+#    - board_clk syncs (clk_rst_gen): sys_rst_sync_1/2, kill_meta/sync,
+#      rx_tog_meta/sync, lock_meta/sync, core_up_meta/sync, core_used_meta/sync.
 #
 #    clk_rst_gen (and commontrader_top for trading_hold) also carries
 #    (* ASYNC_REG = "TRUE" *) in the RTL; the lines here repeat it so this

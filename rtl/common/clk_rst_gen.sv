@@ -1,7 +1,7 @@
 //==============================================================================
 // clk_rst_gen
 //
-// Makes core_clk and releases the reset of each clock domain in order.
+// Makes core_clk, releases the reset of each clock domain in order and reads the kill key.
 //
 // rgmii_rx_clk (125 MHz, PHY) runs both MACs and board_clk (200 MHz) runs this module. An
 // MMCM makes core_clk (225 MHz) from rgmii_rx_clk (VCO 125 MHz x 9, divide 5).
@@ -14,12 +14,15 @@
 // Sequence. sys_rst_n is debounced, the PHY is held in reset, and the MMCM waits for a
 // steady rgmii_rx_clk. On lock core_rst_n is released, then phy_rst_n (which also resets the
 // TX MAC) once core_ready is high. The RX MAC cannot be back-pressured, so no frame may reach
-// the RX CDC FIFO while the core is in reset, clears its memories or has not read the kill key.
+// the RX CDC FIFO while the core is in reset or clears its memories.
 //
 // Watchdog. A stopped rgmii_rx_clk or lost mmcm_locked asserts both resets and restarts at
 // the MMCM reset. Gigabit is required, as 100 and 10 Mb/s clocks never lock. The core
 // domain may see an unstable clock for a few cycles. relock_count has no port.
-// A drop while core_used is high also sets trading_hold, which only the reset key clears.
+//
+// Trading hold. The kill key sets trading_hold, and so does a drop while core_used is high.
+// Only the reset key clears it, and not while the kill key is down. The kill key is read on
+// board_clk, so it works without a link.
 //
 // Clock is board_clk. Reset release takes 3 cycles of the domain clock.
 // See TODO.md, "Speed up the chip".
@@ -29,8 +32,8 @@ module clk_rst_gen #(
   parameter int BOARD_CLK_HZ        = 200_000_000,          // board_clk frequency
 
   // Delays in board_clk cycles. The defaults are the hardware values.
-  // commontrader_top shortens them for simulation (SIM_FAST_TIMERS).
-  parameter int DEBOUNCE_CYCLES     = BOARD_CLK_HZ / 200,   // 5 ms
+  // commontrader_top shortens the first three for simulation (SIM_FAST_TIMERS).
+  parameter int DEBOUNCE_CYCLES     = BOARD_CLK_HZ / 200,   // 5 ms, both keys
   parameter int PHY_RST_CYCLES      = BOARD_CLK_HZ / 100,   // 10 ms
   parameter int CLK_STABLE_CYCLES   = BOARD_CLK_HZ / 1000,  // 1 ms
   parameter int LOCK_TIMEOUT_CYCLES = BOARD_CLK_HZ / 1000,  // 1 ms, the MMCM locks in under 100 us
@@ -38,16 +41,17 @@ module clk_rst_gen #(
   // Simulation only. 2222 ps gives 225 MHz, matching ct_pkg::CORE_PERIOD_NS.
   parameter int CORE_HALF_PERIOD_PS = 2222                  // half period of the behavioural core_clk
 )(
-  input  logic board_clk,       // 200 MHz free-running system clock
-  input  logic sys_rst_n,       // board reset, active low, bouncy
-  input  logic rgmii_rx_clk,    // 125 MHz from the PHY
-  input  logic core_used,       // from core_clk, the chip was in use since its last reset
-  input  logic core_ready,      // from core_clk, low from a core reset until frames may arrive
-  output logic core_clk,        // 225 MHz
-  output logic core_rst_n,      // synchronous to core_clk
-  output logic phy_rst_n,       // synchronous to rgmii_rx_clk
-  output logic eth_phy_rst_n,   // to the PHY hardware reset pin
-  output logic trading_hold     // on board_clk, trading stays off until the reset key
+  input  logic board_clk,         // 200 MHz free-running system clock
+  input  logic sys_rst_n,         // board reset, active low, bouncy
+  input  logic hw_kill_switch_n,  // kill key, active low, bouncy
+  input  logic rgmii_rx_clk,      // 125 MHz from the PHY
+  input  logic core_used,         // from core_clk, the chip was in use since its last reset
+  input  logic core_ready,        // from core_clk, low from a core reset until frames may arrive
+  output logic core_clk,          // 225 MHz
+  output logic core_rst_n,        // synchronous to core_clk
+  output logic phy_rst_n,         // synchronous to rgmii_rx_clk
+  output logic eth_phy_rst_n,     // to the PHY hardware reset pin
+  output logic trading_hold       // on board_clk, trading stays off until the reset key
 );
 
   // Module scoped, so it cannot leak into other files like a timescale directive.
@@ -89,6 +93,26 @@ module clk_rst_gen #(
       if (debounce_timer == DEBOUNCE_W'(DEBOUNCE_CYCLES)) begin
         rst_debounced_n <= sys_rst_sync_2;
         debounce_timer  <= '0;
+      end
+    end
+  end
+
+  // Kill key debounce, the same way. It runs on board_clk, so a press counts without a link.
+  logic [DEBOUNCE_W-1:0] kill_timer       = '0;
+  logic                  kill_debounced_q = 1'b0;  // 1 while the key is down
+  (* ASYNC_REG = "TRUE" *) logic kill_meta = 1'b0;
+  (* ASYNC_REG = "TRUE" *) logic kill_sync = 1'b0;
+
+  always_ff @(posedge board_clk) begin
+    kill_meta <= ~hw_kill_switch_n;
+    kill_sync <= kill_meta;
+    if (kill_sync == kill_debounced_q) begin
+      kill_timer <= '0;
+    end else begin
+      kill_timer <= kill_timer + 1'b1;
+      if (kill_timer == DEBOUNCE_W'(DEBOUNCE_CYCLES)) begin
+        kill_debounced_q <= kill_sync;
+        kill_timer       <= '0;
       end
     end
   end
@@ -165,9 +189,9 @@ module clk_rst_gen #(
   logic             core_rst_req_n = 1'b0;  // asynchronous reset request for core_clk
   logic             phy_rst_req_n  = 1'b0;  // asynchronous reset request for rgmii_rx_clk
   logic [15:0]      relock_count   = '0;    // restarts after start-up, debug only
-  logic             trading_hold_q = 1'b0;  // set by a drop while in use, cleared by the reset key
 
-  assign trading_hold = trading_hold_q;
+  logic link_lost;  // the RX clock stopped or the MMCM lost lock
+  assign link_lost = !lock_sync || !rx_clk_alive;
 
   always_ff @(posedge board_clk) begin
     if (!eth_phy_rst_q) begin
@@ -176,7 +200,6 @@ module clk_rst_gen #(
       mmcm_rst_q     <= 1'b1;
       core_rst_req_n <= 1'b0;
       phy_rst_req_n  <= 1'b0;
-      trading_hold_q <= 1'b0;
     end else begin
       // The PHY side follows the core side. It releases only once the core is seen out of
       // reset and ready, and asserts together with it.
@@ -212,19 +235,32 @@ module clk_rst_gen #(
         end
 
         default: begin  // S_RUN
-          if (!lock_sync || !rx_clk_alive) begin
+          if (link_lost) begin
             seq            <= S_WAIT_CLK;
             seq_timer      <= '0;
             mmcm_rst_q     <= 1'b1;
             core_rst_req_n <= 1'b0;
             phy_rst_req_n  <= 1'b0;
             relock_count   <= relock_count + 1'b1;
-            if (core_used_sync) begin
-              trading_hold_q <= 1'b1;
-            end
           end
         end
       endcase
+    end
+  end
+
+  // Trading hold, set by the kill key or by a drop while the core is in use. The reset key
+  // clears it, but not while the kill key is down.
+  logic trading_hold_q = 1'b0;
+
+  assign trading_hold = trading_hold_q;
+
+  always_ff @(posedge board_clk) begin
+    if (kill_debounced_q) begin
+      trading_hold_q <= 1'b1;
+    end else if (!rst_debounced_n) begin
+      trading_hold_q <= 1'b0;
+    end else if (seq == S_RUN && link_lost && core_used_sync) begin
+      trading_hold_q <= 1'b1;
     end
   end
 

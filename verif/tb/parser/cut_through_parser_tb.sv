@@ -26,6 +26,7 @@
 //   P-r         a reset clears the order table
 //   P-s         a reset at every byte of a packet and in each cycle of resolving it,
 //               then a clean packet parses
+//   P-t         a Stock Locate that does not fit in a byte gives symbol 255, also from the table
 // Clock is core_clk. A run takes about 840 us and a watchdog fails it at 2 ms.
 //==============================================================================
 
@@ -1373,6 +1374,24 @@ module cut_through_parser_tb
       check_min("P-s resets with frame_open high", open_hits, 1);
       check_min("P-s resets with an update waiting", update_hits, 1);
     end
+
+    // P-t. Locates 258 and 16'hFF00 have the low bytes of assets 2 and 0, and 255 is the highest
+    // id. All give symbol 255. The Executed on locate 99 takes it from the table.
+    $display("\n[P-t] Stock Locate too large for the symbol id");
+    captured_count = 0;
+    build_encap(16'd4);
+    itch_add (16'd258,    64'd700, "B", 32'd10, STOCK, 32'd1000);
+    itch_add (16'hFF00,   64'd701, "S", 32'd20, STOCK, 32'd2000);
+    itch_add (16'd255,    64'd702, "B", 32'd30, STOCK, 32'd3000);
+    itch_exec(16'd99,     64'd700, 32'd4);
+    finalize_packet();
+    send_packet();
+    repeat (40) @(posedge core_clk);  // the busy book takes the updates
+    check_int("P-t update count", captured_count, 4);
+    expect_upd(0, "P-t.locate-258",   8'd255, SIDE_BID, 32'd1000, 32'd10, MSG_ADD);
+    expect_upd(1, "P-t.locate-ff00",  8'd255, SIDE_ASK, 32'd2000, 32'd20, MSG_ADD);
+    expect_upd(2, "P-t.locate-255",   8'd255, SIDE_BID, 32'd3000, 32'd30, MSG_ADD);
+    expect_upd(3, "P-t.executed",     8'd255, SIDE_BID, 32'd1000, 32'd4,  MSG_REDUCE);
 
     // Summary
     $display("\n==================================================");

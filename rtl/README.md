@@ -30,21 +30,21 @@ The book keeps 16 levels per side. A level pushed past the 16th is forgotten, so
 
 This table lists the modules. Top of book is the best bid (highest buy price) and best ask (lowest sell price) of an asset. A CDC FIFO moves data across a clock domain crossing, between two unrelated clocks. RGMII is the 4-bit double data rate pin interface between the PHY and the FPGA. Each module's header comment in `rtl/` explains its internals.
 
-| Module                      | Folder             | Job                                                               | Clock          |
-| --------------------------- | ------------------ | ----------------------------------------------------------------- | -------------- |
-| `commontrader_top`          | `top/`             | wires everything, owns LEDs, kill switch, counters                | all            |
-| `clk_rst_gen`               | `common/`          | makes `core_clk`, releases resets in order, link watchdog         | `board_clk`    |
-| `rx_mac_core`               | `rx_mac/`          | RGMII in, strips preamble and L2 header, checks CRC-32 (`crc.sv`) | `rgmii_rx_clk` |
-| `axis_cdc_fifo`, `cdc_fifo` | `common/`          | RX and TX clock crossings (Gray-code async FIFO)                  | both sides     |
-| `cut_through_parser`        | `parser/`          | IPv4/UDP/MoldUDP64/ITCH decode into book updates                  | `core_clk`     |
-| `order_book_array`          | `order_book/`      | price levels per asset, top of book                               | `core_clk`     |
-| `alpha_engine_core`         | `alpha_engine/`    | the strategy: top of book in, orders out                          | `core_clk`     |
-| `pre_trade_risk_gateway`    | `risk_gateway/`    | limit checks, order queue, frame verdict                          | `core_clk`     |
-| `outbound_tx_generator`     | `tx_gen/`          | builds the IPv4/UDP/OUCH frame                                    | `core_clk`     |
-| `portfolio_state`           | `portfolio_state/` | cash, positions, cost basis, profit                               | `core_clk`     |
-| `timestamp_counter`         | `common/`          | one time base for the latency trailer                             | `core_clk`     |
-| `tx_mac_core`               | `tx_mac/`          | adds L2 header, padding, FCS, RGMII out                           | `rgmii_rx_clk` |
-| `ct_pkg`                    | `common/`          | shared parameters, types, structs                                 | none           |
+| Module                      | Folder             | Job                                                                 | Clock          |
+| --------------------------- | ------------------ | ------------------------------------------------------------------- | -------------- |
+| `commontrader_top`          | `top/`             | wires everything, owns LEDs, counters                               | all            |
+| `clk_rst_gen`               | `common/`          | makes `core_clk`, releases resets in order, link watchdog, kill key | `board_clk`    |
+| `rx_mac_core`               | `rx_mac/`          | RGMII in, strips preamble and L2 header, checks CRC-32 (`crc.sv`)   | `rgmii_rx_clk` |
+| `axis_cdc_fifo`, `cdc_fifo` | `common/`          | RX and TX clock crossings (Gray-code async FIFO)                    | both sides     |
+| `cut_through_parser`        | `parser/`          | IPv4/UDP/MoldUDP64/ITCH decode into book updates                    | `core_clk`     |
+| `order_book_array`          | `order_book/`      | price levels per asset, top of book                                 | `core_clk`     |
+| `alpha_engine_core`         | `alpha_engine/`    | the strategy: top of book in, orders out                            | `core_clk`     |
+| `pre_trade_risk_gateway`    | `risk_gateway/`    | limit checks, order queue, frame verdict                            | `core_clk`     |
+| `outbound_tx_generator`     | `tx_gen/`          | builds the IPv4/UDP/OUCH frame                                      | `core_clk`     |
+| `portfolio_state`           | `portfolio_state/` | cash, positions, cost basis, profit                                 | `core_clk`     |
+| `timestamp_counter`         | `common/`          | one time base for the latency trailer                               | `core_clk`     |
+| `tx_mac_core`               | `tx_mac/`          | adds L2 header, padding, FCS, RGMII out                             | `rgmii_rx_clk` |
+| `ct_pkg`                    | `common/`          | shared parameters, types, structs                                   | none           |
 
 ### Latency
 
@@ -116,23 +116,25 @@ The link must be 1 Gb/s. The PHY's RX clock is the source of the core clock, whi
 
 Keys read low when pressed. LED1 to LED4 on the carrier board are active-low. The core board's LED is active-high.
 
-| Pin | Name           | Does                                                                                                                                      |
-| --- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| F15 | RESET key      | full restart of the PHY, MMCM and both clock domains (5 ms debounce). Empties the order book                                              |
-| L19 | KEY1, kill     | stops all trading (5 ms debounce). The kill is latched until the RESET key                                                                |
-| L13 | LED1           | 1 Hz heartbeat. The core clock is running and out of reset, which needs a gigabit link                                                    |
-| M13 | LED2           | lit while KEY1 is held, and after a link drop that stopped trading. Then it stays lit until the RESET key                                 |
-| K14 | LED3           | 100 ms flash per order dropped because the gateway's order queue was full                                                                 |
-| K13 | LED4           | latches on if the TX FIFO ever overflows (should never happen). Cleared by reset                                                          |
-| W5  | core board LED | 100 ms flash per received frame with a bad CRC or PHY error. Counted in `rx_bad_frame_count`, whether or not the parser accepts the frame |
+| Pin | Name           | Does                                                                                                                                                                                                              |
+| --- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F15 | RESET key      | full restart of the PHY, MMCM and both clock domains (5 ms debounce). Empties the order book                                                                                                                      |
+| L19 | KEY1, kill     | stops all trading until the RESET key (5 ms debounce). It also works while the link is down                                                                                                                       |
+| L13 | LED1           | 1 Hz heartbeat. The core clock is running and out of reset, which needs a gigabit link                                                                                                                            |
+| M13 | LED2           | trading is off, after KEY1 or after a link drop in use. It stays lit until the RESET key                                                                                                                          |
+| K14 | LED3           | 100 ms flash per order dropped because the gateway's order queue was full                                                                                                                                         |
+| K13 | LED4           | latches on if the TX FIFO ever overflows (should never happen). Cleared by reset                                                                                                                                  |
+| W5  | core board LED | 100 ms flash per received frame with a bad CRC or PHY error. Counted in `rx_bad_frame_count`, whether or not the parser accepts the frame. A frame whose start or EtherType is misread is dropped without a flash |
 
 ### Reset and the link watchdog
 
 Everything is timed from the 200 MHz board clock (`clk_rst_gen.sv`). If the RX clock stops (cable pulled) or the MMCM loses lock, both domains go back into reset together and the sequence restarts from step 3. The clocks and the link recover on their own.
 
-Trading does not. If the chip had accepted a packet or the kill was on before the drop, no order leaves until you press RESET, and LED2 stays lit. The restart clears the kill, the position, the order numbers and the order book, but the market still holds the orders from before the drop. Trading on without them would be wrong. A drop before the first packet changes nothing, because the RX clock may stop while the link comes up. The PHY's datasheet does not say what that clock does without a link.
+Trading does not. If the chip had accepted a packet before the drop, no order leaves until you press RESET, and LED2 stays lit. The restart clears the position, the order numbers and the order book, but the market still holds the orders from before the drop. Trading on without them would be wrong. A drop before the first packet changes nothing, because the RX clock may stop while the link comes up. The PHY's datasheet does not say what that clock does without a link.
 
-Every restart also clears the chip's memory of the market, the cash and the positions. The order book clears while the core is in reset. The parser then clears its order table, one entry per cycle, which takes about 5 us. The chip also reads the kill key once, which takes the 5 ms of its debounce. The MACs stay in reset until both are done, so no packet can arrive before the memory is clear. A kill key held through a reset stops even the first order.
+Every restart also clears the chip's memory of the market, the cash and the positions. The order book clears while the core is in reset. The parser then clears its order table, one entry per cycle, which takes about 5 us. The MACs stay in reset until it is done, so no packet can arrive before the memory is clear.
+
+The kill key (KEY1) stops trading the same way, until you press RESET. The board clock reads the key, so a press also counts while the link is down. Let go of the key before you press RESET, because trading stays off if you hold it.
 
 ![Reset sequence from the RESET key to released clock domains, with the restart loop](diagrams/reset_sequence.svg)
 
@@ -156,7 +158,7 @@ Each ITCH message in the packet changes the book as this table lists.
 | `D` Order Delete   | 19 B   | `MSG_REDUCE` by the order's remaining shares                                                     |
 | `U` Order Replace  | 35 B   | `MSG_REDUCE` at the old price, then `MSG_ADD` at the new price once the book has taken the first |
 
-- The asset is the low byte of Stock Locate, 0 to 4. A message for 5 and up is dropped. Assets map to AAPL, MSFT, AMZN, GOOG, TSLA for outgoing orders.
+- The asset is the Stock Locate, 0 to 4. A message for 5 and up is dropped. Assets map to AAPL, MSFT, AMZN, GOOG, TSLA for outgoing orders.
 - The price is a uint32 with 4 implied decimals (`$12.34` is 123400). The maximum is $429,496. Shares is a uint32.
 - Order references index a 1024-entry table by their low 10 bits, with no collision check. A live order is one that was added and not yet cancelled or filled in full. The main data file never has more than 2, and `flood_book.bin` has 5,000 but no cancels, so no lookup goes wrong today (TODO "Bigger order book and engine").
 - The feed is trusted. The parser does not check a message's length against its type. A shorter message still sends its update, with the missing fields 0, and a length of 0 misreads the rest of that packet. A packet with a message count of 0 is still read as if it held one message. An Add of 0 shares leaves an empty level inside the book, and later inserts land out of order. The feed is our own software, so this is accepted.
@@ -189,7 +191,7 @@ The IPv4 header has length 77, DF, TTL 64, protocol UDP and a header checksum. T
 | Stock Locate | always 1 (MSFT)                                                                      | only one of five books is used ([`TODO.md`](../TODO.md), "Symbol identity") |
 | Replies      | SW sends a 25-byte reply per order back to 192.168.0.1:50000                         | board drops it (wrong port). No OUCH ingress yet                            |
 
-`verif/board_mirror` runs the software's own encoder and decoder against the RTL ([`verif/README.md`](../verif/README.md)). A protocol change on either side fails that bench.
+`board_mirror` runs frames from the software's own encoder through the RTL and decodes the orders with its decoder ([`verif/README.md`](../verif/README.md)). Hardware CI rebuilds those frames from the current `protocol.cpp`, so a change of the message format on either side fails it.
 
 The two sides also differ on purpose. The SW order book is a matching engine, and the RTL book only tracks price levels, so compare best bid and ask only. The SW strategy is a different algorithm from the RTL alpha engine, so their order streams will not agree.
 
@@ -253,5 +255,5 @@ This table lists what the design report says that the build does differently, in
 | risk gateway, 2 cycles                         | 6 cycles, then an 8-entry order queue                                                             |
 | blacklist in BRAM from a `.coe` file           | up to 8 tickers as a parameter, none in the build                                                 |
 | one rate token every 250,000 cycles            | one every 225,000 cycles (1 ms), 16 at most                                                       |
-| kill switch read directly                      | 5 ms debounce, then latched until reset                                                           |
+| kill switch read directly                      | 5 ms debounce, then trading stays off until reset                                                 |
 | OUCH O, X and M over TCP                       | Enter Order (`O`) only, over UDP port 50001                                                       |

@@ -13,7 +13,8 @@
 //   T2   two ITCH Adds produce exactly one OUCH order
 //   T3   the egress frame, field by field, with no TX_ER byte, and its FCS (T4)
 //   T5   the FS-12 latency trailer is non-zero and plausible. T6 no overflow or back-pressure
-//   T7   an ITCH locate past the last asset is discarded. T8 UserRefNum rises by one
+//   T7   an ITCH locate past the last asset is discarded, also locate 256 whose low byte is
+//        asset 0. T8 UserRefNum rises by one
 //   T8b  almost full holds two orders, each is booked once. A mid move of 800 trades
 //   T9   bad FCS (T9, T9c) or bad UDP checksum (T9b) drops the order, good FCS (T9d) sends it
 //   T11  latency probe, per stage ([LAT] lines), with bounds on the stages. Runs before T10
@@ -22,13 +23,13 @@
 //   T10  kill switch (FS-10) suppresses the outbound path
 //   T14  reset key pressed mid-run clears every counter, flag, the book and the order table,
 //        then the chip trades as it did after power-up
-//   T15  a link drop after the chip was in use (T15b a packet, T15d the kill key) keeps trading
-//        off until the reset key (T15c). A drop before that (T15a) does not
-//   T16  a kill key held through a reset blocks orders as soon as packets can arrive, also
-//        when it bounces (T16b)
+//   T15  a link drop after the chip was in use keeps trading off until the reset key (T15c), a
+//        drop before that (T15a) does not. T15d the kill key keeps it off after it is released
+//   T16  a kill key held through a reset blocks orders as soon as packets can arrive, and
+//        after it is released. T16b a tap of the key while the link is down blocks them too
 //
-// It runs about 0.5 ms of simulated time. With SYNTH=1 the real reset and kill timers apply
-// and it takes far longer (not measured). A watchdog stops it at 200 ms.
+// It runs about 0.5 ms of simulated time. With run_tb.py --synth it runs the real primitives
+// with the same short timers, time not measured. A watchdog stops it at 200 ms.
 // See TODO.md, "Latency measurement on the board" and "Speed up the chip".
 //==============================================================================
 
@@ -89,18 +90,12 @@ module commontrader_top_tb
   // that the DST_MAC parameter reaches the TX MAC. tx_mac_core_tb covers the default.
   localparam logic [47:0] TB_DST_MAC = 48'h02_C0_FF_EE_00_01;
 
-  // Kill key debounce time. With the real primitives the top level uses 5 ms.
+  // Kill key debounce time with the fast timers, which apply with the real primitives too.
   // RESET_HOLD_NS is a reset key press over its debounce. LINK_TIMEOUT_NS bounds a wait
   // for the resets after a key press or a link drop.
-`ifdef SYNTHESIS
-  localparam int KILL_DEBOUNCE_NS = 5_000_000;
-  localparam int RESET_HOLD_NS    = 10_000_000;
-  localparam int LINK_TIMEOUT_NS  = 40_000_000;
-`else
   localparam int KILL_DEBOUNCE_NS = 5_000;
   localparam int RESET_HOLD_NS    = 10_000;
   localparam int LINK_TIMEOUT_NS  = 100_000;
-`endif
 
   commontrader_top #(
     .ENGINE_RATE_LIMIT(0),
@@ -869,8 +864,9 @@ module commontrader_top_tb
     repeat (10) @(posedge dut.core_clk);
   endtask
 
-  // Stops the RX clock until the core is in reset, then brings the link back
-  task automatic drop_link();
+  // Stops the RX clock until the core is in reset, then brings the link back. tap_kill presses
+  // and releases the kill key while the link is down.
+  task automatic drop_link(input bit tap_kill = 1'b0);
     bit down;
     down = 1'b0;
     @(negedge rgmii_rx_clk);
@@ -882,10 +878,17 @@ module commontrader_top_tb
         break;
       end
     end
-    check_int("T15 link drop: core reset asserted", int'(down), 1);
+    check_int("link drop: core reset asserted", int'(down), 1);
     #2_000;
+    if (tap_kill) begin
+      hw_kill_switch_n = 1'b0;
+      #(2 * KILL_DEBOUNCE_NS);
+      hw_kill_switch_n = 1'b1;
+      #(2 * KILL_DEBOUNCE_NS);
+      check_int("T16b LED2 lit while the link is down", int'(led_kill_n), 0);
+    end
     rx_clock_on = 1'b1;
-    wait_link_up("T15 link drop");
+    wait_link_up("link drop");
   endtask
 
   // Holds the reset key over its debounce and waits for the chip to come back up
@@ -896,31 +899,6 @@ module commontrader_top_tb
     check_int("reset key: PHY reset pin low", int'(eth_phy_rst_n), 0);
     sys_rst_n = 1'b1;
     wait_link_up("reset key");
-  endtask
-
-  // Lets go of the held kill key for a moment, just as the first count after a reset would end
-  localparam int GLITCH_CYCLES = 20;  // core cycles from the glitch to the end of the count
-
-  task automatic glitch_kill_key();
-    bit in_reset;
-    bit reached;
-    int glitch_count;  // count at which the key is let go
-    in_reset     = 1'b0;
-    reached      = 1'b0;
-    glitch_count = dut.KILL_DEBOUNCE_CYCLES - GLITCH_CYCLES;
-    for (int unsigned waited = 0; waited < LINK_TIMEOUT_NS / 5; waited++) begin
-      @(posedge sys_clk_p);
-      if (!dut.core_rst_n) begin
-        in_reset = 1'b1;
-      end else if (in_reset && int'(dut.kill_debounce_count_q) >= glitch_count) begin
-        reached = 1'b1;
-        break;
-      end
-    end
-    check_int("T16b glitch hit the end of the first count", int'(reached), 1);
-    hw_kill_switch_n = 1'b1;
-    repeat (2 * GLITCH_CYCLES) @(posedge dut.core_clk);
-    hw_kill_switch_n = 1'b0;
   endtask
 
   // One packet with two bids on asset 4, sent to an empty book. The first primes the average with
@@ -1064,6 +1042,24 @@ module commontrader_top_tb
               tx_frame_count - frames_before, 0);
     check_int("T7 no drop counted (update discarded, not lost)",
               int'(order_drop_count), 0);
+
+    // Locate 256 has the low byte of asset 0, so it must not reach that book
+    begin
+      logic [PRICE_W-1:0] bid_before;
+      bid_before    = dut.tob_bid_price[0];
+      frames_before = tx_frame_count;
+      build_encap(16'd2);
+      itch_add(16'd256, 64'd12, "B", 32'd500, "ZZZZ    ", 32'd9000);
+      itch_add(16'd256, 64'd13, "S", 32'd500, "ZZZZ    ", 32'd9100);
+      finalize_packet();
+
+      send_frame();
+      repeat (600) @(posedge rgmii_rx_clk);
+      check_int("T7 locate 256 does not reach asset 0: no order",
+                tx_frame_count - frames_before, 0);
+      check_int("T7 locate 256 does not reach asset 0: bid unchanged",
+                int'(dut.tob_bid_price[0]), int'(bid_before));
+    end
 
     // T8. A second packet makes a correct order with the next UserRefNum
     // Add 1 primes the asset 1 EMA at 4000. Add 2 moves the mid to 8100, so the engine sells
@@ -1377,7 +1373,7 @@ module commontrader_top_tb
     // every counter, flag, latch and memory clears, and the chip then works again.
     // The reset key is the only way to make eth_phy_rst_n and sys_rst_n fall after power-up.
     $display("\n[T14] Reset key pressed mid-run");
-    hw_kill_switch_n = 1'b1;  // release the kill key first, or the kill latches again
+    hw_kill_switch_n = 1'b1;  // release the kill key first, or the hold stays set
     check_int("T14 book and table not empty before the reset", (used_state() > 0) ? 1 : 0, 1);
     @(negedge dut.core_clk);
     sys_rst_n = 1'b0;
@@ -1443,14 +1439,13 @@ module commontrader_top_tb
     check_int("T15c order frame left", int'(got), 1);
     check_int("T15c first UserRefNum", int'(captured32(OUCH_OFF+1)), 1);
 
-    // T15d. The kill key alone also counts as use. The drop clears the gateway's kill latch,
-    // so only the hold can stop the order.
+    // T15d. The kill key sets the hold as well, and it survives a drop.
     press_reset();
     hw_kill_switch_n = 1'b0;
     #(2 * KILL_DEBOUNCE_NS);
     hw_kill_switch_n = 1'b1;
     #(2 * KILL_DEBOUNCE_NS);
-    check_int("T15d LED2 off after the kill key is released", int'(led_kill_n), 1);
+    check_int("T15d LED2 lit after the kill key is released", int'(led_kill_n), 0);
     drop_link();
     check_int("T15d LED2 lit after a drop", int'(led_kill_n), 0);
     frames_before = tx_frame_count;
@@ -1473,10 +1468,10 @@ module commontrader_top_tb
     check_int("T16 alpha engine produced an order", (order_count > order_before) ? 1 : 0, 1);
     check_int("T16 no order frame left", tx_frame_count - frames_before, 0);
 
-    // Releasing the key does not restart trading, since the gateway keeps the kill until reset
+    // Releasing the key does not restart trading, only the reset key does
     hw_kill_switch_n = 1'b1;
     #(2 * KILL_DEBOUNCE_NS);
-    check_int("T16 LED2 off after the key is released", int'(led_kill_n), 1);
+    check_int("T16 LED2 still lit after the key is released", int'(led_kill_n), 0);
     frames_before = tx_frame_count;
     order_before  = order_count;
     move_market();
@@ -1485,14 +1480,17 @@ module commontrader_top_tb
               (order_count > order_before) ? 1 : 0, 1);
     check_int("T16 no order frame left after the release", tx_frame_count - frames_before, 0);
 
-    // T16b. A key that bounces as the first count ends still counts as held
-    hw_kill_switch_n = 1'b0;
-    fork
-      press_reset();
-      glitch_kill_key();
-    join
-    check_int("T16b LED2 lit after a glitch of the held key", int'(led_kill_n), 0);
-    hw_kill_switch_n = 1'b1;
+    // T16b. The kill key is tapped while the link is down. It must still stop trading.
+    press_reset();
+    check_int("T16b LED2 off after the reset key", int'(led_kill_n), 1);
+    drop_link(1'b1);
+    check_int("T16b LED2 lit once the link is back", int'(led_kill_n), 0);
+    frames_before = tx_frame_count;
+    order_before  = order_count;
+    move_market();
+    repeat (1500) @(posedge rgmii_rx_clk);
+    check_int("T16b alpha engine produced an order", (order_count > order_before) ? 1 : 0, 1);
+    check_int("T16b no order frame left", tx_frame_count - frames_before, 0);
 
     // A reset with the key released trades again
     press_reset();

@@ -20,8 +20,9 @@
 #   +3.3V  -> VCCIO of BANK0, BANK13, BANK14 (+ QSPI flash, clock crystal)
 #   VCCIO  -> BANK15, BANK16, from a 3.3 V LDO (SPX3819M5-3-3)
 #   +1.5V  -> DDR3, BANK34 and BANK35
-# Every pin constrained in this file is in bank 14, 15 or 16 -- all 3.3 V -- so
-# LVCMOS33 is correct throughout. Do NOT put an LVCMOS33 port in bank 34/35.
+# The pins in bank 14, 15 and 16 (all 3.3 V) use LVCMOS33. Bank 34 is 1.5 V and holds
+# sys_clk_p (R4) and sys_clk_n (T4) as DIFF_SSTL15 and led_rx_bad (W5) as LVCMOS15.
+# Do NOT put an LVCMOS33 port in bank 34/35.
 #
 # Not wired in RTL (optional; the PHY self-configures by pin-strapping):
 #   ETH_MDC (N13)  ETH_MDIO (P14)   -- see the note at the bottom.

@@ -25,6 +25,8 @@
 #   macOS: interface defaults to en5 (the USB 10/100/1000 LAN adapter).
 #   Linux: interface is required, unless one already holds the host IP.
 #   WSL:   interface defaults to the one holding the host IP.
+# An interface whose default route goes through the board's IP (a home network
+# with the same addresses) is never picked by itself, only when you name it.
 set -euo pipefail
 
 HOST_IP="192.168.0.2"
@@ -39,9 +41,19 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-# Interface that currently holds the host IP, if any (Linux / WSL).
+# Interface that currently holds the host IP, if any (Linux / WSL). A home network
+# whose router has the board's IP can hold the same host IP, so it is skipped.
 iface_with_host_ip() {
-  ip -br -4 addr show | awk -v ip="${HOST_IP}/" 'index($0, ip) { print $1; exit }'
+  local iface
+  for iface in $(ip -br -4 addr show | awk -v ip="${HOST_IP}/" 'index($0, ip) { sub(/@.*/, "", $1); print $1 }'); do
+    if [[ -n "$(ip route show default via "$BOARD_IP" dev "$iface")" ]]; then
+      echo "Skipping $iface: its default route goes through $BOARD_IP, so it is not the board's link." >&2
+      continue
+    fi
+    echo "$iface"
+    break
+  done
+  return 0
 }
 
 case "$(uname -s)" in

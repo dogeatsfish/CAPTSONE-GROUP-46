@@ -33,7 +33,7 @@ package ct_pkg;
   localparam logic [63:0] INITIAL_CASH = 64'd10_000_000;  // starting cash, in 1/10000 of a dollar
 
   // Field widths
-  localparam int SYMBOL_W     = 8;   // symbol_id, the low bits of the ITCH Stock Locate
+  localparam int SYMBOL_W     = 8;   // symbol_id, the ITCH Stock Locate, or 255 when it does not fit
   localparam int PRICE_W      = 32;  // a price, in 1/10000 of a dollar
   localparam int QTY_W        = 32;  // a quantity, in shares
   localparam int SIDE_W       = 1;   // side, 0 is bid and 1 is ask

@@ -46,6 +46,8 @@ proc read_lines {path} {
 set benches_sh [open [file join $repo_root verif tools benches.txt] r]
 set benches_text [read $benches_sh]
 close $benches_sh
+# Drop the comment lines, their example [name]="top" is not a bench
+regsub -all -line {^\s*#.*$} $benches_text {} benches_text
 
 # A fileset cannot be deleted while it is the active simset, so make sure the
 # default sim_1 is active before the loop -- that guarantees none of the

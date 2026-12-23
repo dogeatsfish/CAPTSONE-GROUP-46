@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Run the testbenches on Vivado xsim or on Verilator.
 
-    python verif/run_tb.py                          all benches, xsim, summary table
+    python verif/run_tb.py                          all benches, xsim, summary table, then
+                                                  integration and board_mirror again with the
+                                                  real Xilinx primitives (_synth rows)
+    python verif/run_tb.py --no-synth               the same without the _synth rows
     python verif/run_tb.py --sim verilator          same on Verilator
     python verif/run_tb.py parser order_book        only these benches
     python verif/run_tb.py --quick -j 2 +SEED=42    skip slow benches; 2 at once;
@@ -9,7 +12,7 @@
     python verif/run_tb.py -q                       no failure excerpts
     python verif/run_tb.py parser -v                also stream the simulator output
     python verif/run_tb.py parser --gui             xsim waveform window (xsim only)
-    python verif/run_tb.py --synth integration      xsim with the real Xilinx primitives
+    python verif/run_tb.py --synth integration      this bench with the real Xilinx primitives (xsim)
     python verif/run_tb.py --lint                   Verilator lint of every bench, no build,
                                                   fails on any warning
     python verif/run_tb.py --seeds 1 20             seed sweep of the random benches (-j sets
@@ -97,6 +100,11 @@ VERILATOR_EXTRA_ARGS = {
 # Verilator benches whose run phase is long: launched first with -j, so they
 # overlap everything else (after BENCH_SLOW).
 VERILATOR_LONG_RUN = ["board_mirror", "clk_rst_gen"]
+
+# A full xsim run also runs these with the real Xilinx primitives. Such a run is named
+# bench + suffix, so it has its own row, log and work folder.
+SYNTH_BENCHES = ["integration", "board_mirror"]
+SYNTH_SUFFIX = "_synth"
 
 # Where to look for the Xilinx tools when they are not on PATH (newest wins).
 XBIN_GLOBS = [
@@ -615,12 +623,12 @@ class Xsim:
         self.xelab = find_xilinx_tool("xelab")
         self.xsim = find_xilinx_tool("xsim")
         self.synth = synth
-        self.glbl = None
-        if synth:
-            self.glbl = os.path.normpath(os.path.join(
-                os.path.dirname(self.xvlog), "..", "data", "verilog", "src", "glbl.v"))
-            if not os.path.isfile(self.glbl):
-                sys.exit("error: glbl.v not found at %s" % self.glbl)
+        glbl = os.path.normpath(os.path.join(
+            os.path.dirname(self.xvlog), "..", "data", "verilog", "src", "glbl.v"))
+        self.glbl = glbl if os.path.isfile(glbl) else None
+        self.no_glbl = "error: glbl.v not found at %s" % glbl
+        if synth and not self.glbl:
+            sys.exit(self.no_glbl)
 
     def write_filelist(self, bench, wd):
         rel = rel_to_root(wd)
@@ -631,16 +639,22 @@ class Xsim:
                 f.write(ln + "\n")
         return rel
 
-    def compile(self, bench, top, wd, logf, verbose=False, tag="", debug=False):
-        """xvlog + xelab inside wd. Returns the first non-zero exit code, else 0."""
+    def compile(self, bench, top, wd, logf, verbose=False, tag="", debug=False, synth=None):
+        """xvlog + xelab inside wd. Returns the first non-zero exit code, else 0.
+
+        synth None means self.synth."""
+        if synth is None:
+            synth = self.synth
+        if synth and not self.glbl:          # an exception, a bench may run in a worker thread
+            raise RuntimeError(self.no_glbl)
         rel = self.write_filelist(bench, wd)
         snap = top + "_snap"
         xvlog = [self.xvlog, "-sv", "-work", "work", "-i", rel + "/rtl/common",
                  "-f", "files.f"]
         xelab = [self.xelab, "--timescale", "1ns/1ps", "-s", snap, "work." + top]
-        if self.synth:
+        if synth:
             # The real MMCM model needs Xilinx's glbl module (global set/reset).
-            xvlog += ["-d", "SYNTHESIS", self.glbl]
+            xvlog += ["-d", "SYNTHESIS", "-d", "SIM_PRIMITIVES", self.glbl]
             xelab += ["work.glbl", "-L", "unisims_ver", "-L", "unimacro_ver",
                       "-L", "secureip"]
         if debug:
@@ -721,11 +735,13 @@ def run_bench(name, ctx):
 
 def bench_xsim(name, ctx, logf, tag):
     """Returns None on a build failure, else the xsim exit code."""
-    top = ctx.top[name]
+    synth = name.endswith(SYNTH_SUFFIX)
+    bench = name[:-len(SYNTH_SUFFIX)] if synth else name
+    top = ctx.top[bench]
     wd = os.path.join(REPO, "verif", "build", "xsim", name)
     fresh_workdir(wd)
     x = ctx.xsim
-    if x.compile(name, top, wd, logf, ctx.verbose, tag):
+    if x.compile(bench, top, wd, logf, ctx.verbose, tag, synth=True if synth else None):
         return None
     return x.run(top, wd, plusarg_tokens(ctx.plusargs) + ["-runall"], logf,
                  ctx.verbose, tag)
@@ -945,6 +961,7 @@ def report_suite_on_github(sim, n, failed, misses):
 
 def regression(args, top, order, slow, crv):
     skipped = []
+    no_synth = ""
     if args.benches:
         run_list = list(args.benches)            # named benches always run
     else:
@@ -954,6 +971,14 @@ def regression(args, top, order, slow, crv):
                 skipped.append(b)
             else:
                 run_list.append(b)
+        if args.sim == "xsim" and not args.synth:
+            synth_runs = [b + SYNTH_SUFFIX for b in SYNTH_BENCHES]
+            if args.quick:
+                skipped += synth_runs
+            elif args.no_synth:
+                no_synth = "--no-synth, not a full regression: skipped " + " ".join(synth_runs)
+            else:
+                run_list += synth_runs
 
     covx_skipped = []
     if not args.benches and set(args.cov_kinds) - {"line"}:
@@ -973,6 +998,8 @@ def regression(args, top, order, slow, crv):
         say("plusargs: " + " ".join(args.plusargs))
     if skipped:
         say("quick run, skipping slow benches: " + " ".join(skipped))
+    if no_synth:
+        say(no_synth)
     if covx_skipped:
         say("expr/toggle coverage: skipping " + " ".join(covx_skipped)
             + " (name it on the command line to run it)")
@@ -1003,7 +1030,8 @@ def regression(args, top, order, slow, crv):
         for name in run_list:
             account(name, run_bench(name, ctx))
     else:
-        first = list(slow) + (VERILATOR_LONG_RUN if args.sim == "verilator" else [])
+        first = [b + SYNTH_SUFFIX for b in SYNTH_BENCHES]     # these take the longest
+        first += list(slow) + (VERILATOR_LONG_RUN if args.sim == "verilator" else [])
         launch = []
         for b in first + run_list:           # long ones first, each bench once
             if b in run_list and b not in launch:
@@ -1040,6 +1068,8 @@ def regression(args, top, order, slow, crv):
             % (n, n, fmt_num(total_checks), fmt_time(wall)))
         if quick:
             say(quick)
+        if no_synth:
+            say(no_synth)
         if not args.benches:
             say("SVA cover: every cover point happened in at least one bench")
         say("Logs: " + logdir)
@@ -1062,6 +1092,8 @@ def regression(args, top, order, slow, crv):
     report_suite_on_github(args.sim, n, failed, misses)
     if quick:
         say(quick)
+    if no_synth:
+        say(no_synth)
     say("Logs: " + logdir)
     if ctx.coverage:
         coverage_report(ctx, run_list)
@@ -1502,6 +1534,8 @@ def wait_result(fut, tick=None):
         try:
             return fut.result(timeout=0.5)
         except FutureTimeout:
+            if fut.done():             # finished, so this can be the worker's own TimeoutError
+                return fut.result()
             if tick:
                 tick()
 
@@ -1804,7 +1838,11 @@ def parse_args(argv):
                          "default 1 on xsim, automatic (cpus/2, at most %d) on Verilator" % (MAX_JOBS, MAX_JOBS))
     ap.add_argument("--gui", action="store_true", help="xsim waveform GUI (one bench)")
     ap.add_argument("--synth", action="store_true",
-                    help="xsim with the real Xilinx primitives (env SYNTH=1 too)")
+                    help="every bench that runs uses the real Xilinx primitives, xsim only "
+                         "(env SYNTH=1 too)")
+    ap.add_argument("--no-synth", action="store_true",
+                    help="full xsim run without the added integration_synth and "
+                         "board_mirror_synth runs (not a full regression)")
     ap.add_argument("--seeds", nargs=2, type=int, metavar=("LO", "HI"),
                     help="seed sweep of the random benches")
     ap.add_argument("--random-seeds", type=int, metavar="N",
@@ -1889,6 +1927,10 @@ def main(argv=None):
         if b not in top:
             sys.stderr.write("unknown bench '%s'\nbenches: %s\n" % (b, " ".join(order)))
             return 2
+    if args.no_synth and args.synth:
+        ap.error("--no-synth and --synth (or env SYNTH=1) do not combine")
+    if args.no_synth and args.sim == "verilator":
+        ap.error("--no-synth works only with --sim xsim")
     if args.sim == "verilator":
         if args.gui:
             ap.error("--gui works only with --sim xsim (Verilator has no waveform window here)")

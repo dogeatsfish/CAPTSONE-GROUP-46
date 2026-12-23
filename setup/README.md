@@ -159,7 +159,7 @@ This table lists each symptom with its usual cause.
 | `packet N FAILED to send`                                    | no route or ARP entry                    | step 1                                                                                     |
 | tcpdump shows board frames, zero trades                      | `DST_MAC` ≠ your card's MAC, or firewall | step 0, `DST_MAC` and the Windows firewall rule                                            |
 | worked, then cable bumped, now silent                        | link flap                                | press RESET (F15), wait for LED1, then redo step 1. If LED1 stays off, reprogram the board |
-| LED2 lit, no orders                                          | trading stopped after a link drop        | press RESET (F15), wait for LED1, redo step 1, then start the run again                    |
+| LED2 lit, no orders                                          | trading stopped by KEY1 or a link drop   | press RESET (F15), wait for LED1, redo step 1, then start the run again                    |
 | core board LED flashes during traffic                        | received frames have bad CRCs            | [Ethernet pin timing](#ethernet-pin-timing), receive                                       |
 | core board LED dark, host sees CRC errors or no board frames | frames from the board arrive damaged     | [Ethernet pin timing](#ethernet-pin-timing), transmit                                      |
 | WSL: single `eth0` on `172.x`                                | still NAT mode                           | step 0, `.wslconfig`, `wsl --shutdown`                                                     |
@@ -181,10 +181,10 @@ There are two ways it can fail.
 On receive, the core board LED flashes during traffic. Frames arrive with bad CRCs, so the board samples the data pins at the wrong moment.
 
 1. Rebuild with a different `RX_IDELAY_TAPS` (a parameter of `commontrader_top.sv`, default 11, about 78 ps per step). Timing analysis passes for 6 to 16. Try 8 and 14 first.
-2. Find the lowest and highest value where the LED stays dark under `make flash`, and use the middle.
+2. Find the lowest and highest value that work, and use the middle. A value works when the LED stays dark and `tcpdump` shows orders from the board in a step 3 run. A dark LED alone proves nothing, because the chip drops a frame without a flash when it misreads the frame's start.
 3. If no value is clean, the tap is not the problem. Suspect the Ethernet chip's receive delay setting (strap `RXDLY`).
 
-On transmit, the LED is dark but the host gets CRC errors, or no frames from the board at all. Check the host's receive error counters (Linux: `ethtool -S <interface>`). The board sends clock and data on the same edges and relies on the Ethernet chip delaying the clock by 2 ns (strap `TXDLY`). The board manual says that strap is on, and nobody has checked. If it is off, the fix is in the RTL, which must send the transmit clock a quarter period late. Tell the hardware team.
+On transmit, the LED is dark but the host gets CRC errors, or no frames from the board at all. With no frames at all, try two other receive values first, because a receive side that is far off looks the same. Then check the host's receive error counters (Linux: `ethtool -S <interface>`). The board sends clock and data on the same edges and relies on the Ethernet chip delaying the clock by 2 ns (strap `TXDLY`). The board manual says that strap is on, and nobody has checked. If it is off, the fix is in the RTL, which must send the transmit clock a quarter period late. Tell the hardware team.
 
 ### Windows: spoofing the MAC
 

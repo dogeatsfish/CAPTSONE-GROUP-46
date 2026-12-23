@@ -345,7 +345,7 @@ def run_proc(cmd, cwd, env, logf, deadline):
     return p.returncode
 
 
-def build_bench(m, bench, top, srcfile, work, exe, logf, args, deadline):
+def build_bench(m, bench, top, srcfile, work, exe, logf, args):
     """Build the mutant's simulator for one bench into exe. Returns '' or an error text."""
     rt, (vexe, _) = run_tb(), verilator()
     objdir = os.path.join(work, "obj")
@@ -358,7 +358,7 @@ def build_bench(m, bench, top, srcfile, work, exe, logf, args, deadline):
     shutil.rmtree(objdir, ignore_errors=True)
     logf.write("--- verilator ---\n")
     logf.flush()
-    rc = run_proc(cmd, REPO, env, logf, deadline)
+    rc = run_proc(cmd, REPO, env, logf, time.time() + args.timeout)
     built = os.path.join(objdir, "sim_" + bench)
     ok = rc == 0 and os.path.isfile(built)
     if ok:
@@ -378,7 +378,7 @@ def first_error(path):
     return "see log"
 
 
-def run_bench(m, bench, top, srcfile, outdir, args, deadline, stats):
+def run_bench(m, bench, top, srcfile, outdir, args, stats):
     """Build if needed, run. Returns ('PASS'|'FAIL'|'BROKEN', detail, logpath)."""
     rt = run_tb()
     cdir = os.path.join(cache_root(), m.name, bench)
@@ -399,7 +399,7 @@ def run_bench(m, bench, top, srcfile, outdir, args, deadline, stats):
                 if os.path.lexists(stale):
                     os.remove(stale)
             try:
-                err = build_bench(m, bench, top, srcfile, cdir, exe, logf, args, deadline)
+                err = build_bench(m, bench, top, srcfile, cdir, exe, logf, args)
             except Timeout:                 # only a hang of the run counts as caught
                 return "BROKEN", "bench %s: build took longer than %d s" % (bench, args.timeout), logp
             stats["built"] += 1
@@ -426,7 +426,7 @@ def run_bench(m, bench, top, srcfile, outdir, args, deadline, stats):
         env.update(rt.verilator_solver()[0] if bench in CRV else {})
         logf.write("--- run ---\n")
         logf.flush()
-        rc = run_proc(rt.verilator_run_cmd(exe, bench, plus), wd, env, logf, deadline)
+        rc = run_proc(rt.verilator_run_cmd(exe, bench, plus), wd, env, logf, time.time() + args.timeout)
     status = rt.parse_log(rt.read_text(logp))[0]
     if status == "PASS" and rc == 0:
         return "PASS", "", logp
@@ -469,11 +469,10 @@ def run_mutant(m, args, benches, tops, cov):
     new, _ = apply_edits(read_lf(os.path.join(REPO, m.file)), m.edits)
     with open(srcfile, "wb") as f:
         f.write(new.encode("utf-8"))
-    deadline = t0 + args.timeout
     res, detail = "SURVIVED", ""
     try:
         for b in run_order(m, benches):
-            status, detail, _ = run_bench(m, b, tops[b], srcfile, outdir, args, deadline, stats)
+            status, detail, _ = run_bench(m, b, tops[b], srcfile, outdir, args, stats)
             if status == "BROKEN":
                 res = "BROKEN"
                 break
@@ -482,7 +481,7 @@ def run_mutant(m, args, benches, tops, cov):
                 break
             detail = ""
     except Timeout:
-        res, detail = "TIMEOUT", "no result in %d s" % args.timeout
+        res, detail = "TIMEOUT", "a run gave no result in %d s" % args.timeout
     if res == "SURVIVED":
         if m.equivalent:
             res, detail = "EQUIVALENT", m.equivalent
@@ -533,7 +532,7 @@ def run_baseline(mutants, args, benches, tops):
         logp = os.path.join(outdir, bench + ".log")
         try:
             status, detail, _ = run_bench(m, bench, tops[bench], "", outdir, args,
-                                          t0 + args.timeout, {"built": 0, "cached": 0})
+                                          {"built": 0, "cached": 0})
         except Timeout:
             status, detail = "TIMEOUT", "bench %s: no result in %d s" % (bench, args.timeout)
         except Exception as e:                  # a broken harness must not hide as a pass
@@ -717,7 +716,7 @@ def main(argv=None):
     ap.add_argument("--out", default=DEFAULT_OUT, metavar="DIR",
                     help="report and logs folder (%s)" % DEFAULT_OUT)
     ap.add_argument("-j", "--jobs", type=int, default=4, metavar="N", help="mutants at once (4)")
-    ap.add_argument("--timeout", type=int, default=600, metavar="S", help="seconds per mutant (600)")
+    ap.add_argument("--timeout", type=int, default=600, metavar="S", help="seconds for each build and each run (600)")
     ap.add_argument("--shard", default=None, metavar="K/N",
                     help="run only shard K of N (every Nth mutant from the Kth on)")
     args = ap.parse_args(argv)

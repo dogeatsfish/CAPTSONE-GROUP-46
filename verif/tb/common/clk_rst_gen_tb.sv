@@ -1,8 +1,8 @@
 //==============================================================================
 // clk_rst_gen_tb
 //
-// Tests the reset sequencing, the reset key, the recovery from a link flap and the trading hold
-// of clk_rst_gen.
+// Tests the reset sequencing, the reset key, the recovery from a link flap, the trading hold and
+// the kill key of clk_rst_gen.
 //
 // A PHY model stops rgmii_rx_clk while eth_phy_rst_n is low and restarts it PHY_ANEG_NS after
 // the release. link_up lets a test stop the clock on its own to model a link flap.
@@ -15,7 +15,8 @@
 // the spacing of those edges against the delays of clk_rst_gen.
 //
 // Tests
-//   P    power-up, debounce, PHY reset, RX clock, MMCM release, lock, core_rst_n, phy_rst_n
+//   P    power-up, debounce, PHY reset, RX clock, MMCM release, lock, core_rst_n, phy_rst_n,
+//        with the kill key held
 //   T1   reset key held 6 ms, everything resets once and comes back up
 //   T2a  short bounces of the key cause no reset
 //   T2b  key held 4 ms, below the debounce time, causes no reset
@@ -28,11 +29,14 @@
 //   T7   the RX clock stops with the core in use, trading_hold is set and stays
 //   T8   a later lock loss with the core unused leaves trading_hold set
 //   T9   the reset key clears trading_hold, then a lock loss with the core in use sets it
+//   T10  with the RX clock stopped a 6 ms kill key press sets trading_hold, a 4 ms one does not
+//   T11  the kill key wins over the reset key pressed with it, trading_hold never drops
+//   T12  the reset key clears a hold that the kill key set
 //   ALL  the PHY reset request waits for core_rst_n and core_ready, and each release is on its
 //        own clock edge
 //
-// Clock is a 200 MHz board_clk and a 125 MHz rgmii_rx_clk. A full pass takes about 115 ms
-// of simulated time and a watchdog stops the run at 180 ms.
+// Clock is a 200 MHz board_clk and a 125 MHz rgmii_rx_clk. A full pass takes about 171 ms
+// of simulated time and a watchdog stops the run at 280 ms.
 // See TODO.md, "Speed up the chip".
 //==============================================================================
 
@@ -80,6 +84,7 @@ module clk_rst_gen_tb;
 
   // Device under test
   logic sys_rst_n;
+  logic hw_kill_switch_n;
   logic core_clk;
   logic core_rst_n;
   logic phy_rst_n;
@@ -89,16 +94,17 @@ module clk_rst_gen_tb;
   logic trading_hold;
 
   clk_rst_gen dut (
-    .board_clk     (board_clk),
-    .sys_rst_n     (sys_rst_n),
-    .rgmii_rx_clk  (rgmii_rx_clk),
-    .core_used     (core_used),
-    .core_ready    (core_ready),
-    .core_clk      (core_clk),
-    .core_rst_n    (core_rst_n),
-    .phy_rst_n     (phy_rst_n),
-    .eth_phy_rst_n (eth_phy_rst_n),
-    .trading_hold  (trading_hold)
+    .board_clk        (board_clk),
+    .sys_rst_n        (sys_rst_n),
+    .hw_kill_switch_n (hw_kill_switch_n),
+    .rgmii_rx_clk     (rgmii_rx_clk),
+    .core_used        (core_used),
+    .core_ready       (core_ready),
+    .core_clk         (core_clk),
+    .core_rst_n       (core_rst_n),
+    .phy_rst_n        (phy_rst_n),
+    .eth_phy_rst_n    (eth_phy_rst_n),
+    .trading_hold     (trading_hold)
   );
 
   // Model of the core. core_used is a flop in reset with the core, set while use_core is 1.
@@ -161,6 +167,8 @@ module clk_rst_gen_tb;
   realtime t_core_fall;
   realtime t_phy_rise;
   realtime t_phy_fall;
+  realtime t_hold_rise;
+  int      n_hold_fall  = 0;
   int      n_eth_fall   = 0;
   int      n_mrst_rise  = 0;
   int      n_core_rise  = 0;
@@ -217,6 +225,14 @@ module clk_rst_gen_tb;
   always @(negedge phy_rst_n) begin
     t_phy_fall = $realtime;
     n_phy_fall++;
+  end
+
+  always @(posedge trading_hold) begin
+    t_hold_rise = $realtime;
+  end
+
+  always @(negedge trading_hold) begin
+    n_hold_fall++;
   end
 
   // The PHY-side reset request may only be released once the core is out of reset and ready.
@@ -297,6 +313,7 @@ module clk_rst_gen_tb;
   int      n0_mrst_rise;
   int      n0_core_rise;
   int      n0_relock;
+  int      n0_hold_fall;
   realtime t_press;
   realtime t_release;
   realtime t_stop;
@@ -306,9 +323,10 @@ module clk_rst_gen_tb;
     $display("\n==============================================================");
     $display(" clk_rst_gen_tb : reset sequencing and link-flap recovery");
     $display("==============================================================");
-    sys_rst_n    = 1'b1;
-    phy_clock_en = 1'b0;  // the PHY is in reset at power-up, so no clock
-    link_up      = 1'b1;
+    sys_rst_n        = 1'b1;
+    hw_kill_switch_n = 1'b0;  // held from power-up until T1
+    phy_clock_en     = 1'b0;  // the PHY is in reset at power-up, so no clock
+    link_up          = 1'b1;
 
     // P. Power-up releases the resets in order, each after its delay
     $display("\n[P] Power-up");
@@ -324,13 +342,16 @@ module clk_rst_gen_tb;
     check("P one release each for core_rst_n and phy_rst_n", n_core_rise == 1 && n_phy_rise == 1,
           $sformatf("(core %0d, phy %0d)", n_core_rise, n_phy_rise));
     check("P relock_count is 0", dut.relock_count == 0, $sformatf("(%0d)", dut.relock_count));
+    check("P a kill key held at power-up sets trading_hold before the core starts",
+          trading_hold === 1'b1 && t_hold_rise < t_core_rise, $sformatf("(%s)", us(t_hold_rise)));
     #(100_000);
 
     // T1. A 6 ms press of the reset key resets everything once, then the bring-up repeats
     $display("\n[T1] Reset key held for 6 ms");
-    n0_eth_fall = n_eth_fall;
-    t_press     = $realtime;
-    sys_rst_n   = 1'b0;
+    n0_eth_fall      = n_eth_fall;
+    t_press          = $realtime;
+    sys_rst_n        = 1'b0;
+    hw_kill_switch_n = 1'b1;
     #(6_000_000);
     t_release = $realtime;
     sys_rst_n = 1'b1;
@@ -350,6 +371,7 @@ module clk_rst_gen_tb;
           delta >= DEBOUNCE_NS + PHY_RST_NS && delta < DEBOUNCE_NS + PHY_RST_NS + STEP_NS,
           $sformatf("(%s)", us(delta)));
     check_bringup("T1", t_clk_start);
+    check("T1 trading_hold cleared once the kill key is released", trading_hold === 1'b0);
     #(100_000);
 
     // T2a. Short bounces of the key cause no reset
@@ -565,13 +587,66 @@ module clk_rst_gen_tb;
     release dut.mmcm_locked;
     wait_up();
     check("T9 trading_hold set by a lock loss with the core in use", trading_hold === 1'b1);
+    #(100_000);
 
-    // Checks over the whole run, twelve bring-ups (P, T1, T2c, T3 to T8, T9 twice)
+    // T10. The kill key counts while the RX clock is stopped, but not below its debounce time
+    $display("\n[T10] Kill key with the RX clock stopped");
+    @(negedge rgmii_rx_clk);
+    link_up   = 1'b0;
+    sys_rst_n = 1'b0;  // clears the hold of T9
+    #(6_000_000);
+    sys_rst_n = 1'b1;
+    #(6_000_000);
+    check("T10 trading_hold clear after the reset key", trading_hold === 1'b0);
+    hw_kill_switch_n = 1'b0;
+    #(4_000_000);
+    hw_kill_switch_n = 1'b1;
+    #(1_000_000);
+    check("T10 a 4 ms press does not set trading_hold", trading_hold === 1'b0);
+    t_press          = $realtime;
+    hw_kill_switch_n = 1'b0;
+    #(6_000_000);
+    delta = t_hold_rise - t_press;
+    check("T10 trading_hold set 5 ms after the press",
+          trading_hold === 1'b1 && delta >= DEBOUNCE_NS && delta < DEBOUNCE_NS + STEP_NS,
+          $sformatf("(%s)", us(delta)));
+    check("T10 the core is still in reset", core_rst_n === 1'b0);
+    hw_kill_switch_n = 1'b1;
+    #(6_000_000);
+    check("T10 trading_hold still set after the key is released", trading_hold === 1'b1);
+    t_clk_start = $realtime;
+    link_up     = 1'b1;
+    wait_up();
+    check_bringup("T10", t_clk_start);
+    check("T10 trading_hold still set once the link is up", trading_hold === 1'b1);
+    #(100_000);
+
+    // T11. Both keys go down and up at the same time, and the kill key wins at both edges
+    $display("\n[T11] Kill key held through a reset");
+    n0_hold_fall     = n_hold_fall;
+    hw_kill_switch_n = 1'b0;
+    sys_rst_n        = 1'b0;
+    #(6_000_000);
+    check("T11 the reset key still resets the PHY", eth_phy_rst_n === 1'b0);
+    hw_kill_switch_n = 1'b1;
+    sys_rst_n        = 1'b1;
+    wait_up();
+    check_bringup("T11", t_clk_start);
+    check("T11 trading_hold never dropped", trading_hold === 1'b1 && n_hold_fall == n0_hold_fall);
+
+    // T12. The reset key clears a hold that the kill key set
+    $display("\n[T12] Reset key after the kill key");
+    sys_rst_n = 1'b0;
+    #(6_000_000);
+    check("T12 trading_hold cleared by the reset key",
+          eth_phy_rst_n === 1'b0 && trading_hold === 1'b0);
+
+    // Checks over the whole run, fourteen bring-ups (P, T1, T2c, T3 to T8, T9 twice, T10, T11)
     check("ALL phy_rst_n request only released after core_rst_n and core_ready (every bring-up)",
-          n_phy_req_rise == 12 && n_phy_req_early == 0,
+          n_phy_req_rise == 14 && n_phy_req_early == 0,
           $sformatf("(%0d releases, %0d early)", n_phy_req_rise, n_phy_req_early));
     check("Every reset release is on its own clock edge",
-          n_rel_seen == 24 && n_rel_off_edge == 0,  // core and phy, twelve bring-ups
+          n_rel_seen == 28 && n_rel_off_edge == 0,  // core and phy, fourteen bring-ups
           $sformatf("(%0d releases, %0d off the edge)", n_rel_seen, n_rel_off_edge));
 
     // Summary
@@ -588,7 +663,7 @@ module clk_rst_gen_tb;
 
   // Watchdog. A hung wait counts as a failure.
   initial begin
-    #(180_000_000);
+    #(280_000_000);
     $display("  [FAIL] Watchdog timeout (a reset never released)");
     $display("  clk_rst_gen_tb : %0d checks, %0d failures", checks + 1, errors + 1);
     $finish;

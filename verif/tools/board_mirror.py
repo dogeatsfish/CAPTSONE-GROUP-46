@@ -12,7 +12,8 @@ board_mirror.py -- stimulus, golden file and profit tools of the board_mirror be
     python verif/tools/board_mirror.py golden
         Build verif/tools/ouch_decode, decode the capture of the last bench run
         ($CAPTURE) with the software's from_ouch() and write
-        verif/board_mirror/golden.txt. Refuses if any frame fails to decode.
+        verif/board_mirror/golden.txt. Refuses if any frame fails to decode, or if a
+        file in rtl/ is newer than the capture (unless you set $CAPTURE).
 
     python verif/tools/board_mirror.py check
         Decode $CAPTURE and diff it against golden.txt (exit 1 on a difference).
@@ -44,7 +45,9 @@ board_mirror.py -- stimulus, golden file and profit tools of the board_mirror be
         Verilator, keeps the capture there and runs model-check. It exits 0 only when
         the bench passes and the model gives the same orders.
 
-$CAPTURE defaults to the xsim run. For the Verilator run use
+$CAPTURE defaults to the capture of the newer run, xsim or Verilator (by file time).
+golden, check, pnl and model-check first say on stderr which file they read and when it
+was written. To pick the Verilator run yourself use
   CAPTURE=verif/build/verilator/board_mirror/board_mirror_capture.txt
 $OUT_DIR (default verif/board_mirror) is where stimulus writes and where pnl
 and the bench read meta.txt and the hex files. A long run, outside the
@@ -81,6 +84,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
@@ -88,7 +92,9 @@ MODES = ("stimulus", "golden", "check", "pnl", "model", "model-check", "prove")
 
 BUILD_DIR = "verif/build/tools"
 BIN = "sw/data_pipeline/data/synthetic_mbo_stream.bin"
-CAPTURE = "verif/build/xsim/board_mirror/board_mirror_capture.txt"
+CAPTURES = ("verif/build/xsim/board_mirror/board_mirror_capture.txt",
+            "verif/build/verilator/board_mirror/board_mirror_capture.txt")
+CAPTURE = CAPTURES[0]
 OUT_DIR = "verif/board_mirror"
 
 RUN = []          # command prefix, empty for a native g++, wsl.exe words otherwise
@@ -223,6 +229,28 @@ def need_capture(capture, hint=True):
                    % (capture, "; run the board_mirror bench first" if hint else ""))
 
 
+def newest_capture():
+    """The capture of the newer run, xsim or Verilator, the xsim path when neither exists."""
+    found = [p for p in CAPTURES if os.path.isfile(p)]
+    return max(found, key=os.path.getmtime) if found else CAPTURES[0]
+
+
+def need_fresh_capture(capture):
+    """Stop when a source in rtl/ is newer than a capture that $CAPTURE did not name."""
+    if os.environ.get("CAPTURE"):
+        return
+    sources = [os.path.join(d, n) for d, _, names in os.walk("rtl") for n in names if n.endswith(".sv")]
+    newest = max(sources, key=os.path.getmtime)
+    if os.path.getmtime(newest) > os.path.getmtime(capture):
+        raise Fail("error: %s is newer than the capture; run the board_mirror bench again, "
+                   "or name the capture with CAPTURE" % newest.replace(os.sep, "/"))
+
+
+def say_capture(capture):
+    written = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(capture)))
+    say_err("capture: %s, written %s" % (capture, written))
+
+
 def need_meta(out_dir):
     if not os.path.isfile(os.path.join(out_dir, "meta.txt")):
         raise Fail("error: no %s/meta.txt; run the stimulus mode first" % out_dir)
@@ -260,6 +288,8 @@ def mode_stimulus(args, out_dir=None, quiet=False):
 def mode_golden(args):
     golden = OUT_DIR + "/golden.txt"
     need_capture(CAPTURE)
+    say_capture(CAPTURE)
+    need_fresh_capture(CAPTURE)
     build("ouch_decode")
     try:
         data = decode_capture(CAPTURE)
@@ -279,6 +309,7 @@ def mode_golden(args):
 def mode_check(args):
     golden = OUT_DIR + "/golden.txt"
     need_capture(CAPTURE, hint=False)
+    say_capture(CAPTURE)
     build("ouch_decode")
     if not os.path.isfile(golden):
         raise Fail("error: no %s" % golden)
@@ -295,6 +326,7 @@ def mode_check(args):
 
 def mode_pnl(args):
     need_capture(CAPTURE)
+    say_capture(CAPTURE)
     need_meta(OUT_DIR)
     sel = records_selection(OUT_DIR)
     build("ouch_decode")
@@ -344,6 +376,7 @@ def mode_model(args):
 
 def mode_model_check(args):
     need_capture(CAPTURE)
+    say_capture(CAPTURE)
     need_meta(OUT_DIR)
     sel = records_selection(OUT_DIR)
     build("ouch_decode")
@@ -440,7 +473,7 @@ def main(argv=None):
     os.chdir(REPO)
     BUILD_DIR = os.environ.get("BUILD_DIR") or BUILD_DIR
     BIN = os.environ.get("BIN") or BIN
-    CAPTURE = os.environ.get("CAPTURE") or CAPTURE
+    CAPTURE = os.environ.get("CAPTURE") or newest_capture()
     OUT_DIR = os.environ.get("OUT_DIR") or OUT_DIR
     cmd = argv[0] if argv else ""
     args = argv[1:]

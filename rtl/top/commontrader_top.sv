@@ -2,7 +2,7 @@
 // commontrader_top
 //
 // Top level of the CommonTrader board. It wires the whole design together and
-// owns the clocks, the kill switch input, the LEDs and the telemetry counters.
+// owns the clocks, the LEDs and the telemetry counters.
 //
 //   PHY -> RX MAC -> [RX CDC FIFO] -> Parser -> Order Book -> Alpha Engine
 //                                                                   |
@@ -11,13 +11,13 @@
 // The logic relies on three rules.
 //   The two CDC FIFOs are the only crossings for stream data. The bad-frame
 //   flag (tuser) of the RX MAC travels through the RX FIFO with its byte.
-//   Outside clk_rst_gen, the only other crossings are the 2-flop synchronisers of the kill
-//   switch and of trading_hold. core_used crosses to board_clk inside clk_rst_gen.
+//   Outside clk_rst_gen, the only other crossing is the 2-flop synchroniser of trading_hold.
+//   core_used crosses to board_clk inside clk_rst_gen.
 //   The parser and the TX Generator read the same timestamp counter, so the
 //   latency subtraction has one time origin.
 //
 // rgmii_rx_clk (125 MHz) clocks both MACs and the PHY side of both FIFOs. board_clk
-// (200 MHz) runs only the reset sequencing, the link watchdog and the IDELAYCTRL.
+// (200 MHz) runs the reset sequencing, the link watchdog, the keys, LED2 and the IDELAYCTRL.
 // core_clk (225 MHz) clocks everything else. clk_rst_gen makes it from rgmii_rx_clk with
 // an MMCM, so the core runs only with a gigabit link. The Risk Gateway holds each order
 // until the parser reports whether its frame was good, so no order from a bad frame
@@ -46,8 +46,8 @@ module commontrader_top
   // inside the RX data eye. Used only when SYNTHESIS is defined.
   parameter int          RX_IDELAY_TAPS    = 11,
 
-  // Simulation only. 1 gives microsecond-scale reset and kill timers so system benches
-  // reach traffic quickly. Ignored when SYNTHESIS is defined.
+  // Simulation only. 1 gives microsecond-scale reset and kill timers so system benches reach
+  // traffic quickly. A bitstream always has the real ones.
   parameter bit          SIM_FAST_TIMERS   = 1'b0
 )
 (
@@ -104,9 +104,8 @@ module commontrader_top
   logic phy_rst_n;  // reset of the rgmii_rx_clk domain, not the PHY chip
   logic board_clk;
   logic core_used_q;   // the chip was in use since its last reset
-  logic trading_hold;  // on board_clk, a link drop while in use keeps trading off
-  logic table_ready;   // the parser's order table is clear
-  logic core_ready;    // the table is clear and the kill key was read, so frames may arrive
+  logic trading_hold;  // on board_clk, trading is off until the reset key
+  logic table_ready;   // the parser's order table is clear, so frames may arrive
 
 `ifdef SYNTHESIS
   logic board_clk_ibuf;
@@ -141,8 +140,11 @@ module commontrader_top
   assign board_clk = sys_clk_p;
 `endif
 
-  // The fast timers never reach a bitstream
-`ifdef SYNTHESIS
+  // The fast timers never reach a bitstream. Vivado synthesis defines SYNTHESIS alone, and
+  // run_tb.py --synth defines SIM_PRIMITIVES with it to simulate the real primitives.
+`ifdef SIM_PRIMITIVES
+  localparam bit FAST_TIMERS = SIM_FAST_TIMERS;
+`elsif SYNTHESIS
   localparam bit FAST_TIMERS = 1'b0;
 `else
   localparam bit FAST_TIMERS = SIM_FAST_TIMERS;
@@ -150,24 +152,26 @@ module commontrader_top
 
   localparam int BOARD_HZ = 200_000_000;  // board_clk
 
-  // Clock and reset generator. Each trailing comment gives the fast time, then the real one.
+  // Clock and reset generator. A trailing comment with two times gives the fast, then the real one.
+  // The lock timeout stays at its real value, since it only counts when the MMCM does not lock.
   clk_rst_gen #(
     .BOARD_CLK_HZ        (BOARD_HZ),
     .DEBOUNCE_CYCLES     (FAST_TIMERS ? BOARD_HZ / 200_000   : BOARD_HZ / 200),   // 5 us, 5 ms
     .PHY_RST_CYCLES      (FAST_TIMERS ? BOARD_HZ / 100_000   : BOARD_HZ / 100),   // 10 us, 10 ms
     .CLK_STABLE_CYCLES   (FAST_TIMERS ? BOARD_HZ / 1_000_000 : BOARD_HZ / 1000),  // 1 us, 1 ms
-    .LOCK_TIMEOUT_CYCLES (FAST_TIMERS ? BOARD_HZ / 1_000_000 : BOARD_HZ / 1000)   // 1 us, 1 ms
+    .LOCK_TIMEOUT_CYCLES (BOARD_HZ / 1000)                                        // 1 ms
   ) u_clk_rst (
-    .board_clk     (board_clk),
-    .sys_rst_n     (sys_rst_n),
-    .rgmii_rx_clk  (rgmii_rx_clk_bufg),
-    .core_used     (core_used_q),
-    .core_ready    (core_ready),
-    .core_clk      (core_clk),
-    .core_rst_n    (core_rst_n),
-    .phy_rst_n     (phy_rst_n),
-    .eth_phy_rst_n (eth_phy_rst_n),
-    .trading_hold  (trading_hold)
+    .board_clk        (board_clk),
+    .sys_rst_n        (sys_rst_n),
+    .hw_kill_switch_n (hw_kill_switch_n),
+    .rgmii_rx_clk     (rgmii_rx_clk_bufg),
+    .core_used        (core_used_q),
+    .core_ready       (table_ready),
+    .core_clk         (core_clk),
+    .core_rst_n       (core_rst_n),
+    .phy_rst_n        (phy_rst_n),
+    .eth_phy_rst_n    (eth_phy_rst_n),
+    .trading_hold     (trading_hold)
   );
 
   // Timestamp counter, shared by the parser and the TX Generator
@@ -182,55 +186,18 @@ module commontrader_top
     .wrapped       (ts_wrapped)
   );
 
-  // Kill switch synchroniser and debounce. A new level of the active-low pin must hold for 5 ms
-  // (5 us with fast timers). Frames stay out until the first level after a core reset has held
-  // that long, so a key held through a reset blocks the first order. trading_hold stops it too.
-  localparam int KILL_DEBOUNCE_CYCLES = FAST_TIMERS ? CORE_CLK_HZ / 200_000 : CORE_CLK_HZ / 200;
-  localparam int KILL_DEBOUNCE_W      = $clog2(KILL_DEBOUNCE_CYCLES + 1);
-
-  logic                       kill_meta;              // first synchroniser stage
-  logic                       kill_sync;              // second synchroniser stage
-  logic                       kill_sync_q;            // kill_sync one cycle ago
-  logic                       kill_debounced_q;       // the kill the design uses
-  logic [KILL_DEBOUNCE_W-1:0] kill_debounce_count_q;  // cycles the new level has held
-  logic                       kill_settled_q;         // the key was read since the core reset
-  (* ASYNC_REG = "TRUE" *) logic trading_hold_meta;   // first synchroniser stage
-  (* ASYNC_REG = "TRUE" *) logic trading_hold_sync;   // second synchroniser stage
-  logic                       stop_trading;           // the gateway's kill input
-
-  assign stop_trading = kill_debounced_q | trading_hold_sync;
-  assign core_ready   = table_ready && kill_settled_q;
+  // Trading hold synchroniser. The hold stays set until the reset key (clk_rst_gen), and the
+  // gateway stops every order while it is 1.
+  (* ASYNC_REG = "TRUE" *) logic trading_hold_meta;  // first synchroniser stage
+  (* ASYNC_REG = "TRUE" *) logic trading_hold_sync;  // second synchroniser stage
 
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
-      trading_hold_meta     <= 1'b0;
-      trading_hold_sync     <= 1'b0;
-      kill_meta             <= 1'b0;
-      kill_sync             <= 1'b0;
-      kill_sync_q           <= 1'b0;
-      kill_debounced_q      <= 1'b0;
-      kill_debounce_count_q <= '0;
-      kill_settled_q        <= 1'b0;
+      trading_hold_meta <= 1'b0;
+      trading_hold_sync <= 1'b0;
     end else begin
       trading_hold_meta <= trading_hold;
       trading_hold_sync <= trading_hold_meta;
-
-      kill_meta   <= ~hw_kill_switch_n;
-      kill_sync   <= kill_meta;
-      kill_sync_q <= kill_sync;
-
-      if (!kill_settled_q && kill_sync != kill_sync_q) begin
-        kill_debounce_count_q <= '0;  // the first level must hold for the whole count too
-      end else if (kill_sync != kill_debounced_q || !kill_settled_q) begin
-        kill_debounce_count_q <= kill_debounce_count_q + 1'b1;
-        if (kill_debounce_count_q == KILL_DEBOUNCE_W'(KILL_DEBOUNCE_CYCLES)) begin
-          kill_debounced_q      <= kill_sync;
-          kill_settled_q        <= 1'b1;
-          kill_debounce_count_q <= '0;
-        end
-      end else begin
-        kill_debounce_count_q <= '0;
-      end
     end
   end
 
@@ -316,12 +283,12 @@ module commontrader_top
     .table_ready   (table_ready)
   );
 
-  // Core in use. Set by the first accepted frame or by the kill switch. A link drop after
-  // that keeps trading off (clk_rst_gen).
+  // Core in use, set by the first accepted frame. A link drop after that keeps trading off
+  // (clk_rst_gen).
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
       core_used_q <= 1'b0;
-    end else if (frame_open || kill_debounced_q) begin
+    end else if (frame_open) begin
       core_used_q <= 1'b1;
     end
   end
@@ -405,7 +372,7 @@ module commontrader_top
     .s_axis_order_tdata  (order_tdata),
     .s_axis_order_tuser  (order_tuser),
     .s_axis_order_tvalid (order_tvalid),
-    .hw_kill_switch      (stop_trading),
+    .hw_kill_switch      (trading_hold_sync),
     .frame_open          (frame_open),
     .frame_good          (frame_good),
     .frame_bad           (frame_bad),
@@ -556,9 +523,9 @@ module commontrader_top
 
   assign led_heartbeat_n = ~heartbeat_q;
 
-  // LED2 kill switch, lit while the key is held, and after a link drop until the reset key.
-  // The gateway keeps the kill latched until reset.
-  assign led_kill_n = ~stop_trading;
+  // LED2 trading off, lit from the kill key or a link drop in use until the reset key. It comes
+  // from board_clk, so it also works without a link.
+  assign led_kill_n = ~trading_hold;
 
   // LED3 order dropped, lit for 100 ms each time order_drop_count increments
   logic [15:0]        last_drop_count_q;   // order_drop_count one cycle ago

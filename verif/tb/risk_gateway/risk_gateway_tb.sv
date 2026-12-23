@@ -22,7 +22,7 @@
 //   T13         a rate-rejected order takes no token, even while a flush refunds
 //
 // Clock is core_clk. The bench runs about 690,000 cycles, almost all of them in T10,
-// which waits for three refill periods.
+// which waits for three refill periods. A watchdog fails it at 10 ms.
 // See TODO.md, "PCIe register file and OUCH ingress".
 //==============================================================================
 
@@ -935,6 +935,14 @@ module tb_pre_trade_risk_gateway;
 
     // The line verif/run_tb.py reads
     $display("  tb_pre_trade_risk_gateway : %0d checks, %0d failures", checks, errors);
+    $finish;
+  end
+
+  // Watchdog. A hung wait counts as a failure.
+  initial begin
+    #10ms;
+    $display("  [FAIL] watchdog timeout");
+    $display("  tb_pre_trade_risk_gateway : %0d checks, %0d failures", checks + 1, errors + 1);
     $finish;
   end
 endmodule

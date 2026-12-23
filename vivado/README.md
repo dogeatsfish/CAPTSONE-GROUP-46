@@ -48,11 +48,11 @@ set_property strategy Performance_ExplorePostRoutePhysOpt [get_runs impl_1]
 
 `check_warnings.py --make` runs Vivado in batch on the newest checkpoint of the finished design (after the last optimization pass) and writes the reports to `vivado/build/impl_reports/`, replacing the last build's. With the implemented design open in the GUI, `source {<repo>/vivado/scripts/make_reports.tcl}` does the same.
 
-`check_warnings.py` then prints WNS and WHS, the worst setup and hold slack. Slack is the time to spare on a path, and it must not be negative. The script also flags any warning that is not on its known list, and it fails if a report is missing. Check these by eye as well:
+`check_warnings.py` then prints WNS and WHS, the worst setup and hold slack. Slack is the time to spare on a path, and it must not be negative. The script also checks the skew of the FIFO pointers between the clocks (`bus_skew.rpt`), which WNS and WHS leave out. It flags any warning that is not on its known list, and it fails if a report is missing. Check these by eye as well:
 
 - WNS and WHS are at least 0 ns on every clock.
 - The CDC report has no Critical item.
-- Utilization is under 80 % (NF-3). The last build used 7.8 %.
+- Utilization is under 80 % (NF-3). [`rtl/README.md`](../rtl/README.md#timing) has the last build's figure.
 - The logs have no `latch`, no `Common 17-55` (a constraint matched nothing) and no `Vivado_Tcl 4-926` (a waiver failed).
 
 This table lists what the common failures mean.

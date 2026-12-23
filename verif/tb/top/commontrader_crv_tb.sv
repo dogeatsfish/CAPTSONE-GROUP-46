@@ -23,7 +23,7 @@
 //      caught no order, phase C packets with a bad FCS follow until one does
 //   D  after the drain. A burst that fills the order queue, one with the token bucket forced
 //      empty, then the kill switch is pressed and released, and a last burst must make no order
-//      and no frame, because the gateway keeps the kill latched
+//      and no frame, because the kill lasts until the reset key
 //   R  restarts in the middle of traffic, by the reset key (alone or with the kill key held)
 //      and by the RX clock stopping. No coverage is sampled here
 //
@@ -2153,8 +2153,8 @@ module commontrader_crv_tb
     drain();
     release dut.u_risk.token_bucket;
 
-    // Press the kill switch and release it, each past the debounce. Only the gateway's latch
-    // keeps the kill alive now. Count from here, after any frame in flight has finished.
+    // Press the kill switch and release it, each past the debounce. Only the reset key may undo
+    // the kill. Count from here, after any frame in flight has finished.
     hw_kill_switch_n = 1'b0;
     #(KILL_WAIT_NS);
     hw_kill_switch_n = 1'b1;
@@ -2170,9 +2170,8 @@ module commontrader_crv_tb
   endtask
 
   // Phase R. The state the chip should be in after the restarts so far.
-  bit          hold    = 1'b0;  // a link drop while in use keeps trading off (trading_hold)
-  bit          latched = 1'b1;  // the gateway has the kill latched, here since phase D
-  bit          used    = 1'b1;  // the chip was in use since its last reset (core_used)
+  bit          hold = 1'b1;  // trading is off (trading_hold), here since phase D
+  bit          used = 1'b1;  // the chip was in use since its last reset (core_used)
   int unsigned n_restart [restart_e];  // restarts per kind
 
   restart_kind restart_gen;
@@ -2264,7 +2263,7 @@ module commontrader_crv_tb
     int unsigned orders_before;
     int unsigned accepted_before;
     bit          trading_off;
-    trading_off     = hold || latched;
+    trading_off     = hold;
     frames_before   = u_txmon.n_frames;
     orders_before   = n_engine_orders;
     accepted_before = orders.accepted_count;
@@ -2382,19 +2381,16 @@ module commontrader_crv_tb
 
     case (kind)
       RESTART_KEY: begin
-        hold    = 1'b0;
-        latched = 1'b0;
-        used    = 1'b0;
+        hold = 1'b0;
+        used = 1'b0;
       end
       RESTART_KEY_KILL: begin
-        hold    = 1'b0;
-        latched = 1'b1;
-        used    = 1'b1;
+        hold = 1'b1;
+        used = 1'b0;
       end
       default: begin  // a link drop
-        hold    = hold || used;
-        latched = 1'b0;
-        used    = 1'b0;
+        hold = hold || used;
+        used = 1'b0;
       end
     endcase
 
@@ -2405,8 +2401,7 @@ module commontrader_crv_tb
     check_int({"R3 ", label, " reduce_miss_count"},   int'(dut.u_order_book.reduce_miss_count), 0);
     check_int({"R3 ", label, " corrupt_drop_count"},  int'(dut.u_risk.corrupt_drop_count),     0);
     check_int({"R3 ", label, " tx_fifo_overflow"},    int'(tx_fifo_overflow),                  0);
-    check_int({"R4 ", label, " LED2 lit"},            int'(!led_kill_n),
-              int'(hold || !hw_kill_switch_n));
+    check_int({"R4 ", label, " LED2 lit"},            int'(!led_kill_n), int'(hold));
     orders.restart();
     portfolio_msg = orders.portfolio_error(dut.portfolio);
     check({"R5 ", label, " portfolio as at the start"}, portfolio_msg == "", portfolio_msg);
