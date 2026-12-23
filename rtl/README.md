@@ -197,16 +197,16 @@ The two sides also differ on purpose. The SW order book is a matching engine, an
 
 ## Timing
 
-Slack is the time to spare on a path. Positive slack means the path meets timing. The last build (H9, 2026-12-23, commit `5fc19cf`, the bitstream in `vivado/bitstream/`) met all constraints at 225 MHz. Its reports are in `vivado/build/impl_reports/`, which is gitignored.
+Slack is the time to spare on a path. Positive slack means the path meets timing. The last build (H10, 2026-12-23, RTL of commit `0c40219`, the bitstream in `vivado/bitstream/`) met all constraints at 225 MHz. Its reports are in `vivado/build/impl_reports/`, which is gitignored.
 
 | Clock            | Worst setup slack | Worst hold slack |
 | ---------------- | ----------------- | ---------------- |
-| core 225 MHz     | +0.119 ns         | +0.050 ns        |
-| RGMII RX 125 MHz | +0.469 ns         | +0.127 ns        |
-| board 200 MHz    | +0.972 ns         | +0.121 ns        |
+| core 225 MHz     | +0.095 ns         | +0.055 ns        |
+| RGMII RX 125 MHz | +0.469 ns         | +0.121 ns        |
+| board 200 MHz    | +0.997 ns         | +0.121 ns        |
 | RGMII TX pins    | +0.181 ns         | +0.221 ns        |
 
-The design uses 10,568 LUTs (7.9 %), 18,409 flip-flops (6.8 %), 3.5 block RAM tiles (1 %) and 8 DSPs (1 %).
+The design uses 10,922 LUTs (8.1 %), 18,465 flip-flops (6.9 %), 3.5 block RAM tiles (1 %) and 8 DSPs (1 %).
 
 The CDC report has no Critical item. 79 CDC-1, 15 CDC-7 and 225 CDC-15 endpoints are waived, each with its reason in the constraint file. `vivado/scripts/check_warnings.py` checks the warnings of a build ([`vivado/README.md`](../vivado/README.md), section 2).
 
@@ -218,14 +218,14 @@ The spec says 250 MHz. Nineteen rounds of pipelining in July 2026 got the design
 
 The margin is thin and nobody is chasing it. Fix a path when a build fails. This table lists the tightest setup paths of this build, in order.
 
-| Slack     | Path                                                                                                     |
-| --------- | -------------------------------------------------------------------------------------------------------- |
-| +0.119 ns | order book state into a side copy (`state` to `side_copy`, 1 logic level, mostly routing)                |
-| +0.134 ns | alpha engine, ask price into the EMA difference sum (`s0_mid_ask` to `s1_ema_delta_raw`, 9 logic levels) |
-| +0.175 ns | order book reset into a side copy (`rst_q` to the reset pins of `side_copy`, no logic, all routing)      |
-| +0.181 ns | transmit data to the RGMII pins (`u_tx_mac` to `rgmii_txd`, the output buffer only)                      |
+| Slack     | Path                                                                                                |
+| --------- | --------------------------------------------------------------------------------------------------- |
+| +0.095 ns | order book reset into a side copy (`rst_q` to the reset pins of `side_copy`, no logic, all routing) |
+| +0.117 ns | portfolio multiplier, partial sum (`product_lo_hi_q` to `partial_sum_q`, 12 logic levels)           |
+| +0.133 ns | parser checksum adder (`u_rx_fifo` read pointer to `csum_acc`, 10 logic levels)                     |
+| +0.145 ns | order book reset into the update registers (`rst_q` to `update_asset_q`, no logic, all routing)     |
 
-The order changes from build to build, because placement moves a path by tenths of a nanosecond. The parser's checksum adder (`u_rx_fifo` to `csum_acc`) can also end up near the top. If it fails, register what goes into the add so the add starts from flops. The sum is then ready one cycle later, and the frame verdict already waits longer than that. The router fixes hold on every build, so do not add logic for it.
+The order changes from build to build, because placement moves a path by tenths of a nanosecond. If the parser's checksum adder fails, register what goes into the add so the add starts from flops. The sum is then ready one cycle later, and the frame verdict already waits longer than that. The router fixes hold on every build, so do not add logic for it.
 
 ### Other timing notes
 

@@ -46,13 +46,13 @@ GitHub runs the Verilator suite on every pull request that touches `rtl/` or `ve
 
 Day to day, run only the Verilator suite. Once before a push, run these five.
 
-| Step | Command                                                                    | Time                                   |
-| ---- | -------------------------------------------------------------------------- | -------------------------------------- |
-| 1    | `python verif/run_tb.py --lint`                                            | about 1 min                            |
-| 2    | `python verif/run_tb.py -j 4` (xsim, with the real Xilinx primitives)      | not measured, 6 min of it without them |
-| 3    | `python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle` | 1 min, 3 to 4 cold                     |
-| 4    | `python verif/run_tb.py --sim verilator --random-seeds 20`                 | about 5 min, estimate                  |
-| 5    | `python verif/mutate.py`                                                   | about 6 min cached, 30 cold, estimate  |
+| Step | Command                                                                    | Time                                  |
+| ---- | -------------------------------------------------------------------------- | ------------------------------------- |
+| 1    | `python verif/run_tb.py --lint`                                            | about 1 min                           |
+| 2    | `python verif/run_tb.py -j 4` (xsim, with the real Xilinx primitives)      | about 14 min with `-j 4`              |
+| 3    | `python verif/run_tb.py --sim verilator --coverage-kinds line,expr,toggle` | 1 min, 3 to 4 cold                    |
+| 4    | `python verif/run_tb.py --sim verilator --random-seeds 20`                 | about 5 min, estimate                 |
+| 5    | `python verif/mutate.py`                                                   | about 6 min cached, 30 cold, estimate |
 
 If the push changes `rtl/` or `vivado/constraints/`, also run these two ([`vivado/README.md`](../vivado/README.md), sections 2 and 4). Simulation cannot see a timing miss.
 
@@ -68,7 +68,7 @@ If it changes the chip's decision path, also run `python verif/tools/board_mirro
 |            | xsim (Vivado 2025.2)                                                                                 | Verilator (5.054 or newer)              |
 | ---------- | ---------------------------------------------------------------------------------------------------- | --------------------------------------- |
 | Use it for | the reference run before a push, waveforms, `--synth`                                                | everyday work                           |
-| Full run   | about 6 min with `-j 4 --no-synth`, most of it `board_mirror`. Not measured with the real primitives | about 3 min once built                  |
+| Full run   | about 6 min with `-j 4 --no-synth`, most of it `board_mirror`. About 14 min with the real primitives | about 3 min once built                  |
 | Rebuilds   | everything, every run                                                                                | only what changed                       |
 | Runs       | on Windows directly                                                                                  | in WSL. The script re-runs itself there |
 
@@ -111,24 +111,24 @@ verif/
 
 This table lists the 17 benches with their xsim times on a 4-core laptop.
 
-| Bench              | What it checks                                                                                                                                                            | Time         |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
-| `clk_rst_gen`      | reset debounce and sequencing, PHY reset, MMCM lock loss, link-flap watchdog, kill key (real ms timers)                                                                   | not measured |
-| `cdc_fifo`         | Gray-pointer FIFO, full and empty corners                                                                                                                                 | 15 s         |
-| `rx_mac`, `tx_mac` | RGMII in and out, preamble, header, FCS, every single-bit CRC error, EtherType filter, runts, underrun, transmit clock and error pins, resets in mid-frame                | 17 s, 13 s   |
-| `parser`           | ITCH decode, order table, UDP checksum, packet filter, latency, resets at any point of a packet                                                                           | 16 s         |
-| `order_book`       | directed book updates, top-of-book strobes, depth corners, every bit of price and quantity, resets in mid-update                                                          | 17 s         |
-| `order_book_crv`   | random book traffic against an independent reference book, resets in mid-update                                                                                           | 18 s         |
-| `alpha_engine`     | strategy decisions                                                                                                                                                        | 17 s         |
-| `alpha_engine_crv` | both strategies on random quotes, positions and cash against an independent model, resets in mid-run                                                                      | not measured |
-| `portfolio_state`  | cash, positions, cost basis, profit                                                                                                                                       | 13 s         |
-| `risk_gateway`     | all five checks, order queue, frame verdicts, blacklist, token refunds                                                                                                    | 29 s         |
-| `risk_gateway_crv` | random orders, frame verdicts, back-pressure and kill presses against a cycle-exact model                                                                                 | not measured |
-| `tx_gen`           | OUCH bytes, IPv4/UDP wrapping, orders waiting behind each other, high order numbers                                                                                       | 14 s         |
-| `integration`      | whole chip with hand-built packets: bad and good frames, counters and LEDs, latency (T11 prints the `[LAT]` table)                                                        | 22 s         |
-| `replay`           | whole chip, 400 events of the SW's market data against a Python model                                                                                                     | 23 s         |
-| `integration_crv`  | whole chip, random traffic and error frames, every order followed to the pins, cash and positions, coverage of the chip's decisions, resets and link drops in mid-traffic | 38 s         |
-| `board_mirror`     | whole chip as built, fed exactly what the SW sends, decoded with the SW's own code against a golden file                                                                  | 6 min        |
+| Bench              | What it checks                                                                                                                                                            | Time        |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `clk_rst_gen`      | reset debounce and sequencing, PHY reset, MMCM lock loss, link-flap watchdog, kill key (real ms timers)                                                                   | 4 min       |
+| `cdc_fifo`         | Gray-pointer FIFO, full and empty corners                                                                                                                                 | 15 s        |
+| `rx_mac`, `tx_mac` | RGMII in and out, preamble, header, FCS, every single-bit CRC error, EtherType filter, runts, underrun, transmit clock and error pins, resets in mid-frame                | 17 s, 13 s  |
+| `parser`           | ITCH decode, order table, UDP checksum, packet filter, latency, resets at any point of a packet                                                                           | 16 s        |
+| `order_book`       | directed book updates, top-of-book strobes, depth corners, every bit of price and quantity, resets in mid-update                                                          | 17 s        |
+| `order_book_crv`   | random book traffic against an independent reference book, resets in mid-update                                                                                           | 18 s        |
+| `alpha_engine`     | strategy decisions                                                                                                                                                        | 17 s        |
+| `alpha_engine_crv` | both strategies on random quotes, positions and cash against an independent model, resets in mid-run                                                                      | 70 s        |
+| `portfolio_state`  | cash, positions, cost basis, profit                                                                                                                                       | 13 s        |
+| `risk_gateway`     | all five checks, order queue, frame verdicts, blacklist, token refunds                                                                                                    | 29 s        |
+| `risk_gateway_crv` | random orders, frame verdicts, back-pressure and kill presses against a cycle-exact model                                                                                 | 76 s        |
+| `tx_gen`           | OUCH bytes, IPv4/UDP wrapping, orders waiting behind each other, high order numbers                                                                                       | 14 s        |
+| `integration`      | whole chip with hand-built packets: bad and good frames, counters and LEDs, latency (T11 prints the `[LAT]` table)                                                        | 22 s        |
+| `replay`           | whole chip, 400 events of the SW's market data against a Python model                                                                                                     | 23 s        |
+| `integration_crv`  | whole chip, random traffic and error frames, every order followed to the pins, cash and positions, coverage of the chip's decisions, resets and link drops in mid-traffic | 38 s        |
+| `board_mirror`     | whole chip as built, fed exactly what the SW sends, decoded with the SW's own code against a golden file                                                                  | 6 to 13 min |
 
 The chip-level benches except `board_mirror` set `SIM_FAST_TIMERS`, which shrinks the millisecond reset timers to microseconds.
 
@@ -216,7 +216,7 @@ This table lists the results a mutant can get.
 | `EQUIVALENT`                | survived, with a reason in the list why it can't change behaviour |
 | `BROKEN`, `STALE`           | didn't build in time, or its `find` text no longer matches        |
 
-The score is caught / (mutants − broken − equivalent). In the last full run (nightly jobs of 2026-12-23, commit `5fc19cf`) 242 of 245 mutants were caught and 3 are equivalent, so the score was 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it. The list is written by hand, so 100 % means that the benches catch every mutant someone thought of. It can't show a check that nobody thought of.
+The score is caught / (mutants − broken − equivalent). In the last full run (nightly jobs of 2026-12-23, commit `0c40219`) 243 of 246 mutants were caught and 3 are equivalent, so the score was 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it. The list is written by hand, so 100 % means that the benches catch every mutant someone thought of. It can't show a check that nobody thought of.
 
 ## Assertions (SVA)
 
