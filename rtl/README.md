@@ -132,7 +132,7 @@ Everything is timed from the 200 MHz board clock (`clk_rst_gen.sv`). If the RX c
 
 Trading does not. If the chip had accepted a packet or the kill was on before the drop, no order leaves until you press RESET, and LED2 stays lit. The restart clears the kill, the position, the order numbers and the order book, but the market still holds the orders from before the drop. Trading on without them would be wrong. A drop before the first packet changes nothing, because the RX clock may stop while the link comes up. The PHY's datasheet does not say what that clock does without a link.
 
-Every restart also clears the chip's memory of the market, the cash and the positions. The order book clears while the core is in reset. The parser then clears its order table, one entry per cycle, which takes about 5 us. The MACs stay in reset until it is done, so no packet can arrive in between.
+Every restart also clears the chip's memory of the market, the cash and the positions. The order book clears while the core is in reset. The parser then clears its order table, one entry per cycle, which takes about 5 us. The chip also reads the kill key once, which takes the 5 ms of its debounce. The MACs stay in reset until both are done, so no packet can arrive before the memory is clear. A kill key held through a reset stops even the first order.
 
 ![Reset sequence from the RESET key to released clock domains, with the restart loop](diagrams/reset_sequence.svg)
 

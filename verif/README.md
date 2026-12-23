@@ -110,28 +110,28 @@ verif/
 
 This table lists the 17 benches with their xsim times on a 4-core laptop.
 
-| Bench              | What it checks                                                                                                     | Time         |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------ | ------------ |
-| `clk_rst_gen`      | reset debounce and sequencing, PHY reset, MMCM lock loss, link-flap watchdog (real ms timers)                      | 48 s         |
-| `cdc_fifo`         | Gray-pointer FIFO, full and empty corners                                                                          | 15 s         |
-| `rx_mac`, `tx_mac` | RGMII in and out, preamble, header, FCS, CRC errors, EtherType filter, runts, underrun                             | 17 s, 13 s   |
-| `parser`           | ITCH decode, order table, UDP checksum, packet filter, latency                                                     | 16 s         |
-| `order_book`       | directed book updates, top-of-book strobes, depth corners                                                          | 17 s         |
-| `order_book_crv`   | random book traffic against an independent reference book                                                          | 18 s         |
-| `alpha_engine`     | strategy decisions                                                                                                 | 17 s         |
-| `alpha_engine_crv` | both strategies on random quotes, positions and cash against an independent model, resets in mid-run               | not measured |
-| `portfolio_state`  | cash, positions, cost basis, profit                                                                                | 13 s         |
-| `risk_gateway`     | all five checks, order queue, frame verdicts, blacklist, token refunds                                             | 29 s         |
-| `risk_gateway_crv` | random orders, frame verdicts, back-pressure and kill presses against a cycle-exact model                          | not measured |
-| `tx_gen`           | OUCH bytes, IPv4/UDP wrapping                                                                                      | 14 s         |
-| `integration`      | whole chip with hand-built packets: bad and good frames, counters and LEDs, latency (T11 prints the `[LAT]` table) | 22 s         |
-| `replay`           | whole chip, 400 events of the SW's market data against a Python model                                              | 23 s         |
-| `integration_crv`  | whole chip, random traffic and error frames, every output frame decoded, coverage of the chip's decisions          | 38 s         |
-| `board_mirror`     | whole chip as built, fed exactly what the SW sends, decoded with the SW's own code against a golden file           | 6 min        |
+| Bench              | What it checks                                                                                                                                                            | Time         |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| `clk_rst_gen`      | reset debounce and sequencing, PHY reset, MMCM lock loss, link-flap watchdog (real ms timers)                                                                             | 48 s         |
+| `cdc_fifo`         | Gray-pointer FIFO, full and empty corners                                                                                                                                 | 15 s         |
+| `rx_mac`, `tx_mac` | RGMII in and out, preamble, header, FCS, every single-bit CRC error, EtherType filter, runts, underrun, transmit clock and error pins, resets in mid-frame                | 17 s, 13 s   |
+| `parser`           | ITCH decode, order table, UDP checksum, packet filter, latency, resets at any point of a packet                                                                           | 16 s         |
+| `order_book`       | directed book updates, top-of-book strobes, depth corners, every bit of price and quantity, resets in mid-update                                                          | 17 s         |
+| `order_book_crv`   | random book traffic against an independent reference book, resets in mid-update                                                                                           | 18 s         |
+| `alpha_engine`     | strategy decisions                                                                                                                                                        | 17 s         |
+| `alpha_engine_crv` | both strategies on random quotes, positions and cash against an independent model, resets in mid-run                                                                      | not measured |
+| `portfolio_state`  | cash, positions, cost basis, profit                                                                                                                                       | 13 s         |
+| `risk_gateway`     | all five checks, order queue, frame verdicts, blacklist, token refunds                                                                                                    | 29 s         |
+| `risk_gateway_crv` | random orders, frame verdicts, back-pressure and kill presses against a cycle-exact model                                                                                 | not measured |
+| `tx_gen`           | OUCH bytes, IPv4/UDP wrapping, orders waiting behind each other, high order numbers                                                                                       | 14 s         |
+| `integration`      | whole chip with hand-built packets: bad and good frames, counters and LEDs, latency (T11 prints the `[LAT]` table)                                                        | 22 s         |
+| `replay`           | whole chip, 400 events of the SW's market data against a Python model                                                                                                     | 23 s         |
+| `integration_crv`  | whole chip, random traffic and error frames, every order followed to the pins, cash and positions, coverage of the chip's decisions, resets and link drops in mid-traffic | 38 s         |
+| `board_mirror`     | whole chip as built, fed exactly what the SW sends, decoded with the SW's own code against a golden file                                                                  | 6 min        |
 
 The chip-level benches except `board_mirror` set `SIM_FAST_TIMERS`, which shrinks the millisecond reset timers to microseconds.
 
-`replay`, `integration_crv` and `board_mirror` check every order's 2-byte latency trailer against the frame that caused it (`lat_tracker` in `tb/common/ct_tb_pkg.sv`). An order 12 or more cycles late fails.
+`replay`, `integration_crv` and `board_mirror` check every order's 2-byte latency trailer against the frame that caused it (`lat_tracker` in `tb/common/ct_tb_pkg.sv`). An order 12 or more cycles late fails. They also compare each order the gateway releases with the frame at the pins, field by field, and fail if an order has no frame or if the chip's cash or positions differ from what the orders add up to (`order_scoreboard`, same file).
 
 ### Real Xilinx primitives
 
@@ -145,9 +145,13 @@ python verif/run_tb.py --synth integration board_mirror
 
 Four benches are constrained-random (CRV): `order_book_crv`, `alpha_engine_crv`, `risk_gateway_crv` and `integration_crv`. They draw random stimulus within rules and check the chip against a reference model. All four use `randomize()` and covergroups, and they fail if a required bin is empty. They build the rare bins on purpose at the end, so coverage does not depend on the seed. Each reference model is written separately from the RTL, so an RTL bug can't be copied into it.
 
+The seed also sets the run's knobs, such as how many frames are bad, how often orders come back to back and which prices the book sees. So two seeds differ in the kind of traffic, not only in the order of it. Each bench prints its knobs next to the seed.
+
 `alpha_engine_crv` runs both strategies on the same random quotes, positions and cash, and checks every order cycle for cycle against its model. It also sends empty and crossed book sides, values too wide for 16 bits, and resets in the middle of a run. `risk_gateway_crv` steps a model of the gateway every cycle, so each order must leave in the predicted cycle. Between orders it holds the last order on the bus, as the alpha engine does, and it presses the kill switch during resets.
 
 In `integration_crv`, three more covergroups record what the chip decided. They cover the strategy's buy, sell or no trade with the inventory it had, every gateway result, and each fill that takes a position through zero. Random traffic misses some of these bins. Phase S walks one asset's position through every sign change and sends orders over the value cap. Phase D fills the order queue, forces the token bucket empty, then presses and releases the kill switch. Max quantity and blacklist rejects can't happen in the built chip, so `risk_gateway` and `risk_gateway_crv` cover them, and check C7 makes sure they never occur here.
+
+Phase R restarts the chip in the middle of traffic, with the reset key, a link drop, or the reset key while the kill key is held. After each restart it checks that the chip is empty and whether trading is on or off as it should be.
 
 A seed is the number that fixes a random run. Random benches print their seed first. Use it to rerun one case, sweep a range of seeds, or try new ones.
 
@@ -163,13 +167,13 @@ A seed gives a different stream on each simulator. Reproduce a failure on the si
 
 This table lists the plusargs each bench reads, with the defaults.
 
-| Bench                    | Plusargs (default)                                                                                                                                                    |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `alpha_engine_crv`       | `+SEED`, `+NUPD` (3000 top-of-book updates)                                                                                                                           |
-| `risk_gateway_crv`       | `+SEED`, `+NORD` (3000 orders)                                                                                                                                        |
-| `order_book_crv`         | `+SEED`, `+NTXN` (2000 transactions)                                                                                                                                  |
-| `integration_crv`        | `+SEED`, `+NPKT_A` (80), `+NPKT_B` (20), `+NPKT_C` (30) packets per phase, `+ERR_PCT` (20) % error frames, `+REPLACE_PCT` (10), `+STALE_REFS` (1), `+SHARED_PCT` (20) |
-| `replay`, `board_mirror` | stimulus and golden file paths (set by the script)                                                                                                                    |
+| Bench                    | Plusargs (default)                                                                                                                                                                                                                     |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `alpha_engine_crv`       | `+SEED`, `+NUPD` (3000 top-of-book updates)                                                                                                                                                                                            |
+| `risk_gateway_crv`       | `+SEED`, `+NORD` (3000 orders)                                                                                                                                                                                                         |
+| `order_book_crv`         | `+SEED`, `+NTXN` (2000 transactions)                                                                                                                                                                                                   |
+| `integration_crv`        | `+SEED`, `+NPKT_A` (80), `+NPKT_B` (20), `+NPKT_C` (30) packets per phase, `+NRST` (8) restarts, `+STALE_REFS` (1), and three that the seed draws if you don't set them, `+ERR_PCT` (% error frames), `+REPLACE_PCT` and `+SHARED_PCT` |
+| `replay`, `board_mirror` | stimulus and golden file paths (set by the script)                                                                                                                                                                                     |
 
 ## Coverage
 
@@ -211,7 +215,7 @@ This table lists the results a mutant can get.
 | `EQUIVALENT`                | survived, with a reason in the list why it can't change behaviour |
 | `BROKEN`, `STALE`           | didn't build in time, or its `find` text no longer matches        |
 
-The score is caught / (mutants − broken − equivalent). In the last full run (nightly of 2026-12-22, commit `a96f6ad`) 205 of 208 mutants were caught and 3 are equivalent, so the score was 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it.
+The score is caught / (mutants − broken − equivalent). In the last full run (nightly of 2026-12-22, commit `a96f6ad`) 205 of 208 mutants were caught and 3 are equivalent, so the score was 100 %. Builds are cached, so a rerun only rebuilds what changed. Every new check comes with a mutant that proves it. The list is written by hand, so 100 % means that the benches catch every mutant someone thought of. It can't show a check that nobody thought of.
 
 ## Assertions (SVA)
 
@@ -219,14 +223,14 @@ SVA is SystemVerilog Assertions, small checkers that watch signals in every benc
 
 | Checker                  | Checks                                                                                                                                                         |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cdc_fifo`               | no write when full, no read when empty, Gray pointers move one bit                                                                                             |
+| `cdc_fifo`               | no write when full, no read when empty, Gray pointers move one bit and pass both synchroniser stages                                                           |
 | `rx_mac_core`            | bad-frame bit only on the last beat, valid only while streaming                                                                                                |
 | `cut_through_parser`     | spacing between messages, output holds until taken, frame verdicts well-formed, checksum flags match their byte compares, no byte while the order table clears |
 | `order_book_array`       | output holds until taken, `book_busy` 8 cycles or fewer, `tob_updated` only after a store                                                                      |
 | `alpha_engine_core`      | an order exactly 4 cycles after its trigger, never without one                                                                                                 |
 | `pre_trade_risk_gateway` | output holds, queue of 8 or fewer, nothing out once killed, bucket within its limit                                                                            |
 | `outbound_tx_generator`  | one 77-byte frame per trade                                                                                                                                    |
-| `clk_rst_gen`            | RX reset releases after core reset and the order table clear, each on its own clock                                                                            |
+| `clk_rst_gen`            | RX reset releases only once the core is out of reset and ready, each on its own clock                                                                          |
 
 ## Stimulus generators
 
@@ -296,6 +300,7 @@ Each of these cost time once. Run a new bench on both simulators.
 - `default disable iff` is unsupported.
 - `$past` works only inside a property, with a literal count. Elsewhere keep a registered copy.
 - A function call passed directly as a task argument inside a loop never leaves the loop. Assign it to a variable first.
+- A coverpoint with only an `ignore_bins` gets no automatic bins, so its coverage and its crosses stay near 0. List every bin instead.
 - `wait (int'(dut.enum_signal) == N)` never wakes. Mirror the enum into an `int` with an `always` block and wait on that.
 - `release` of a net driven by a submodule takes effect only when the driver next changes. Force the idle value before `release`.
 - Two processes that act on the same clock edge can run in a different order than on Verilator. Don't set a value on the edge where another process samples it.
@@ -315,31 +320,31 @@ run_all_bench                                        ;# every bench, pass/fail t
 
 This table lists what proves each requirement of the design report. FS numbers are functional requirements and NF numbers are non-functional. "SW" rows are outside `verif/`, and their status comes from [`TODO.md`](../TODO.md).
 
-| ID    | Requirement                            | Proved by                                                                                                                                                                       |
-| ----- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| FS-1  | cut-through decoding, no frame buffer  | `integration` T11: the book update follows the last message byte, before the FCS. The parser has no frame buffer                                                                |
-| FS-2  | fields to the book within 1 cycle      | `parser` P-i to P-l (per message type). Restated as 2 cycles for an Add (`rtl/README.md`)                                                                                       |
-| FS-3  | 1 Gb/s line rate, no buffering delay   | `rx_mac` T9 and `integration_crv` phase B, frames at the minimum gap. The RX path has no back-pressure                                                                          |
-| FS-4  | data integrity error on the last cycle | `rx_mac` T2, T5, T6. `integration` T9 to T9d. `integration_crv` B1 to B4                                                                                                        |
-| FS-5  | timestamps of 5 ns or better           | core clock tick 4.44 ns. `integration` T5, `lat_tracker`                                                                                                                        |
-| FS-6  | 5 assets, zero-wait access             | `order_book` T8 and T9, `order_book_crv`                                                                                                                                        |
-| FS-7  | two strategies, 4 cycles               | `alpha_engine` A and B (EMA and pairs), A6 to A8, `alpha_engine_crv`. SVA `alpha_engine_core`                                                                                   |
-| FS-8  | sandbox interface                      | the `alpha_engine_core` port list is fixed. Checking a user's engine against it is not built (TODO "Compile API is synthesis-only")                                             |
-| FS-9  | reconfigure the sandbox live           | not built (TODO "Compile API is synthesis-only")                                                                                                                                |
-| FS-10 | host control, execution freeze         | kill switch: `integration` T10 and T15 (after a link drop), `risk_gateway` T7, `integration_crv` D1 and D2. Host control not built (TODO "PCIe register file and OUCH ingress") |
-| FS-11 | risk limits and bad-data suppression   | `risk_gateway` T1 to T11, `risk_gateway_crv`, `integration` T9, `integration_crv` S10 and B1 to B4                                                                              |
-| FS-12 | latency in every order                 | `integration` T5 and T11, `lat_tracker` in `replay`, `integration_crv`, `board_mirror`                                                                                          |
-| FS-13 | order in a standard protocol           | `tx_gen`, `integration` T3 and T4, `board_mirror` (the SW's decoder)                                                                                                            |
-| FS-14 | market event simulator                 | SW                                                                                                                                                                              |
-| FS-15 | database logging                       | SW, partly built (TODO "Database tables not populated")                                                                                                                         |
-| FS-16 | HDL code submission                    | SW, synthesis only (TODO "Compile API is synthesis-only")                                                                                                                       |
-| FS-17 | C/C++ through HLS                      | not built                                                                                                                                                                       |
-| FS-18 | live order book and PnL in the UI      | SW, ladder and blotter not built (TODO "UI: depth ladder and order blotter")                                                                                                    |
-| FS-19 | latency histogram in the UI            | not built (TODO "Latency trailer is ignored")                                                                                                                                   |
-| FS-20 | browser code editor                    | SW                                                                                                                                                                              |
-| FS-21 | HLS in the editor                      | not built                                                                                                                                                                       |
-| FS-22 | OUCH ingress over PCIe                 | not built (TODO "PCIe register file and OUCH ingress")                                                                                                                          |
-| FS-23 | portfolio state for the engine         | `portfolio_state` T1 to T12, `alpha_engine` D1, `integration_crv` S0 to S9                                                                                                      |
-| NF-2  | free Vivado edition                    | every build. No paid IP                                                                                                                                                         |
-| NF-3  | under 80 % of the device               | utilization report, last build 7.8 % (`vivado/README.md`)                                                                                                                       |
-| NF-4  | timing closed                          | `vivado/scripts/check_warnings.py` (WNS and WHS)                                                                                                                                |
+| ID    | Requirement                            | Proved by                                                                                                                                                                                                   |
+| ----- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| FS-1  | cut-through decoding, no frame buffer  | `integration` T11: the book update follows the last message byte, before the FCS. The parser has no frame buffer                                                                                            |
+| FS-2  | fields to the book within 1 cycle      | `parser` P-i to P-l (per message type). Restated as 2 cycles for an Add (`rtl/README.md`)                                                                                                                   |
+| FS-3  | 1 Gb/s line rate, no buffering delay   | `rx_mac` T9 and `integration_crv` phase B, frames at the minimum gap. The RX path has no back-pressure                                                                                                      |
+| FS-4  | data integrity error on the last cycle | `rx_mac` T2, T5, T6. `integration` T9 to T9d. `integration_crv` B1 to B4                                                                                                                                    |
+| FS-5  | timestamps of 5 ns or better           | core clock tick 4.44 ns. `integration` T5, `lat_tracker`                                                                                                                                                    |
+| FS-6  | 5 assets, zero-wait access             | `order_book` T8 and T9, `order_book_crv`                                                                                                                                                                    |
+| FS-7  | two strategies, 4 cycles               | `alpha_engine` A and B (EMA and pairs), A6 to A8, `alpha_engine_crv`. SVA `alpha_engine_core`                                                                                                               |
+| FS-8  | sandbox interface                      | the `alpha_engine_core` port list is fixed. Checking a user's engine against it is not built (TODO "Compile API is synthesis-only")                                                                         |
+| FS-9  | reconfigure the sandbox live           | not built (TODO "Compile API is synthesis-only")                                                                                                                                                            |
+| FS-10 | host control, execution freeze         | kill switch: `integration` T10, T15 (after a link drop) and T16 (held through a reset), `risk_gateway` T7, `integration_crv` D1 and D2. Host control not built (TODO "PCIe register file and OUCH ingress") |
+| FS-11 | risk limits and bad-data suppression   | `risk_gateway` T1 to T11, `risk_gateway_crv`, `integration` T9, `integration_crv` S10 and B1 to B4                                                                                                          |
+| FS-12 | latency in every order                 | `integration` T5 and T11, `lat_tracker` in `replay`, `integration_crv`, `board_mirror`                                                                                                                      |
+| FS-13 | order in a standard protocol           | `tx_gen`, `integration` T3 and T4, `board_mirror` (the SW's decoder)                                                                                                                                        |
+| FS-14 | market event simulator                 | SW                                                                                                                                                                                                          |
+| FS-15 | database logging                       | SW, partly built (TODO "Database tables not populated")                                                                                                                                                     |
+| FS-16 | HDL code submission                    | SW, synthesis only (TODO "Compile API is synthesis-only")                                                                                                                                                   |
+| FS-17 | C/C++ through HLS                      | not built                                                                                                                                                                                                   |
+| FS-18 | live order book and PnL in the UI      | SW, ladder and blotter not built (TODO "UI: depth ladder and order blotter")                                                                                                                                |
+| FS-19 | latency histogram in the UI            | not built (TODO "Latency trailer is ignored")                                                                                                                                                               |
+| FS-20 | browser code editor                    | SW                                                                                                                                                                                                          |
+| FS-21 | HLS in the editor                      | not built                                                                                                                                                                                                   |
+| FS-22 | OUCH ingress over PCIe                 | not built (TODO "PCIe register file and OUCH ingress")                                                                                                                                                      |
+| FS-23 | portfolio state for the engine         | `portfolio_state` T1 to T12, `alpha_engine` D1, `integration_crv` S0 to S9                                                                                                                                  |
+| NF-2  | free Vivado edition                    | every build. No paid IP                                                                                                                                                                                     |
+| NF-3  | under 80 % of the device               | utilization report, last build 7.8 % (`vivado/README.md`)                                                                                                                                                   |
+| NF-4  | timing closed                          | `vivado/scripts/check_warnings.py` (WNS and WHS)                                                                                                                                                            |

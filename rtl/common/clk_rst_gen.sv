@@ -14,7 +14,7 @@
 // Sequence. sys_rst_n is debounced, the PHY is held in reset, and the MMCM waits for a
 // steady rgmii_rx_clk. On lock core_rst_n is released, then phy_rst_n (which also resets the
 // TX MAC) once core_ready is high. The RX MAC cannot be back-pressured, so no frame may reach
-// the RX CDC FIFO while the core is in reset or still clearing its memories.
+// the RX CDC FIFO while the core is in reset, clears its memories or has not read the kill key.
 //
 // Watchdog. A stopped rgmii_rx_clk or lost mmcm_locked asserts both resets and restarts at
 // the MMCM reset. Gigabit is required, as 100 and 10 Mb/s clocks never lock. The core

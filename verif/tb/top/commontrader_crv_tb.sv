@@ -4,10 +4,12 @@
 // Constrained-random test of the whole chip, from the RGMII RX pins to the RGMII TX pins.
 // It randomises the traffic and checks rules that hold whatever the strategy decides.
 // There is no whole-chip golden model. Only the parser's order table and the order books
-// (ct_tb_pkg ref_book) are modelled and the rest is checked as invariants.
+// (ct_tb_pkg ref_book) are modelled and the rest is checked as invariants. order_scoreboard
+// follows each order from the TX Generator to its frame and to the portfolio.
 // Dist variables sit alone in the *_kind classes, since on xsim 2025.2 a dist variable in
-// another constraint loses its weights. +SEED makes a run reproducible.
-// Other plusargs are +SHARED_PCT, +STALE_REFS, +REPLACE_PCT and +ERR_PCT.
+// another constraint loses its weights. +SEED makes a run reproducible, and each seed also
+// draws the traffic weights (seed_knobs). +SHARED_PCT, +REPLACE_PCT and +ERR_PCT override
+// three of them. +STALE_REFS and +NRST (restarts of phase R) are the other knobs.
 //
 // Phases
 //   S  directed start while every book is empty and every position flat. It walks one asset's
@@ -22,17 +24,22 @@
 //   D  after the drain. A burst that fills the order queue, one with the token bucket forced
 //      empty, then the kill switch is pressed and released, and a last burst must make no order
 //      and no frame, because the gateway keeps the kill latched
+//   R  restarts in the middle of traffic, by the reset key (alone or with the kill key held)
+//      and by the RX clock stopping. No coverage is sampled here
 //
 // Checks (each compare adds to the check count)
-//   P1 top of book, F1 to F7 egress frames, I1 to I4 per-cycle rules, C1 to C7 overflow and
-//   coverage, B1 to B4 bad frames, S0 to S11 the directed fills, D1 and D2 the kill switch.
+//   P1 top of book, F1 to F9 egress frames and portfolio, I1 to I4 per-cycle rules, C1 to C7
+//   overflow and coverage, B1 to B4 bad frames, S0 to S11 the directed fills, D1 and D2 the
+//   kill switch. R1 to R5 the chip after each restart (released, memories and counters clear,
+//   LED2, portfolio), R6 and R7 orders and monitors after the last restart. While trading is
+//   off no order frame may leave.
 //   The check messages say what each one tests.
 //
 // Coverage of the decision path (cg_dec, cg_gate, cg_pos) is sampled from the engine, the
 // gateway and the portfolio. Bins that random traffic cannot reach are built in phases S and D.
 //
-// The driver, I1 and the TX monitor run on the 125 MHz RX clock, the rest on core_clk.
-// Runs to the end of phase D plus a drain. Watchdog at 200 ms.
+// The driver and I1 run on the 125 MHz RX clock, the TX monitor on rgmii_tx_clk, the rest on
+// core_clk. Runs phases S to D, the end-of-run checks, then phase R. Watchdog at 200 ms.
 // See TODO.md, "Bigger order book and engine".
 //==============================================================================
 
@@ -52,6 +59,7 @@ module commontrader_crv_tb
   int unsigned REPLACE_PCT = 10;  // weight of Replace among the message types
   int unsigned STALE_REFS  = 1;   // 1 targets orders evicted from the book
   int unsigned SHARED_PCT  = 20;  // percent of Adds that join a live order's price
+  int unsigned N_RST       = 8;   // restarts of phase R
   int plusarg_found;  // return of $value$plusargs, which the bench does not need
 
   localparam int      REF_POOL    = 1024;   // references 1 to REF_POOL-1, the parser table's depth
@@ -84,6 +92,21 @@ module commontrader_crv_tb
   localparam int                 FILL_WAIT_CYCLES  = 4000;              // core cycles to wait for a fill
   localparam int                 KILL_WAIT_NS      = 10_000;            // longer than the kill debounce of SIM_FAST_TIMERS
 
+  localparam logic [3:0] LINK_STATUS_IDLE     = 4'hD;    // RXD between frames, link up at 1000 Mb/s
+  localparam int         MAC_ADDR_BITS        = 96;      // bits of the two MAC addresses of a frame
+  localparam int         DRAIN_QUIET_CYCLES   = 50;      // core cycles with no order to end a drain
+  localparam int         DRAIN_TIMEOUT_CYCLES = 20_000;  // core cycles a drain waits for that
+
+  // Phase R
+  localparam int RESET_KEY_NS    = 10_000;   // reset key held, longer than its debounce
+  localparam int RESET_WAIT_NS   = 100_000;  // longest wait for a reset to assert or release
+  localparam int KEY_PACKETS_MAX = 60;       // packets sent while waiting for the reset key to act
+  localparam int LINK_LOW_NS     = 20;       // RX clock stopped, then RX_CTL and RXD go low
+  localparam int RESTART_SETTLE  = 10;       // core cycles after the resets release
+  localparam int FIXED_RESTARTS  = 4;        // restarts that walk every kind
+  localparam int RESTART_REFS    = 300;      // references for the traffic before a restart
+  localparam int BOARD_PERIOD_NS = 5;        // period of sys_clk_p
+
   // The walk, one fill per step. A 1 in WALK_BUY buys and a 0 sells, WALK_QTY shares at a time.
   localparam bit WALK_BUY [WALK_STEPS] = '{1'b1, 1'b1, 1'b0, 1'b0, 1'b0, 1'b1, 1'b1, 1'b0, 1'b1, 1'b0};
   localparam int WALK_QTY [WALK_STEPS] = '{20, 20, 40, 20, 20, 40, 20, 100, 100, 20};
@@ -115,7 +138,19 @@ module commontrader_crv_tb
     E_PROTO       // IPv4 protocol 6, dropped by the parser filter
   } err_e;
   typedef enum int { IFG_MIN, IFG_SHORT, IFG_LONG } ifg_e;
-  typedef enum int { PH_S, PH_A, PH_B, PH_C, PH_D } phase_e;
+  typedef enum int { PH_S, PH_A, PH_B, PH_C, PH_D, PH_R } phase_e;
+
+  // How phase R restarts the chip
+  typedef enum int {
+    RESTART_KEY,        // reset key during traffic
+    RESTART_LINK,       // the RX clock stops during traffic
+    RESTART_LINK_IDLE,  // the RX clock stops before any packet since the last restart
+    RESTART_KEY_KILL    // reset key during traffic with the kill key held
+  } restart_e;
+
+  // The first restarts of every run, so each kind comes up
+  localparam restart_e FIRST_RESTARTS [FIXED_RESTARTS] =
+    '{RESTART_KEY, RESTART_LINK_IDLE, RESTART_LINK, RESTART_KEY_KILL};
 
   // Strategy decision of one engine evaluation. A buy wins if both flags are set, as in the engine.
   typedef enum int { D_BUY, D_SELL, D_NONE } dec_e;
@@ -143,12 +178,13 @@ module commontrader_crv_tb
   // Type, reduce size, side and asset of one message
   class msg_kind;
     int unsigned      w_replace = 0;  // weight of Replace, set before randomize()
+    int unsigned      w_add     = 0;  // weight of Add, set before randomize()
     rand itch_e       t;
     rand reduce_e     how;
     rand bit          side;
     rand int unsigned asset;
     rand bit          worst;          // on a full book, add below the last level
-    constraint c_t   { t dist { M_ADD := 55, M_DELETE := 15, M_EXEC := 15,
+    constraint c_t   { t dist { M_ADD := w_add, M_DELETE := 15, M_EXEC := 15,
                                 M_CANCEL := 10, M_REPLACE := w_replace }; }
     constraint c_how { how dist { R_PARTIAL := 60, R_EXACT := 30, R_OVER := 10 }; }
     constraint c_w   { worst dist { 1 := 10, 0 := 90 }; }
@@ -189,10 +225,12 @@ module commontrader_crv_tb
   // Whether a packet is an error frame, and its gap class
   class pkt_kind;
     int unsigned err_pct = 20;  // set before randomize()
+    int unsigned w_min   = 0;   // weight of the minimum gap, set before randomize()
+    int unsigned w_long  = 0;   // weight of a long gap, set before randomize()
     rand bit     is_err;
     rand ifg_e   ifg_kind;
     constraint c_err { is_err dist { 1 := err_pct, 0 := 100 - err_pct }; }
-    constraint c_ifg { ifg_kind dist { IFG_MIN := 40, IFG_SHORT := 30, IFG_LONG := 30 }; }
+    constraint c_ifg { ifg_kind dist { IFG_MIN := w_min, IFG_SHORT := 30, IFG_LONG := w_long }; }
   endclass
 
   // Which error, randomised only for error frames. randc walks every type
@@ -214,6 +252,67 @@ module commontrader_crv_tb
     constraint c_nmsg { nmsg inside {[nmsg_lo:nmsg_hi]}; }
   endclass
 
+  // Traffic weights of one seed. The ranges use dist, because the Verilator solver does not pick
+  // evenly from an inside range.
+  class seed_knobs;
+    rand int unsigned err_pct;       // percent of phase A packets that are error frames
+    rand int unsigned replace_pct;   // weight of Replace
+    rand int unsigned shared_pct;    // percent of Adds that join a live order's price
+    rand int unsigned add_weight;    // weight of Add
+    rand int unsigned gap_min_w;     // weight of the minimum gap
+    rand int unsigned gap_long_w;    // weight of a long gap
+    rand int unsigned max_messages;  // most messages of a phase A packet
+    constraint c_err     { err_pct      dist { [5:50]  :/ 1 }; }
+    constraint c_replace { replace_pct  dist { [2:30]  :/ 1 }; }
+    constraint c_shared  { shared_pct   dist { [5:60]  :/ 1 }; }
+    constraint c_add     { add_weight   dist { [35:65] :/ 1 }; }
+    constraint c_min     { gap_min_w    dist { [20:60] :/ 1 }; }
+    constraint c_long    { gap_long_w   dist { [10:50] :/ 1 }; }
+    constraint c_nmsg    { max_messages dist { [4:12]  :/ 1 }; }
+  endclass
+
+  // The bad bit of an E_FCS frame, in a MAC address after the CRC was computed, or in the FCS
+  class fcs_error;
+    rand bit          in_address;
+    rand int unsigned bit_index;  // bit of the two MAC addresses
+    rand logic [31:0] fcs_mask;   // bits flipped in the FCS
+    constraint c_where { in_address dist { 0 := 1, 1 := 1 }; }
+    constraint c_bit   { bit_index dist { [0:MAC_ADDR_BITS-1] :/ 1 }; }
+    constraint c_mask  { fcs_mask dist { [32'h0000_0001:32'hFFFF_FFFF] :/ 1 }; }
+  endclass
+
+  // What one restart of phase R does
+  class restart_kind;
+    rand restart_e    kind;           // used after the fixed restarts
+    rand bit          cut;            // RESTART_LINK stops inside a packet, else after one
+    rand int unsigned cut_pick;       // picks the byte the cut packet stops after
+    rand int unsigned key_delay_ns;   // from the start of the key traffic to the press
+    rand int unsigned link_delay_ns;  // from a whole packet to the stop of the clock
+    rand int unsigned down_ns;        // clock stays stopped after the reset
+    constraint c_kind { kind dist { RESTART_KEY := 1, RESTART_LINK := 1,
+                                    RESTART_LINK_IDLE := 1, RESTART_KEY_KILL := 1 }; }
+    constraint c_cut  { cut dist { 0 := 1, 1 := 1 }; }
+    constraint c_pick { cut_pick dist { [0:65535] :/ 1 }; }
+    constraint c_key  { key_delay_ns  dist { [0:3000]    :/ 1 }; }
+    constraint c_link { link_delay_ns dist { [0:3000]    :/ 1 }; }
+    constraint c_down { down_ns       dist { [1000:4000] :/ 1 }; }
+  endclass
+
+  // One burst of phase R, and one of its packets
+  class burst_kind;
+    int unsigned     max_messages = 1;  // set before randomize()
+    rand int unsigned n_packets;
+    rand bit          flip;             // a flip packet, else a random one
+    rand bit          is_err;           // of a random packet
+    rand int unsigned nmsg;
+    rand int unsigned ifg;
+    constraint c_n    { n_packets dist { [3:8] :/ 1 }; }
+    constraint c_flip { flip dist { 0 := 1, 1 := 1 }; }
+    constraint c_nmsg { nmsg dist { [1:max_messages] :/ 1 }; }
+    constraint c_ifg  { ifg dist { [MIN_IFG:200] :/ 1 }; }
+    constraint c_err  { is_err dist { 1 := 20, 0 := 80 }; }
+  endclass
+
   // Clocks and reset
   logic sys_clk_p;
   logic sys_clk_n;
@@ -225,7 +324,14 @@ module commontrader_crv_tb
   assign sys_clk_n = ~sys_clk_p;
 
   initial rgmii_rx_clk = 1'b0;
-  always #4 rgmii_rx_clk = ~rgmii_rx_clk;  // 125 MHz
+
+  bit rx_clock_on = 1'b1;  // cleared by phase R to drop the link
+
+  always #4 begin  // 125 MHz
+    if (rx_clock_on) begin
+      rgmii_rx_clk = ~rgmii_rx_clk;
+    end
+  end
 
   // DUT and the signals around it
   logic [3:0]  rgmii_rxd;
@@ -314,6 +420,8 @@ module commontrader_crv_tb
           inv_x_seen++;
         end
       end
+    end else begin
+      stall_run = 0;  // a reset ends the wait
     end
   end
 
@@ -534,7 +642,15 @@ module commontrader_crv_tb
 
   covergroup cg_pkt with function sample(phase_e ph, err_e err, int nmsg, int ifg);
     option.per_instance = 1;
-    cp_phase : coverpoint ph;
+    // Phase R samples nothing. The bins are listed, since xsim makes no automatic bins for a
+    // coverpoint that has an ignore_bins.
+    cp_phase : coverpoint ph {
+      bins directed = {PH_S};
+      bins mixed    = {PH_A};
+      bins min_gap  = {PH_B};
+      bins flips    = {PH_C};
+      bins drained  = {PH_D};
+    }
     cp_err   : coverpoint err;
     cp_nmsg  : coverpoint nmsg {
       bins one   = {1};
@@ -826,12 +942,22 @@ module commontrader_crv_tb
   lat_tracker lat             = new();  // F7 latency bound from each order's own frame
   realtime    t_first_byte;
 
-  // F7. Feeds lat_tracker the gateway handshake every core clock
+  // F1 and F8. Each accepted order, compared with its frame at the pins
+  order_scoreboard orders = new(longint'(INITIAL_CASH));
+
+  // F7. Feeds lat_tracker and orders the gateway handshake every core clock
   always @(negedge dut.core_clk) begin
     if (dut.core_rst_n) begin
       lat.clk(dut.tx_tvalid, dut.trade_tready, $realtime);
+      if (dut.tx_tvalid && dut.trade_tready) begin
+        orders.accept(trade_t'(dut.tx_tdata), dut.tx_tuser, dut.timestamp_now);
+      end
     end
   end
+
+  fcs_error    fcs_gen;
+  bit          cut_armed = 1'b0;  // the next packet stops part way, with RX_CTL left high
+  int unsigned cut_pick  = 0;     // picks the byte it stops after
 
   // Send one frame with a gap after it. The frame carries pkt, with the faults of err.
   task automatic send_packet(input int ifg_cycles, input err_e err);
@@ -865,8 +991,17 @@ module commontrader_crv_tb
       crc = crc32_byte(crc, frame[i]);
     end
     crc = ~crc;
+
+    // Only MAC address bits or FCS bits, because the model applies the messages of this frame
     if (err == E_FCS) begin
-      crc = crc ^ 32'h0000_0100;
+      if (fcs_gen.randomize() == 0) begin
+        $fatal(1, "fcs_error randomize() failed");
+      end
+      if (fcs_gen.in_address) begin
+        frame[fcs_gen.bit_index / 8][fcs_gen.bit_index % 8] ^= 1'b1;
+      end else begin
+        crc = crc ^ fcs_gen.fcs_mask;
+      end
     end
 
     t_first_byte = $realtime;
@@ -874,6 +1009,13 @@ module commontrader_crv_tb
       send_byte(8'h55);
     end
     send_byte(8'hD5);
+    if (cut_armed) begin
+      cut_armed = 1'b0;
+      for (int unsigned byte_idx = 0; byte_idx < 1 + cut_pick % frame_len; byte_idx++) begin
+        send_byte(frame[byte_idx]);
+      end
+      return;
+    end
     for (int i = 0; i < frame_len; i++) begin
       send_byte(frame[i]);
     end
@@ -885,7 +1027,7 @@ module commontrader_crv_tb
     @(negedge rgmii_rx_clk);
     #2;
     rgmii_rx_ctl = 1'b0;
-    rgmii_rxd    = 4'h0;
+    rgmii_rxd    = LINK_STATUS_IDLE;
     t_last_byte  = $realtime;
     lat.frame(t_first_byte, t_last_byte);
     repeat (ifg_cycles) @(posedge rgmii_rx_clk);
@@ -902,9 +1044,20 @@ module commontrader_crv_tb
 
   tob_snap tob_q [$];
   int      tob_mismatches = 0;
+  bit      restarting     = 1'b0;  // a restart is under way, so the model and the chip differ
+  bit      brought_up     = 1'b0;  // the first reset has released
+
+  always @(negedge dut.core_rst_n) begin
+    if (brought_up) begin
+      restarting = 1'b1;
+    end
+  end
 
   function automatic void queue_tob_check(string tag);
     tob_snap s;
+    if (restarting) begin
+      return;
+    end
     s     = new();
     s.due = t_last_byte + SETTLE_NS;
     s.tag = tag;
@@ -925,6 +1078,9 @@ module commontrader_crv_tb
       while ($realtime < s.due) begin
         @(negedge dut.core_clk);
       end
+      if (restarting) begin
+        continue;
+      end
       for (int a = 0; a < NUM_ASSETS; a++) begin
         checks++;
         if (dut.tob_bid_price[a] !== s.bid[a].level_price || dut.tob_bid_qty[a] !== s.bid[a].qty ||
@@ -941,16 +1097,16 @@ module commontrader_crv_tb
     end
   end
 
-  // F1 to F7. Egress frames, checked as the monitor delivers them.
+  // F1 to F8. Egress frames, checked as the monitor delivers them.
   rgmii_tx_monitor u_txmon (
-    .clk    (rgmii_rx_clk),
+    .clk    (rgmii_tx_clk),
     .txd    (rgmii_txd),
     .tx_ctl (rgmii_tx_ctl)
   );
 
   int unsigned frames_checked = 0;
   int unsigned frame_defects  = 0;
-  int unsigned last_userref   = 0;
+  int unsigned n_cut_frames   = 0;  // order frames a restart cut short
   int unsigned frames_in [phase_e];  // frames checked per phase
   int unsigned lat_min        = 32'hFFFF_FFFF;
   int unsigned lat_max        = 0;
@@ -968,9 +1124,16 @@ module commontrader_crv_tb
     string       errs[$];
     int          lat_hi;
     string       lat_msg;
+    string       order_msg;
     forever begin
       wait (u_txmon.frames.size() > 0);
       fr = u_txmon.frames.pop_front();
+
+      // A reset in the last byte of a frame leaves the length right and shows as TX_ER
+      if (restarting && (fr.b.size() < EGRESS_LEN || fr.error_bytes != 0)) begin
+        n_cut_frames++;
+        continue;
+      end
       checks += check_egress_frame(fr, dut.DST_MAC, o, errs);
       if (errs.size() == 0) begin
         checks++;
@@ -978,11 +1141,10 @@ module commontrader_crv_tb
           errs.push_back($sformatf("quantity %0d above LOT_SIZE %0d", o.qty, LOT_SIZE));
         end
         checks++;
-        if (o.userref <= last_userref) begin
-          errs.push_back($sformatf("UserRefNum %0d did not advance past %0d",
-                                   o.userref, last_userref));
+        order_msg = orders.check(o);
+        if (order_msg != "") begin
+          errs.push_back(order_msg);
         end
-        last_userref = o.userref;
         checks++;
         lat_hi = LAT_MAX + int'(real'(max_frame_bytes) * 8.0 / CORE_PERIOD_NS) + 1
                  + LAT_QUEUE_TICKS;
@@ -1008,6 +1170,7 @@ module commontrader_crv_tb
         end
       end else begin
         lat.skip();
+        orders.skip();
       end
       if (errs.size() != 0) begin
         errors++;
@@ -1030,6 +1193,7 @@ module commontrader_crv_tb
   int          s1_inventory_sign = 0;    // inventory sign of the evaluation now in S1
   bit          kill_armed        = 1'b0; // set once the kill was pressed and released
   int unsigned n_tx_after_kill   = 0;    // cycles the gateway offered an order after that
+  int unsigned n_engine_orders   = 0;    // orders the engine made
 
   function automatic int sign_of(int value);
     return (value < 0) ? -1 : (value > 0) ? 1 : 0;
@@ -1037,7 +1201,9 @@ module commontrader_crv_tb
 
   function automatic void note_gate(gate_e gate, bit is_buy);
     n_gate[gate]++;
-    cov_gate.sample(gate, is_buy);
+    if (cur_phase != PH_R) begin
+      cov_gate.sample(gate, is_buy);
+    end
   endfunction
 
   function automatic void note_position(int old_pos, int new_pos);
@@ -1055,7 +1221,9 @@ module commontrader_crv_tb
         change = (sign_old > 0) ? PC_LONG_SHORT : PC_SHORT_LONG;
       end
       n_pos[change]++;
-      cov_pos.sample(change);
+      if (cur_phase != PH_R) begin
+        cov_pos.sample(change);
+      end
     end
   endfunction
 
@@ -1068,7 +1236,9 @@ module commontrader_crv_tb
       if (dut.u_alpha.s2_valid) begin
         dec = dut.u_alpha.s2_do_buy ? D_BUY : dut.u_alpha.s2_do_sell ? D_SELL : D_NONE;
         n_dec[dec]++;
-        cov_dec.sample(dec, s1_inventory_sign);
+        if (cur_phase != PH_R) begin
+          cov_dec.sample(dec, s1_inventory_sign);
+        end
       end
       if (dut.u_alpha.s1_valid) begin
         s1_inventory_sign = sign_of(int'(dut.u_alpha.s1_inventory));
@@ -1104,6 +1274,9 @@ module commontrader_crv_tb
 
       if (kill_armed && dut.tx_tvalid) begin
         n_tx_after_kill++;
+      end
+      if (dut.order_tvalid) begin
+        n_engine_orders++;
       end
 
       // Position changes, once per fill that moves an asset through zero
@@ -1254,7 +1427,9 @@ module commontrader_crv_tb
       ref_born(r, a, s, tick_price, pick_gen.shares);
       n_type[M_ADD]++;
       x_note(M_ADD, depth, bo);
-      cov_msg.sample(M_ADD, msg_gen.how, s, a, depth, bo);
+      if (cur_phase != PH_R) begin
+        cov_msg.sample(M_ADD, msg_gen.how, s, a, depth, bo);
+      end
       return;
     end
 
@@ -1331,7 +1506,9 @@ module commontrader_crv_tb
 
     n_type[t]++;
     x_note(t, depth, bo);
-    cov_msg.sample(t, msg_gen.how, s, a, depth, bo);
+    if (cur_phase != PH_R) begin
+      cov_msg.sample(t, msg_gen.how, s, a, depth, bo);
+    end
   endtask
 
   // Build and send one random packet of up to nmsg messages, or nothing if none can be built
@@ -1355,7 +1532,9 @@ module commontrader_crv_tb
     send_packet(ifg, err);
     queue_tob_check(tag);
     n_err[err]++;
-    cov_pkt.sample(ph, err, built, ifg);
+    if (ph != PH_R) begin
+      cov_pkt.sample(ph, err, built, ifg);
+    end
   endtask
 
   // Deepest book (book_asset, book_side) whose depth is at most hi. book_depth is -1 if none.
@@ -1608,6 +1787,30 @@ module commontrader_crv_tb
     rare_msgs.delete();
   endtask
 
+  // Deletes live orders until this many references are free. A long phase A leaves nearly every
+  // reference live.
+  task automatic free_references(input int needed);
+    int target_refs [$];  // live orders a freeing packet may delete
+    int free_count;       // Deletes in the freeing packet
+    while (free_refs.size() < needed) begin
+      targets(target_refs);
+      if (target_refs.size() == 0) begin
+        $fatal(1, "free_references: no live order to delete");
+      end
+      free_count = needed - free_refs.size();
+      if (free_count > FREE_BATCH) begin
+        free_count = FREE_BATCH;
+      end
+      if (free_count > target_refs.size()) begin
+        free_count = target_refs.size();
+      end
+      for (int unsigned msg_idx = 0; msg_idx < free_count; msg_idx++) begin
+        rare_reduce(M_DELETE, target_refs[msg_idx], '0);
+      end
+      rare_send(DIRECTED_IFG, E_NONE, "A rare free");
+    end
+  endtask
+
   // Rare top-up after phase A. Random traffic only makes these likely, so a fixed sequence
   // reaches them on every seed. They are the cg_msg bins, the C6 counts, and the cg_pkt bins of
   // dense packets and of every gap in phase A. Then a one-Add packet of each error type phase A
@@ -1626,28 +1829,10 @@ module commontrader_crv_tb
     int                 ask_refs [2];                // the two orders of the ask side
     int                 steps;                       // levels emptied so far
     logic [PRICE_W-1:0] best_price;                  // best level of the book being emptied
-    int                 target_refs [$];             // live orders a freeing packet may delete
-    int                 free_count;                  // Deletes in the freeing packet
     reduce_type = '{M_DELETE, M_EXEC, M_CANCEL};
 
-    // A long phase A leaves nearly every reference live. Packets of Deletes free enough first.
-    while (free_refs.size() < RARE_REFS) begin
-      targets(target_refs);
-      if (target_refs.size() == 0) begin
-        $fatal(1, "rare_topup: no live order to delete");
-      end
-      free_count = RARE_REFS - free_refs.size();
-      if (free_count > FREE_BATCH) begin
-        free_count = FREE_BATCH;
-      end
-      if (free_count > target_refs.size()) begin
-        free_count = target_refs.size();
-      end
-      for (int unsigned msg_idx = 0; msg_idx < free_count; msg_idx++) begin
-        rare_reduce(M_DELETE, target_refs[msg_idx], '0);
-      end
-      rare_send(DIRECTED_IFG, E_NONE, "A rare free");
-    end
+    // The packets below take RARE_REFS references
+    free_references(RARE_REFS);
 
     for (int unsigned packet = 0; packet < RARE_PACKETS + ERROR_TYPES; packet++) begin
       err = E_NONE;
@@ -1743,13 +1928,35 @@ module commontrader_crv_tb
     end
   endtask
 
-  // Wait for the drain. First the deferred top-of-book checks, then any order still in flight.
+  // Wait for the deferred top-of-book checks and for every order still in flight, then check F9.
+  // A lost order only times out here, and F8 at the end of the run fails for it.
   task automatic drain();
+    int    quiet;
+    int    waited;
+    string portfolio_msg;
     wait (tob_q.size() == 0);
     #(SETTLE_NS);
     repeat (600) @(posedge rgmii_rx_clk);
     wait (u_txmon.frames.size() == 0);
     #1;
+    quiet  = 0;
+    waited = 0;
+    while (quiet < DRAIN_QUIET_CYCLES && waited < DRAIN_TIMEOUT_CYCLES) begin
+      @(negedge dut.core_clk);
+      if (!dut.tx_tvalid && orders.waiting() == 0) begin
+        quiet++;
+      end else begin
+        quiet = 0;
+      end
+      waited++;
+    end
+
+    portfolio_msg = orders.portfolio_error(dut.portfolio);
+    checks++;
+    if (portfolio_msg != "") begin
+      errors++;
+      $display("  [FAIL] F9 portfolio: %s", portfolio_msg);
+    end
   endtask
 
   // One packet that adds an order and deletes it again, so the book ends as it began. The engine
@@ -1804,7 +2011,9 @@ module commontrader_crv_tb
     n_type[M_ADD]    += PHASE_C_PAIRS;
     n_type[M_DELETE] += PHASE_C_PAIRS;
     n_err[err]++;
-    cov_pkt.sample(PH_C, err, PHASE_C_MESSAGES, MIN_IFG);
+    if (cur_phase != PH_R) begin
+      cov_pkt.sample(PH_C, err, PHASE_C_MESSAGES, MIN_IFG);
+    end
   endtask
 
   // Phase C packets with a bad FCS until the gateway drops an order for its frame. The engine
@@ -1960,6 +2169,302 @@ module commontrader_crv_tb
     check_int("D2 egress frames after the kill", int'(frames_checked - frames_at_kill), 0);
   endtask
 
+  // Phase R. The state the chip should be in after the restarts so far.
+  bit          hold    = 1'b0;  // a link drop while in use keeps trading off (trading_hold)
+  bit          latched = 1'b1;  // the gateway has the kill latched, here since phase D
+  bit          used    = 1'b1;  // the chip was in use since its last reset (core_used)
+  int unsigned n_restart [restart_e];  // restarts per kind
+
+  restart_kind restart_gen;
+  burst_kind   burst_gen;
+
+  // The reference models as after a reset of the chip
+  function automatic void reset_model();
+    live_refs = {};
+    free_refs = {};
+    for (int unsigned order_ref = 1; order_ref < REF_POOL; order_ref++) begin
+      free_refs.push_back(order_ref);
+    end
+    for (int unsigned order_ref = 0; order_ref < REF_POOL; order_ref++) begin
+      order_live[order_ref] = 1'b0;
+    end
+    for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
+      for (int unsigned side = 0; side < 2; side++) begin
+        ref_books[asset][side] = new(bit'(side));
+      end
+    end
+    n_miss     = 0;
+    pend_stamp = {};
+    bad_stamp  = {};
+    bad_cycle  = {};
+    lat        = new();
+    kill_armed = 1'b0;
+  endfunction
+
+  // Book and order table entries and top of book values that are not 0, an unknown value counts
+  function automatic int used_state();
+    int count;
+    count = 0;
+    for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
+      for (int unsigned side = 0; side < 2; side++) begin
+        for (int unsigned level = 0; level < NUM_LEVELS; level++) begin
+          if (dut.u_order_book.book[asset][side][level] !== '0) begin
+            count++;
+          end
+        end
+      end
+      if (dut.tob_bid_qty[asset] !== '0) begin
+        count++;
+      end
+      if (dut.tob_ask_qty[asset] !== '0) begin
+        count++;
+      end
+      if (dut.tob_bid_price[asset] !== '0) begin
+        count++;
+      end
+      if (dut.tob_ask_price[asset] !== '0) begin
+        count++;
+      end
+    end
+    for (int unsigned entry = 0; entry < NUM_LIVE_ORDERS; entry++) begin
+      if (dut.u_parser.ref_table[entry] !== '0) begin
+        count++;
+      end
+    end
+    return count;
+  endfunction
+
+  // One packet of phase R, a flip packet or a random one. A whole packet puts the chip in use.
+  task automatic restart_packet(input bit first);
+    bit    flip;
+    err_e  err;
+    if (burst_gen.randomize() == 0) begin
+      $fatal(1, "burst_kind randomize() failed");
+    end
+    flip = first || burst_gen.flip;
+    err  = E_NONE;
+    if (flip) begin
+      send_flip_packet(E_NONE, "R flip");
+    end else begin
+      if (burst_gen.is_err) begin
+        if (err_gen.randomize() == 0) begin
+          $fatal(1, "err_pick randomize() failed");
+        end
+        err = err_gen.err;
+      end
+      run_packet(PH_R, burst_gen.nmsg, burst_gen.ifg, err, MODE_MIX, "R pkt");
+    end
+    used = 1'b1;
+  endtask
+
+  // A few packets. While trading is off none of their orders may leave.
+  task automatic burst();
+    int unsigned n_packets;
+    int          frames_before;
+    int unsigned orders_before;
+    int unsigned accepted_before;
+    bit          trading_off;
+    trading_off     = hold || latched;
+    frames_before   = u_txmon.n_frames;
+    orders_before   = n_engine_orders;
+    accepted_before = orders.accepted_count;
+    if (burst_gen.randomize() == 0) begin
+      $fatal(1, "burst_kind randomize() failed");
+    end
+    n_packets = burst_gen.n_packets;
+    for (int unsigned packet = 0; packet < n_packets; packet++) begin
+      restart_packet(packet == 0);
+    end
+    if (!trading_off) begin
+      check_min("R4 orders accepted while trading is on",
+                int'(orders.accepted_count - accepted_before), 1);
+    end else begin
+      drain();
+      check_min("R4 engine orders while trading is off", int'(n_engine_orders - orders_before), 1);
+      check_int("R4 no order frame while trading is off", u_txmon.n_frames - frames_before, 0);
+    end
+  endtask
+
+  // Stops the RX clock until the core is in reset, holds it down_ns more, then starts it
+  task automatic drop_link(input int unsigned down_ns);
+    bit down;
+    down = 1'b0;
+    @(negedge rgmii_rx_clk);
+    rx_clock_on = 1'b0;
+    #(LINK_LOW_NS);
+    rgmii_rx_ctl = 1'b0;
+    rgmii_rxd    = 4'h0;
+    for (int unsigned waited = 0; waited < RESET_WAIT_NS / BOARD_PERIOD_NS; waited++) begin
+      @(posedge sys_clk_p);
+      if (!dut.core_rst_n) begin
+        down = 1'b1;
+        break;
+      end
+    end
+    check_int("R1 link drop asserts the core reset", int'(down), 1);
+    // verilator lint_off ZERODLY  // a drawn delay, never 0 but Verilator can't tell
+    #(down_ns);
+    // verilator lint_on ZERODLY
+    rgmii_rxd   = LINK_STATUS_IDLE;
+    rx_clock_on = 1'b1;
+  endtask
+
+  // One restart, then the checks of the fresh chip before any traffic
+  task automatic restart(input int unsigned number, input restart_e kind);
+    int unsigned sent;
+    int unsigned key_delay_ns;
+    bit          up;
+    int          leftover;
+    string       label;
+    string       portfolio_msg;
+    label = $sformatf("restart %0d %s", number, kind.name());
+
+    case (kind)
+      RESTART_KEY, RESTART_KEY_KILL: begin
+        burst();
+        if (kind == RESTART_KEY_KILL) begin
+          hw_kill_switch_n = 1'b0;
+        end
+        key_delay_ns = restart_gen.key_delay_ns;
+
+        // The key goes down while packets keep coming, so the reset lands anywhere in one
+        fork
+          begin
+            // verilator lint_off ZERODLY  // a drawn delay, 0 is meant to be possible
+            #(key_delay_ns);
+            // verilator lint_on ZERODLY
+            sys_rst_n = 1'b0;
+            #(RESET_KEY_NS);
+            sys_rst_n = 1'b1;
+          end
+        join_none
+        sent = 0;
+        while (dut.core_rst_n && sent < KEY_PACKETS_MAX) begin
+          restart_packet(1'b0);
+          sent++;
+        end
+        if (dut.core_rst_n) begin
+          check({"R1 ", label, " reset key asserts the core reset"}, 1'b0);
+        end
+      end
+
+      RESTART_LINK: begin
+        burst();
+        if (restart_gen.cut) begin
+          cut_pick   = restart_gen.cut_pick;
+          cut_armed  = 1'b1;
+          restarting = 1'b1;
+          send_flip_packet(E_NONE, "R cut");
+        end else begin
+          send_flip_packet(E_NONE, "R before the drop");
+          // verilator lint_off ZERODLY  // a drawn delay, 0 is meant to be possible
+          #(restart_gen.link_delay_ns);
+          // verilator lint_on ZERODLY
+        end
+        drop_link(restart_gen.down_ns);
+      end
+
+      default: begin  // RESTART_LINK_IDLE
+        drop_link(restart_gen.down_ns);
+      end
+    endcase
+
+    up = 1'b0;
+    for (int unsigned waited = 0; waited < RESET_WAIT_NS / BOARD_PERIOD_NS; waited++) begin
+      @(posedge sys_clk_p);
+      if (eth_phy_rst_n && dut.core_rst_n && dut.phy_rst_n) begin
+        up = 1'b1;
+        break;
+      end
+    end
+    check_int({"R1 ", label, " resets released"}, int'(up), 1);
+    repeat (RESTART_SETTLE) @(posedge dut.core_clk);
+
+    case (kind)
+      RESTART_KEY: begin
+        hold    = 1'b0;
+        latched = 1'b0;
+        used    = 1'b0;
+      end
+      RESTART_KEY_KILL: begin
+        hold    = 1'b0;
+        latched = 1'b1;
+        used    = 1'b1;
+      end
+      default: begin  // a link drop
+        hold    = hold || used;
+        latched = 1'b0;
+        used    = 1'b0;
+      end
+    endcase
+
+    leftover = used_state();
+    check_int({"R2 ", label, " book and order table clear"}, leftover, 0);
+    check_int({"R3 ", label, " order_drop_count"},    int'(order_drop_count),                  0);
+    check_int({"R3 ", label, " rx_bad_frame_count"},  int'(dut.rx_bad_frame_count),            0);
+    check_int({"R3 ", label, " reduce_miss_count"},   int'(dut.u_order_book.reduce_miss_count), 0);
+    check_int({"R3 ", label, " corrupt_drop_count"},  int'(dut.u_risk.corrupt_drop_count),     0);
+    check_int({"R3 ", label, " tx_fifo_overflow"},    int'(tx_fifo_overflow),                  0);
+    check_int({"R4 ", label, " LED2 lit"},            int'(!led_kill_n),
+              int'(hold || !hw_kill_switch_n));
+    orders.restart();
+    portfolio_msg = orders.portfolio_error(dut.portfolio);
+    check({"R5 ", label, " portfolio as at the start"}, portfolio_msg == "", portfolio_msg);
+
+    reset_model();
+    wait (tob_q.size() == 0);
+    restarting = 1'b0;
+
+    if (kind == RESTART_KEY_KILL) begin
+      burst();
+      hw_kill_switch_n = 1'b1;
+      #(KILL_WAIT_NS);
+    end
+  endtask
+
+  // Phase R. Restarts in the middle of traffic, then a last burst on the restarted chip.
+  task automatic restart_phase();
+    restart_e    kind;
+    int unsigned frames_after_restarts;
+    free_references(RESTART_REFS);
+    cur_phase = PH_R;
+    $display("\n[Phase R] %0d restarts in the middle of traffic", N_RST);
+    for (int unsigned number = 0; number < N_RST; number++) begin
+      if (restart_gen.randomize() == 0) begin
+        $fatal(1, "restart_kind randomize() failed");
+      end
+      kind = restart_gen.kind;
+      if (number < FIXED_RESTARTS) begin
+        kind = FIRST_RESTARTS[number];
+      end
+      if (number == N_RST - 1) begin
+        kind = RESTART_KEY;
+      end
+      n_restart[kind]++;
+      $display("  restart %0d %s: cut %0d, cut_pick %0d, delays key %0d link %0d down %0d ns",
+               number, kind.name(), restart_gen.cut, restart_gen.cut_pick,
+               restart_gen.key_delay_ns, restart_gen.link_delay_ns, restart_gen.down_ns);
+      restart(number, kind);
+    end
+
+    frames_after_restarts = frames_checked;
+    burst();
+    drain();
+    check_min("R6 order frames after the last restart",
+              int'(frames_checked - frames_after_restarts), 1);
+    check_int("R7 packets with a ToB mismatch (per asset)", tob_mismatches, 0);
+    check_int("R7 egress frames with a defect",             frame_defects,  0);
+    check_int("R7 orders from a bad frame",                 n_bad_leak,     0);
+    check_int("R7 RX CDC FIFO back-pressure cycles",        inv_rx_stall,   0);
+    check_int("R7 upd_tvalid waits over 9 cycles",          inv_book_stall, 0);
+    check_int("R7 tob_updated while busy",                  inv_upd_busy,   0);
+    check_int("R7 X on telemetry or top-of-book",           inv_x_seen,     0);
+    check_int("R7 accepted orders without a frame",         orders.waiting(), 0);
+    $display("  restarts: key %0d, link %0d, link idle %0d, key with kill %0d, cut frames %0d",
+             n_restart[RESTART_KEY], n_restart[RESTART_LINK], n_restart[RESTART_LINK_IDLE],
+             n_restart[RESTART_KEY_KILL], n_cut_frames);
+  endtask
+
   // Coverage report, one C4 check per coverpoint and cross. The (covered, total) form of
   // get_inst_coverage() crashes the xsim 2025.2 kernel (see order_book_crv_tb).
   task automatic cov_line(input string name, input real pct);
@@ -2006,24 +2511,36 @@ module commontrader_crv_tb
               cov_pos.get_inst_coverage()) / 5.0);
   endtask
 
-  // Main. Reset, phases S to D, then the end-of-run checks.
+  // Main. Reset, phases S to D, the end-of-run checks, then phase R.
   initial begin
     int                 nmsg;
     int                 drops_before_c;
     int                 drops_in_c;
+    string              portfolio_msg;
+    seed_knobs          knobs;
 
     plusarg_found = $value$plusargs("SEED=%d",        SEED);
     plusarg_found = $value$plusargs("NPKT_A=%d",      N_PKT_A);
     plusarg_found = $value$plusargs("NPKT_B=%d",      N_PKT_B);
     plusarg_found = $value$plusargs("NPKT_C=%d",      N_PKT_C);
+    plusarg_found = $value$plusargs("STALE_REFS=%d",  STALE_REFS);
+    plusarg_found = $value$plusargs("NRST=%d",        N_RST);
+    process::self().srandom(SEED);
+
+    // The seed draws the weights, and the plusargs override them
+    knobs = new();
+    if (knobs.randomize() == 0) begin
+      $fatal(1, "seed_knobs randomize() failed");
+    end
+    ERR_PCT       = knobs.err_pct;
+    REPLACE_PCT   = knobs.replace_pct;
+    SHARED_PCT    = knobs.shared_pct;
     plusarg_found = $value$plusargs("ERR_PCT=%d",     ERR_PCT);
     plusarg_found = $value$plusargs("REPLACE_PCT=%d", REPLACE_PCT);
-    plusarg_found = $value$plusargs("STALE_REFS=%d",  STALE_REFS);
     plusarg_found = $value$plusargs("SHARED_PCT=%d",  SHARED_PCT);
     if (SHARED_PCT > 100) begin
       SHARED_PCT = 100;
     end
-    process::self().srandom(SEED);
     msg_gen              = new();
     shared_gen           = new();
     shared_gen.pct       = SHARED_PCT;
@@ -2032,8 +2549,15 @@ module commontrader_crv_tb
     pkt_kind_gen         = new();
     err_gen              = new();
     pkt_body_gen         = new();
-    msg_gen.w_replace    = REPLACE_PCT;
-    pkt_kind_gen.err_pct = ERR_PCT;
+    fcs_gen              = new();
+    restart_gen          = new();
+    burst_gen            = new();
+    msg_gen.w_replace      = REPLACE_PCT;
+    msg_gen.w_add          = knobs.add_weight;
+    pkt_kind_gen.err_pct   = ERR_PCT;
+    pkt_kind_gen.w_min     = knobs.gap_min_w;
+    pkt_kind_gen.w_long    = knobs.gap_long_w;
+    burst_gen.max_messages = knobs.max_messages;
 
     $display("\n==============================================================");
     $display(" CommonTrader constrained-random integration bench");
@@ -2041,24 +2565,19 @@ module commontrader_crv_tb
              SEED, N_PKT_A, N_PKT_B, N_PKT_C);
     $display("   error frames %0d%%, replace weight %0d, stale refs %0d, shared %0d%%",
              ERR_PCT, REPLACE_PCT, STALE_REFS, SHARED_PCT);
+    $display("   add weight %0d, gap weights %0d/30/%0d, up to %0d messages, %0d restarts",
+             knobs.add_weight, knobs.gap_min_w, knobs.gap_long_w, knobs.max_messages, N_RST);
     $display("==============================================================");
 
     sys_rst_n        = 1'b0;
-    rgmii_rxd        = 4'h0;
+    rgmii_rxd        = LINK_STATUS_IDLE;
     rgmii_rx_ctl     = 1'b0;
     hw_kill_switch_n = 1'b1;  // active low, so idle high means kill not asserted
     t_last_byte      = 0;
 
-    for (int r = 1; r < REF_POOL; r++) begin
-      free_refs.push_back(r);
-    end
-    for (int r = 0; r < REF_POOL; r++) begin
-      order_live[r] = 1'b0;
-    end
-    for (int a = 0; a < NUM_ASSETS; a++) begin
-      for (int s = 0; s < 2; s++) begin
-        ref_books[a][s] = new(bit'(s));
-      end
+    reset_model();
+    for (int unsigned kind = RESTART_KEY; kind <= RESTART_KEY_KILL; kind++) begin
+      n_restart[restart_e'(kind)] = 0;
     end
     for (int t = M_ADD; t <= M_REPLACE; t++) begin
       n_type[itch_e'(t)] = 0;
@@ -2066,8 +2585,8 @@ module commontrader_crv_tb
     for (int e = E_NONE; e <= E_PROTO; e++) begin
       n_err[err_e'(e)] = 0;
     end
-    for (int p = PH_S; p <= PH_D; p++) begin
-      frames_in[phase_e'(p)] = 0;
+    for (int unsigned phase = PH_S; phase <= PH_R; phase++) begin
+      frames_in[phase_e'(phase)] = 0;
     end
     for (int unsigned decision = D_BUY; decision <= D_NONE; decision++) begin
       n_dec[dec_e'(decision)] = 0;
@@ -2084,6 +2603,7 @@ module commontrader_crv_tb
 
     // phy_rst_n (RX and TX MAC side) is released after core_rst_n, so wait for both
     wait(dut.core_rst_n && dut.phy_rst_n);
+    brought_up = 1'b1;
     @(posedge dut.core_clk);
 
     start_directed();
@@ -2105,7 +2625,7 @@ module commontrader_crv_tb
       end
       pkt_body_gen.ifg_kind = pkt_kind_gen.ifg_kind;
       pkt_body_gen.nmsg_lo  = 1;
-      pkt_body_gen.nmsg_hi  = 12;
+      pkt_body_gen.nmsg_hi  = knobs.max_messages;
       if (pkt_body_gen.randomize() == 0) begin
         $fatal(1, "pkt_body randomize() failed");
       end
@@ -2188,6 +2708,9 @@ module commontrader_crv_tb
     $display("\n[Checks]");
     check_int("P1 packets with a ToB mismatch (per asset)", tob_mismatches, 0);
     check_int("F  egress frames with a defect",      frame_defects,  0);
+    check_int("F8 accepted orders without a frame",  orders.waiting(), 0);
+    portfolio_msg = orders.portfolio_error(dut.portfolio);
+    check("F9 portfolio matches the accepted orders", portfolio_msg == "", portfolio_msg);
     check_int("I1 RX CDC FIFO never back-pressured", inv_rx_stall,   0);
     $display("  longest upd_tvalid wait: %0d cycles", stall_max);
     check_int("I2 upd_tvalid never waited > 9 cycles", inv_book_stall, 0);
@@ -2226,6 +2749,10 @@ module commontrader_crv_tb
 
     $display("\n[Coverage]");
     report_coverage();
+
+    if (N_RST > 0) begin
+      restart_phase();
+    end
 
     $display("\n==============================================================");
     $display("  commontrader_crv_tb : %0d checks, %0d failures", checks, errors);

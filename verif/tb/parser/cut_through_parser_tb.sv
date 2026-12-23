@@ -12,8 +12,8 @@
 // Tests
 //   P1-P4       Add and partial Executed, Replace keeps its order identity, corrupt payload
 //               drops r_valid but is forwarded, a clean packet restores r_valid
-//   P-a to P-d  wrong UDP port, host reply on port 50000, TCP, garbage and truncated
-//               packets are filtered, the parser recovers
+//   P-a to P-d  wrong UDP port (either byte), wrong IP version byte, host reply on port 50000,
+//               TCP, garbage and truncated packets are filtered, the parser recovers
 //   P-e to P-h  unsupported ITCH type, partial then full Cancel, UDP checksum bad, good
 //               and zero, references 5 and 1029 share a table slot (a known limitation)
 //   P-i to P-l  latency per message type, over-Cancel, Replace on a busy book, Cancel
@@ -24,7 +24,9 @@
 //   P-q         timestamp wrap, an Add and a Replace with extra bytes after their fields, and a
 //               second parser with PKT_FILTER_EN 0 that takes a packet to the wrong port
 //   P-r         a reset clears the order table
-// Clock is core_clk. A run takes about 35 us and a watchdog fails it at 500 us.
+//   P-s         a reset at every byte of a packet and in each cycle of resolving it,
+//               then a clean packet parses
+// Clock is core_clk. A run takes about 840 us and a watchdog fails it at 2 ms.
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -243,6 +245,13 @@ module cut_through_parser_tb
       bad_cycle = int'(cycle);
     end
     open_q = frame_open;
+
+    // The book model and the beat count do not survive a reset
+    if (!core_rst_n) begin
+      update_pending   = 1'b0;
+      busy_cycles_left = 0;
+      beat_index       = 0;
+    end
   end
 
   // Packet builder
@@ -499,14 +508,14 @@ module cut_through_parser_tb
     latency             = (captured_count > 0) ? (captured_cycle[0] - latency_beat_cycle) : -1;
   endtask
 
-  // Reset both parsers and count the cycles until the order table is clear
+  // Reset both parsers and count the cycles until the order table is clear. Call it on a
+  // negedge. The reset is driven at once and ready_in_reset samples table_ready during it.
   localparam int CLEAR_TIMEOUT_CYCLES = 2000;
 
-  task automatic reset_parser(output int clear_cycles);
-    @(negedge core_clk);
+  task automatic apply_reset(output int clear_cycles, output bit ready_in_reset);
     core_rst_n = 1'b0;
     repeat (2) @(posedge core_clk);
-    check_int("table_ready low in reset", int'(table_ready), 0);
+    ready_in_reset = table_ready;
     repeat (3) @(posedge core_clk);
     @(negedge core_clk);
     core_rst_n   = 1'b1;
@@ -516,6 +525,87 @@ module cut_through_parser_tb
       clear_cycles++;
     end
     repeat (2) @(posedge core_clk);
+  endtask
+
+  // The same from any point, with a check that the table is not ready in reset
+  task automatic reset_parser(output int clear_cycles);
+    bit ready_in_reset;
+    @(negedge core_clk);
+    apply_reset(clear_cycles, ready_in_reset);
+    check_int("table_ready low in reset", int'(ready_in_reset), 0);
+  endtask
+
+  // Send only the first byte_count bytes of the packet. It returns on the negedge where
+  // tvalid drops, so a reset can follow with no idle cycle.
+  task automatic send_cut(input int byte_count);
+    @(negedge core_clk);
+    for (int unsigned byte_idx = 0; byte_idx < 32'(byte_count); byte_idx++) begin
+      s_axis_tdata  = packet[byte_idx];
+      s_axis_tvalid = 1'b1;
+      s_axis_tlast  = (byte_idx == 32'(packet_length) - 1);
+      @(negedge core_clk);
+    end
+    s_axis_tvalid = 1'b0;
+    s_axis_tlast  = 1'b0;
+    s_axis_tdata  = 8'h00;
+  endtask
+
+  int clear_cycles;  // cycles from a reset release to table_ready
+
+  // The packet of P-s, one Add and a Replace of it
+  task automatic build_cut_packet();
+    build_encap(16'd2);
+    itch_add    (16'd60, 64'd2100, "B", 32'd100, STOCK, 32'd1234000);
+    itch_replace(16'd99, 64'd2100, 64'd2101, 32'd90, 32'd1250000);
+    finalize_packet();
+  endtask
+
+  localparam int MAX_TAIL = 12;  // longest wait of P-s after the last byte of a packet, in cycles
+  localparam int RES_IDLE = 1;   // value of R_IDLE in dut.res_state
+
+  // The resolve state as an int, xsim does not wake on a hierarchical enum
+  int res_state_now;
+  always @* begin
+    res_state_now = int'(dut.res_state);
+  end
+
+  int bad_resets;   // resets of P-s that left something behind
+  int bad_packets;  // resets of P-s after which the clean packet failed
+
+  // Reset at once, then check that nothing is left and that a clean packet parses
+  task automatic reset_and_check(input string label);
+    bit ready_in_reset;
+    bit outputs_wrong;
+    bit counts_wrong;
+    bit order_wrong;  // symbol, side or message type of the clean packet's update
+    bit value_wrong;  // price or quantity of it
+    tready_block = 1'b0;
+    apply_reset(clear_cycles, ready_in_reset);
+
+    outputs_wrong = table_ready !== 1'b1 || frame_open !== 1'b0 || m_axis_tvalid !== 1'b0;
+    if (outputs_wrong || used_table_entries() != 0) begin
+      bad_resets++;
+      $display("  [FAIL] P-s %s: table_ready %b, frame_open %b, tvalid %b, %0d entries",
+               label, table_ready, frame_open, m_axis_tvalid, used_table_entries());
+    end
+
+    clear_verdicts();
+    captured_count = 0;
+    build_encap(16'd1);
+    itch_add(16'd61, 64'd2102, "S", 32'd70, STOCK, 32'd2345000);
+    finalize_packet();
+    send_packet();
+    counts_wrong = captured_count != 1 || open_count != 1 || good_count != 1 || bad_count != 0;
+    order_wrong  = captured_update[0].symbol_id !== 8'd61 || captured_update[0].side !== SIDE_ASK;
+    order_wrong |= captured_update[0].msg_type !== MSG_ADD;
+    value_wrong  = captured_update[0].price !== 32'd2345000;
+    value_wrong |= captured_update[0].quantity !== 32'd70;
+    if (counts_wrong || order_wrong || value_wrong) begin
+      bad_packets++;
+      $display("  [FAIL] P-s %s: %0d updates, open %0d, good %0d, bad %0d, price %0d, qty %0d",
+               label, captured_count, open_count, good_count, bad_count,
+               captured_update[0].price, captured_update[0].quantity);
+    end
   endtask
 
   // Order table entries that are not 0, an unknown value counts too
@@ -529,8 +619,6 @@ module cut_through_parser_tb
     end
     return count;
   endfunction
-
-  int clear_cycles;  // cycles from a reset release to table_ready
 
   initial begin
     s_axis_tdata   = 8'h00;
@@ -626,6 +714,33 @@ module cut_through_parser_tb
     check_int("P-a no open, no verdict",         open_count + good_count + bad_count, 0);
     send_delete_probe(64'd1000);
     check_int("P-a ref table untouched (Delete of ref 1000 silent)", captured_count, 0);
+
+    // Only the high byte of the port is wrong
+    captured_count = 0;
+    clear_verdicts();
+    knob_dst_port = 16'h0051;
+    build_encap(16'd1);
+    itch_add(16'd10, 64'd1001, "B", 32'd100, STOCK, 32'd5000000);
+    finalize_packet();
+    send_packet();
+    reset_knobs();
+    check_int("P-a no update (port high byte wrong)",  captured_count,  0);
+    check_int("P-a no open, no verdict (port high)",   open_count + good_count + bad_count, 0);
+    send_delete_probe(64'd1001);
+    check_int("P-a ref table untouched (Delete of ref 1001 silent)", captured_count, 0);
+
+    // An IPv4 header of 24 bytes. The first byte is not part of the UDP checksum.
+    captured_count = 0;
+    clear_verdicts();
+    build_encap(16'd1);
+    itch_add(16'd10, 64'd1002, "B", 32'd100, STOCK, 32'd5000000);
+    finalize_packet();
+    packet[0] = 8'h46;
+    send_packet();
+    check_int("P-a no update (IPv4 byte 0 is 0x46)",   captured_count,  0);
+    check_int("P-a no open, no verdict (0x46)",        open_count + good_count + bad_count, 0);
+    send_delete_probe(64'd1002);
+    check_int("P-a ref table untouched (Delete of ref 1002 silent)", captured_count, 0);
 
     // P-b. The host reply datagram is filtered.
     // A 25-byte datagram to port 50000, shaped so a parser without the filter would emit an ADD.
@@ -1188,6 +1303,77 @@ module cut_through_parser_tb
     check_int("P-r Add and Delete after the clear: update count", captured_count, 2);
     expect_upd(1, "P-r.delete", 8'd2, SIDE_ASK, 32'd4000, 32'd40, MSG_REDUCE);
 
+    // P-s. A reset at any point of a packet leaves nothing behind. A cut packet meets a busy book,
+    // so an update is waiting. The whole packet needs a ready one for its Replace to finish.
+    $display("\n[P-s] reset at every byte of an Add and Replace packet");
+    begin
+      int cut_length;
+      int open_hits;     // resets that hit while frame_open was high
+      int update_hits;   // resets that hit while an update was waiting
+      int resolve_hits;  // resets that hit while the resolve FSM was not idle
+
+      build_cut_packet();
+      cut_length   = packet_length;
+      open_hits    = 0;
+      update_hits  = 0;
+      resolve_hits = 0;
+      bad_resets   = 0;
+      bad_packets  = 0;
+
+      for (int unsigned cut = 1; cut <= 32'(cut_length); cut++) begin
+        build_cut_packet();
+        captured_count = 0;
+        tready_block   = (cut < 32'(cut_length));
+        send_cut(int'(cut));
+        if (frame_open) begin
+          open_hits++;
+        end
+        if (m_axis_tvalid || update_pending) begin
+          update_hits++;
+        end
+        if (res_state_now != RES_IDLE) begin
+          resolve_hits++;
+        end
+        reset_and_check($sformatf("cut %0d", cut));
+      end
+
+      // The whole packet with a ready book, reset tail cycles after its last byte
+      for (int unsigned tail = 0; tail <= MAX_TAIL; tail++) begin
+        build_cut_packet();
+        captured_count = 0;
+        send_cut(packet_length);
+        repeat (tail) @(negedge core_clk);
+        if (res_state_now != RES_IDLE) begin
+          resolve_hits++;
+        end
+        reset_and_check($sformatf("tail %0d", tail));
+      end
+
+      // The same for a Replace alone, of an order added in a packet just before
+      for (int unsigned tail = 0; tail <= MAX_TAIL; tail++) begin
+        build_encap(16'd1);
+        itch_add(16'd60, 64'd2100, "B", 32'd100, STOCK, 32'd1234000);
+        finalize_packet();
+        send_packet();
+        build_encap(16'd1);
+        itch_replace(16'd99, 64'd2100, 64'd2101, 32'd90, 32'd1250000);
+        finalize_packet();
+        captured_count = 0;
+        send_cut(packet_length);
+        repeat (tail) @(negedge core_clk);
+        if (res_state_now != RES_IDLE) begin
+          resolve_hits++;
+        end
+        reset_and_check($sformatf("Replace tail %0d", tail));
+      end
+
+      check_int("P-s resets that left state behind", bad_resets, 0);
+      check_int("P-s resets after which a clean packet failed", bad_packets, 0);
+      check_min("P-s resets while the resolve FSM was busy", resolve_hits, 4);
+      check_min("P-s resets with frame_open high", open_hits, 1);
+      check_min("P-s resets with an update waiting", update_hits, 1);
+    end
+
     // Summary
     $display("\n==================================================");
     $display("  cut_through_parser_tb : %0d checks, %0d failures", checks, errors);
@@ -1203,7 +1389,7 @@ module cut_through_parser_tb
 
   // Watchdog
   initial begin
-    #500000;
+    #2000000;
     $display("  [FAIL] watchdog timeout");
     $fatal(1, "watchdog timeout");
   end

@@ -14,8 +14,12 @@
 //   T3  a short frame is zero padded to the minimum length and the FCS covers the pad
 //   T4  the inter-frame gap is at least 12 byte times
 //   T5  tx_er stays low, since the payload never runs dry
-//   T6  the RGMII DDR pins carry both frames, the last one byte for byte as on GMII
-//   T7  a payload that runs dry mid-frame sends zero bytes with tx_er, the frame stays whole
+//   T6  the RGMII DDR pins carry both frames, the last one byte for byte as on GMII with no
+//       error on TX_CTL
+//   T7  a payload that runs dry mid-frame sends zero bytes with tx_er, the frame stays whole,
+//       and TX_CTL shows the error on those bytes
+//
+// The forwarded clock is also checked to run while the MAC is idle.
 //
 // Clock is the 125 MHz GMII clock. The bench sends three frames and runs about 3 us.
 //==============================================================================
@@ -123,15 +127,23 @@ module tx_mac_core_tb;
     end
   end
 
-  // RGMII DDR capture. Rebuilds each byte from both clock phases of the pins, like the PHY.
-  // The clock period is 8 ns, so +1 ns falls in the high phase and +5 ns in the low one.
+  // Rising edges of the forwarded clock
+  int txc_edges = 0;
+
+  always @(posedge rgmii_txc) begin
+    txc_edges++;
+  end
+
+  // RGMII DDR capture. Rebuilds each byte from the pins like the PHY, on the clock the MAC sends.
+  // The period is 8 ns, so +1 ns falls in the high phase and +5 ns in the low one.
   logic [7:0] ddr_frame_buf [0:511];  // bytes of the latest DDR frame
+  logic       ddr_error_buf [0:511];  // TX_ER of each byte of the latest DDR frame
   int         ddr_byte_count;
   int         ddr_frame_len;
   int         ddr_frames_done;
   logic       ddr_in_frame;
 
-  always @(posedge gmii_tx_clk) begin
+  always @(posedge rgmii_txc) begin
     logic [3:0] low_nibble, high_nibble;
     logic       ctl_rise, ctl_fall, ddr_en;
     logic [7:0] ddr_byte;
@@ -141,7 +153,7 @@ module tx_mac_core_tb;
     low_nibble = rgmii_txd;
     ctl_rise   = rgmii_tx_ctl;
 
-    // Low phase, the high nibble and TX_EN ^ TX_ER (not checked)
+    // Low phase, the high nibble and TX_EN ^ TX_ER
     #4;
     high_nibble = rgmii_txd;
     ctl_fall    = rgmii_tx_ctl;
@@ -160,6 +172,7 @@ module tx_mac_core_tb;
         ddr_in_frame   = 1'b1;
       end
       ddr_frame_buf[ddr_byte_count] = ddr_byte;
+      ddr_error_buf[ddr_byte_count] = ctl_rise && !ctl_fall;
       ddr_byte_count                = ddr_byte_count + 1;
     end else if (ddr_in_frame) begin
       ddr_in_frame    = 1'b0;
@@ -315,6 +328,15 @@ module tx_mac_core_tb;
 
     check_int("idle: tx_en low", int'(gmii_tx_en), 0);
 
+    // The PHY takes its transmit clock from the pin, so it runs while the MAC is idle too
+    begin
+      int edges_before;
+      @(negedge gmii_tx_clk);
+      edges_before = txc_edges;
+      repeat (20) @(negedge gmii_tx_clk);
+      check_int("idle: rgmii_txc rises once per clock", txc_edges - edges_before, 20);
+    end
+
     // T1/T2. A 77 byte payload, the TX generator's size, is framed with no pad and a correct FCS
     $display("\n[T1/T2] 77-byte payload: framing, passthrough, FCS");
     send_payload(77);
@@ -352,6 +374,16 @@ module tx_mac_core_tb;
       end
       check_int("T6 DDR bytes match GMII bytes", bad, 0);
     end
+    begin
+      int errored;
+      errored = 0;
+      for (int unsigned byte_idx = 0; byte_idx < 32'(ddr_frame_len); byte_idx++) begin
+        if (ddr_error_buf[byte_idx]) begin
+          errored++;
+        end
+      end
+      check_int("T6 TX_CTL shows no error on any byte", errored, 0);
+    end
 
     // T7. The payload stops for 3 cycles after byte 20. Each missing byte goes out as 0x00 with
     // tx_er, the CRC covers those zeros, and the frame is as long as the data plus the gap.
@@ -375,6 +407,24 @@ module tx_mac_core_tb;
       end
       check_int("T7 tx_er on exactly 3 bytes", er_bytes, 3);
       check_int("T7 tx_er on the 3 gap bytes", er_in_gap, 3);
+    end
+
+    // The same 3 bytes carry the error at the pins
+    begin
+      int errored;
+      int errored_in_gap;
+      errored        = 0;
+      errored_in_gap = 0;
+      for (int unsigned byte_idx = 0; byte_idx < 32'(ddr_frame_len); byte_idx++) begin
+        if (ddr_error_buf[byte_idx]) begin
+          errored++;
+          if (byte_idx >= PRE_LEN + L2_LEN + 20 && byte_idx < PRE_LEN + L2_LEN + 23) begin
+            errored_in_gap++;
+          end
+        end
+      end
+      check_int("T7 TX_CTL error on exactly 3 bytes", errored, 3);
+      check_int("T7 TX_CTL error on the 3 gap bytes", errored_in_gap, 3);
     end
 
     // The data after the gap moved up by 3, and the gap bytes are zero

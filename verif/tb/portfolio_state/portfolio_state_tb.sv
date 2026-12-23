@@ -5,7 +5,8 @@
 //
 // It sends trades into the DUT one at a time and reads the portfolio the DUT
 // publishes. The expected cash, position, value, average price and realized
-// profit are worked out by hand for each test and written in the checks.
+// profit are worked out by hand for each test and written in the checks. After the accept edge
+// the bus carries a different trade with valid low, so a late read of the bus shows.
 //
 // Tests
 //   T1  Buy 100 AAPL, the first position of an asset
@@ -56,13 +57,15 @@ module portfolio_state_tb
   trade_t trade;  // the trade being sent
   logic [15:0] trade_ts = 16'h1234;  // timestamp field of the trades sent, not used by the DUT
 
-  // Sends one trade, one cycle of valid and one cycle of idle
+  // Sends one trade, one cycle of valid and one cycle of idle. The bus changes 1 ns after a
+  // rising edge, and the task takes two cycles from the edge it is called at.
   task automatic send_trade(
     input logic        is_buy,
     input logic [63:0] ticker,
     input logic [31:0] qty,
     input logic [31:0] price
   );
+    #1;
     trade.timestamp  = trade_ts;
     trade.ticker     = ticker;
     trade.quantity   = qty;
@@ -71,6 +74,14 @@ module portfolio_state_tb
     s_axis_tx_tuser  = is_buy;
     s_axis_tx_tvalid = 1'b1;
     @(posedge core_clk);
+    #1;
+
+    // A different trade that is never valid
+    trade.ticker     = (ticker == "AAPL    ") ? "MSFT    " : "AAPL    ";
+    trade.quantity   = qty + 32'd7;
+    trade.price      = price + 32'd13;
+    s_axis_tx_tdata  = trade;
+    s_axis_tx_tuser  = !is_buy;
     s_axis_tx_tvalid = 1'b0;
     @(posedge core_clk);
   endtask
@@ -84,6 +95,7 @@ module portfolio_state_tb
     s_axis_tx_tuser  = 1'b0;
 
     repeat (5) @(posedge core_clk);
+    #1;
     rst_n = 1'b1;
     @(posedge core_clk);
 
@@ -305,8 +317,10 @@ module portfolio_state_tb
     //   Sell 50001 @ 300007    total value 35,001,350,010, avg 233336, net -150004
     //                          cash 13,009,749,993 + 15,000,650,007 = 28,010,400,000
     $display("\n[T13] After a reset, AAPL long and MSFT short with a total value above 2^32");
+    #1;
     rst_n = 1'b0;
     repeat (3) @(posedge core_clk);
+    #1;
     rst_n = 1'b1;
     @(posedge core_clk);
 
@@ -351,6 +365,7 @@ module portfolio_state_tb
     check_hex("T13 short 2 Cash", m_portfolio_state.available_cash, 64'sd28_010_400_000);
 
     // The bus goes idle at zero, so the odd low bits of the last trade fall
+    #1;
     s_axis_tx_tdata = '0;
     repeat (2) @(posedge core_clk);
 

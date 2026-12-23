@@ -11,6 +11,8 @@
 //   a_no_rd_empty  no read while empty, the read would return a stale word
 //   a_wgray_1bit   the write Gray pointer changes by at most one bit per wr_clk
 //   a_rgray_1bit   the read Gray pointer changes by at most one bit per rd_clk
+//   a_write_sync   the read pointer goes through both write side synchroniser stages
+//   a_read_sync    the write pointer goes through both read side synchroniser stages
 //
 // A failure prints "[SVA-FAIL]" and run_tb.py fails the bench on it. xsim ignores
 // cover property, so each cover condition is counted in a plain counter and
@@ -30,7 +32,11 @@ module cdc_fifo_sva #(
   input logic              rd_en,
   input logic              rd_empty,
   input logic [ADDR_W:0]   wgray,
-  input logic [ADDR_W:0]   rgray
+  input logic [ADDR_W:0]   rgray,
+  input logic [ADDR_W:0]   wq1_rgray,
+  input logic [ADDR_W:0]   wq2_rgray,
+  input logic [ADDR_W:0]   rq1_wgray,
+  input logic [ADDR_W:0]   rq2_wgray
 );
 
   a_no_wr_full: assert property (@(posedge wr_clk) disable iff (!wr_rst_n)
@@ -48,6 +54,14 @@ module cdc_fifo_sva #(
   a_rgray_1bit: assert property (@(posedge rd_clk) disable iff (!rd_rst_n)
       $countones(rgray ^ $past(rgray)) <= 1)
     else $error("[SVA-FAIL] cdc_fifo.a_rgray_1bit: rgray changed by more than one bit");
+
+  a_write_sync: assert property (@(posedge wr_clk) disable iff (!wr_rst_n)
+      wq2_rgray == $past(wq1_rgray))
+    else $error("[SVA-FAIL] cdc_fifo.a_write_sync: wq2_rgray is not wq1_rgray one cycle later");
+
+  a_read_sync: assert property (@(posedge rd_clk) disable iff (!rd_rst_n)
+      rq2_wgray == $past(rq1_wgray))
+    else $error("[SVA-FAIL] cdc_fifo.a_read_sync: rq2_wgray is not rq1_wgray one cycle later");
 
   // Cover counters. The FIFO filled, ran empty after data, and both pointers moved.
   int unsigned c_full       = 0;

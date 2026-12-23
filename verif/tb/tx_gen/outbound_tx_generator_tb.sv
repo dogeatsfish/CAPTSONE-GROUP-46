@@ -17,8 +17,10 @@
 //   T2  A sell of MSFT, the next UserRefNum and a different side and symbol
 //   T3  No room in the TX FIFO, the generator stalls and starts when room appears
 //   T4  All trade fields at their largest and the timestamp wrapped, so the latency wraps
+//   T5  Four trades behind each other with valid held, each waits for the frame before it
+//   T6  High UserRefNum and identification values, forced into the counters while idle
 //
-// Clock is core_clk. A packet is 77 bytes and the run ends after a few hundred cycles.
+// Clock is core_clk. A packet is 77 bytes and the run ends after about two thousand cycles.
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -44,6 +46,13 @@ module outbound_tx_generator_tb
   localparam logic [7:0]  OUCH_TYPE_O = 8'h4F;  // Enter Order
   localparam logic [7:0]  SIDE_BUY    = 8'h42;  // 'B'
   localparam logic [7:0]  SIDE_SELL   = 8'h53;  // 'S'
+
+  // Sizes of the frame monitor, T5 and T6
+  localparam int FRAME_SLOTS   = 32;           // frames the monitor can hold
+  localparam int QUEUED_TRADES = 4;            // trades T5 sends behind each other
+  localparam int BURST_TRADES  = 4;            // trades T6 sends from each start point
+  localparam int WAIT_LIMIT    = 4 * PKT_LEN;  // most cycles a wait for one frame may take
+  localparam int SETTLE_CYCLES = 4;            // the checksum pipeline after a force
 
   // Clock, reset and the DUT ports
   logic core_clk;
@@ -189,6 +198,63 @@ module outbound_tx_generator_tb
   int         tlast_count;      // cycles with tlast high
   int         tlast_pos;        // byte index of the tlast, -1 if none
 
+  // Every frame the DUT sends, stored as it ends, apart from the capture of run_trade
+  logic [7:0] frame_bytes  [0:FRAME_SLOTS-1][0:127];  // bytes of each finished frame
+  int         frame_length [0:FRAME_SLOTS-1];         // its length
+  int         frame_tlasts [0:FRAME_SLOTS-1];         // cycles with tlast high
+  int         frame_last   [0:FRAME_SLOTS-1];         // byte index of the tlast, -1 if none
+  int         frames_seen = 0;                        // frames finished
+
+  // The frame being collected
+  logic [7:0] monitor_bytes [0:127];
+  int         monitor_length = 0;
+  int         monitor_tlasts = 0;
+  int         monitor_last   = -1;
+
+  // A frame ends at the first cycle without valid
+  always @(negedge core_clk) begin
+    if (core_rst_n && m_axis_tvalid) begin
+      if (monitor_length < 128) begin
+        monitor_bytes[monitor_length] = m_axis_tdata;
+      end
+      if (m_axis_tlast) begin
+        monitor_tlasts++;
+        monitor_last = monitor_length;
+      end
+      monitor_length++;
+    end else if (monitor_length > 0) begin
+      if (frames_seen < FRAME_SLOTS) begin
+        frame_bytes[frames_seen]  = monitor_bytes;
+        frame_length[frames_seen] = monitor_length;
+        frame_tlasts[frames_seen] = monitor_tlasts;
+        frame_last[frames_seen]   = monitor_last;
+      end
+      frames_seen++;
+      monitor_length = 0;
+      monitor_tlasts = 0;
+      monitor_last   = -1;
+    end
+  end
+
+  // Waits until the monitor has finished this many frames
+  task automatic wait_frames(input string label, input int count);
+    int waited;
+    waited = 0;
+    while (frames_seen < count && waited < count * WAIT_LIMIT) begin
+      @(negedge core_clk);
+      waited++;
+    end
+    check_int({label, " frames finished"}, int'(frames_seen >= count), 1);
+  endtask
+
+  // Moves a frame of the monitor into the capture that verify_packet reads
+  task automatic load_frame(input int slot);
+    capture     = frame_bytes[slot];
+    capture_len = frame_length[slot];
+    tlast_count = frame_tlasts[slot];
+    tlast_pos   = frame_last[slot];
+  endtask
+
   // Drives one trade and captures the whole packet. Returns the timestamp the DUT sampled at accept.
   task automatic run_trade(input  logic        trade_is_buy,
                            input  logic [15:0] trade_timestamp,
@@ -304,6 +370,44 @@ module outbound_tx_generator_tb
   logic [15:0] accept_timestamp;
   logic [15:0] exp_latency;
 
+  // Values T6 forces into the counters. A force keeps reading them, so they are not task variables.
+  logic [15:0] forced_ident;
+  logic [31:0] forced_ref;
+
+  // Loads both frame counters while the DUT is idle, then sends and compares BURST_TRADES
+  task automatic send_from(input string label, input logic [15:0] start_ident,
+                           input logic [31:0] start_ref);
+    logic [15:0] ident;
+    logic [31:0] user_ref;
+    logic [15:0] sent_accept;
+    logic [15:0] latency;
+
+    $display("\n[%s] identification from 0x%04h, UserRefNum from 0x%08h", label, start_ident,
+             start_ref);
+
+    // A released register keeps the forced value
+    forced_ident = start_ident;
+    forced_ref   = start_ref;
+    @(negedge core_clk);
+    force dut.ip_ident_q     = forced_ident;
+    force dut.user_ref_num_q = forced_ref;
+    @(posedge core_clk);
+    @(negedge core_clk);
+    release dut.ip_ident_q;
+    release dut.user_ref_num_q;
+    repeat (SETTLE_CYCLES) @(posedge core_clk);
+
+    for (int unsigned number = 0; number < BURST_TRADES; number++) begin
+      ident    = start_ident + 16'(number);
+      user_ref = start_ref + 32'(number);
+      run_trade(1'b1, 16'd9, 64'h4D53_4654_2020_2020, 32'd100, 32'd200, sent_accept);
+      latency = sent_accept - 16'd9;
+      build_expected(1'b1, 64'h4D53_4654_2020_2020, 32'd100, 32'd200, user_ref, ident, latency,
+                     exp);
+      verify_packet($sformatf("%s trade %0d", label, number), exp, ident);
+    end
+  endtask
+
   initial begin
     s_axis_trade_tdata  = '0;
     s_axis_trade_tuser  = 1'b0;
@@ -373,6 +477,9 @@ module outbound_tx_generator_tb
       int     bytes_while_full;
       logic   ready_while_full;
       logic   started_after_room;
+      int     frames_before;
+
+      logic [15:0] stall_accept;  // timestamp the DUT samples at the accept
 
       stall_trade.timestamp = 16'd0;
       stall_trade.ticker    = 64'h4747_4C45_2020_2020;  // "GGLE"
@@ -400,7 +507,11 @@ module outbound_tx_generator_tb
       check_int("no bytes emitted while FIFO full", bytes_while_full,       0);
 
       // Open room. The pending trade must now be accepted and streamed.
-      fifo_has_room      = 1'b1;
+      frames_before = frames_seen;
+      fifo_has_room = 1'b1;
+      #1;
+      check_int("tready once room appears", int'(s_axis_trade_tready), 1);
+      stall_accept       = timestamp_now;  // the value the DUT samples at the next posedge
       started_after_room = 1'b0;
       repeat (10) begin
         @(negedge core_clk);
@@ -416,6 +527,14 @@ module outbound_tx_generator_tb
       s_axis_trade_tuser  = 1'b0;
       repeat (PKT_LEN + 8) @(negedge core_clk);
       check_int("tready restored after frame", int'(s_axis_trade_tready), 1);
+
+      // The latency counts from the accept, not from when the trade first waited
+      wait_frames("T3", frames_before + 1);
+      load_frame(frames_before);
+      exp_latency = stall_accept - stall_trade.timestamp;
+      build_expected(1'b1, stall_trade.ticker, stall_trade.quantity, stall_trade.price,
+                     32'd3, 16'd2, exp_latency, exp);
+      verify_packet("T3 Enter/BUY after the stall", exp, 16'd2);
     end
 
     // T4. Every field at its largest. The ticker, quantity, price and trade timestamp are all ones,
@@ -432,6 +551,73 @@ module outbound_tx_generator_tb
     verify_packet("T4 Enter/BUY all-ones fields", exp, 16'd3);
     check_int("T4 UserRefNum", int'({capture[29], capture[30], capture[31], capture[32]}), 4);
     check_int("T4 latency field", int'({capture[75], capture[76]}), int'(exp_latency));
+
+    // T5. A real gateway puts the next trade on the bus in the cycle after an accept and holds
+    // it. UserRefNum is 5 to 8 and the identification is 4 to 7.
+    $display("\n[T5] %0d trades behind each other", QUEUED_TRADES);
+    begin
+      trade_t      queued        [0:QUEUED_TRADES-1];
+      logic        queued_buy    [0:QUEUED_TRADES-1];
+      logic [15:0] queued_accept [0:QUEUED_TRADES-1];
+      trade_t      spare;  // on the bus after the last accept, never valid
+      int          frames_before;
+      int          waited;
+
+      for (int unsigned number = 0; number < QUEUED_TRADES; number++) begin
+        queued[number].timestamp = 16'h0100 * 16'(number + 1);
+        queued[number].ticker    = 64'h4141_504C_2020_2020 + 64'h0101_0101_0000_0000 * 64'(number);
+        queued[number].quantity  = 32'h0102_0304 + 32'h1111_1111 * 32'(number);
+        queued[number].price     = 32'h0506_0708 + 32'h2121_2121 * 32'(number);
+        queued_buy[number]       = !number[0];
+      end
+      spare.timestamp = 16'h7777;
+      spare.ticker    = 64'h5A5A_5A5A_5A5A_5A5A;
+      spare.quantity  = 32'hDEAD_BEEF;
+      spare.price     = 32'hCAFE_F00D;
+
+      frames_before = frames_seen;
+      @(negedge core_clk);
+      for (int unsigned number = 0; number < QUEUED_TRADES; number++) begin
+        s_axis_trade_tdata  = queued[number];
+        s_axis_trade_tuser  = queued_buy[number];
+        s_axis_trade_tvalid = 1'b1;
+        #1;
+        waited = 0;
+        while (!s_axis_trade_tready && waited < WAIT_LIMIT) begin
+          @(negedge core_clk);
+          #1;
+          waited++;
+        end
+        check_int("T5 trade accepted", int'(s_axis_trade_tready), 1);
+        queued_accept[number] = timestamp_now;  // the value the DUT samples at the next posedge
+        @(posedge core_clk);
+        @(negedge core_clk);
+      end
+      s_axis_trade_tdata  = spare;
+      s_axis_trade_tuser  = 1'b1;
+      s_axis_trade_tvalid = 1'b0;
+
+      wait_frames("T5", frames_before + QUEUED_TRADES);
+      for (int unsigned number = 0; number < QUEUED_TRADES; number++) begin
+        load_frame(frames_before + int'(number));
+        exp_latency = queued_accept[number] - queued[number].timestamp;
+        build_expected(queued_buy[number], queued[number].ticker, queued[number].quantity,
+                       queued[number].price, 32'd5 + 32'(number), 16'd4 + 16'(number),
+                       exp_latency, exp);
+        verify_packet($sformatf("T5 trade %0d", number), exp, 16'd4 + 16'(number));
+      end
+      repeat (3) @(negedge core_clk);
+      check_int("T5 no frame for the trade that was never valid", frames_seen,
+                frames_before + QUEUED_TRADES);
+      s_axis_trade_tdata = '0;
+      s_axis_trade_tuser = 1'b0;
+    end
+
+    // T6. Counter values that carry past 12 and 16 bits, and header sums that gain a carry or
+    // whose identification wraps to 0
+    send_from("T6 low", 16'h0FFF, 32'h0000_0FFF);
+    send_from("T6 carry", 16'hB94B, 32'h0000_FFFE);
+    send_from("T6 wrap", 16'hFFFE, 32'h00FF_FFFE);
 
     // tlast was never high without tvalid, in any idle or stalled cycle above
     check_int("no tlast while idle", tlast_idle_count, 0);

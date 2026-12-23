@@ -21,7 +21,10 @@
 //   R3  the TX FIFO never overflows
 //   R4  the timestamp wrap flag agrees with the elapsed time
 //   R5  the replay produces at least one OUCH order
-//   R6  every OUCH frame decodes cleanly, its quantity and latency are in range, UserRefNum rises
+//   R6  every OUCH frame decodes cleanly, its quantity and latency bound are met, and it carries
+//       the side, quantity, symbol, price, UserRefNum and latency of the accepted order
+//   R7  no accepted order is left without a frame
+//   R8  the cash and positions of the portfolio match the accepted orders
 //
 // A frame that fails a check prints [FAIL] with its index.
 // The replay is 400 market events in 50 frames, and a 500 ms watchdog stops a hung run.
@@ -38,6 +41,8 @@ module commontrader_replay_tb
   // Stimulus files, overridden by the plusargs +FRAMES, +LENS and +TOB
   localparam int MAX_BYTES  = 8388608;
   localparam int MAX_FRAMES = 16384;
+
+  localparam logic [63:0] REPLAY_CASH = 64'd100_000_000_000;  // starting cash of the DUT build
 
   string frames_path = "verif/build/replay/replay_frames.hex";  // every frame, byte by byte
   string lens_path   = "verif/build/replay/replay_lens.hex";    // length of each frame in bytes
@@ -94,7 +99,7 @@ module commontrader_replay_tb
     .ENGINE_RATE_LIMIT(1000),
     .RISK_RATE_TOKENS(1000),
     .RISK_RATE_PERIOD(25_000),
-    .TOP_INITIAL_CASH(64'd100_000_000_000),
+    .TOP_INITIAL_CASH(REPLAY_CASH),
     .SIM_FAST_TIMERS(1'b1)  // reset timers in microseconds, clk_rst_gen_tb covers the real ones
   ) dut (
     .sys_clk_p        (sys_clk_p),
@@ -147,13 +152,12 @@ module commontrader_replay_tb
 
   // Egress capture. The monitor collects every frame at the RGMII TX pins for R5 and R6.
   rgmii_tx_monitor u_txmon (
-    .clk    (rgmii_rx_clk),
+    .clk    (rgmii_tx_clk),
     .txd    (rgmii_txd),
     .tx_ctl (rgmii_tx_ctl)
   );
 
   int unsigned frame_defects = 0;  // OUCH frames with at least one failed check
-  int unsigned last_userref  = 0;  // UserRefNum of the previous OUCH frame
 
   // Upper edge of the latency window, set in the main process. The gateway holds an order until
   // its frame is judged good, so the latency from the parser stamp includes the rest of the frame.
@@ -162,9 +166,15 @@ module commontrader_replay_tb
   // Per-order latency bound taken from the order's own frame
   lat_tracker lat = new();
 
+  // Each accepted order, compared with its frame at the pins
+  order_scoreboard orders = new(longint'(REPLAY_CASH));
+
   always @(negedge dut.core_clk) begin
     if (dut.core_rst_n) begin
       lat.clk(dut.tx_tvalid, dut.trade_tready, $realtime);
+      if (dut.tx_tvalid && dut.trade_tready) begin
+        orders.accept(trade_t'(dut.tx_tdata), dut.tx_tuser, dut.timestamp_now);
+      end
     end
   end
 
@@ -175,6 +185,7 @@ module commontrader_replay_tb
     string       errs[$];
     string       sym;
     string       lat_msg;
+    string       order_msg;
     while (u_txmon.frames.size() > 0) begin
       fr = u_txmon.frames.pop_front();
       orders_out++;
@@ -187,11 +198,10 @@ module commontrader_replay_tb
           errs.push_back($sformatf("quantity %0d above LOT_SIZE %0d", o.qty, LOT_SIZE));
         end
         checks++;
-        if (o.userref <= last_userref) begin
-          errs.push_back($sformatf("UserRefNum %0d did not advance past %0d",
-                                   o.userref, last_userref));
+        order_msg = orders.check(o);
+        if (order_msg != "") begin
+          errs.push_back(order_msg);
         end
-        last_userref = o.userref;
         checks++;
         if (int'(o.latency) < LAT_MIN || int'(o.latency) > lat_max_held) begin
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
@@ -204,6 +214,7 @@ module commontrader_replay_tb
         end
       end else begin
         lat.skip();
+        orders.skip();
       end
 
       if (errs.size() != 0) begin
@@ -291,11 +302,12 @@ module commontrader_replay_tb
     end
   endtask
 
-  // Main process. Loads the files, replays every frame, then runs the tests R1 to R6.
+  // Main process. Loads the files, replays every frame, then runs the tests R1 to R8.
   initial begin
     int      offset;
     int      exp_wrap;
     realtime start_time;
+    string   portfolio_msg;
 
     plusarg_found = $value$plusargs("FRAMES=%s", frames_path);
     plusarg_found = $value$plusargs("LENS=%s",   lens_path);
@@ -454,6 +466,11 @@ module commontrader_replay_tb
 
     // R6. No OUCH frame had a defect
     check_int("R6 OUCH frames with a defect",        frame_defects,          0);
+
+    // R7 and R8. Every accepted order left as a frame, and the portfolio agrees with them
+    check_int("R7 accepted orders without a frame",  orders.waiting(),       0);
+    portfolio_msg = orders.portfolio_error(dut.portfolio);
+    check("R8 portfolio matches the accepted orders", portfolio_msg == "", portfolio_msg);
 
     $display("\n==============================================================");
     $display("  commontrader_replay_tb : %0d checks, %0d failures", checks, errors);

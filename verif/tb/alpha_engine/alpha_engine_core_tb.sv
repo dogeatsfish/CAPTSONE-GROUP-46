@@ -3,11 +3,12 @@
 //
 // Unit test of alpha_engine_core, for both required strategies (FS-7).
 //
-// Three DUTs see the same top of book inputs. dut_ema and dut_rl run the EMA mean
+// Four DUTs see the same top of book inputs. dut_ema, dut_rl and dut_built run the EMA mean
 // reversion strategy and dut_spread runs the pairs spread strategy on assets 0 and 1.
-// dut_rl has a RATE_LIMIT cooldown. The bench drives one tob_updated pulse at a time,
-// drains the pipeline and checks the orders the monitors captured. An order is issued
-// only if its strobe is at least RATE_LIMIT + 4 cycles after the previous one.
+// dut_rl has a short RATE_LIMIT cooldown and dut_built the cooldown of the built chip. The
+// bench drives one tob_updated pulse at a time, drains the pipeline and checks the orders the
+// monitors captured. An order is issued only if its strobe is at least RATE_LIMIT + 4 cycles
+// after the previous one.
 //
 // Tests
 //   A1-A2  priming sample and a flat market inside the threshold emit nothing
@@ -19,6 +20,7 @@
 //   B5     an order caused by a PAIR_B update carries the timestamp of PAIR_B
 //   C1-C5  cooldown blocks inside it, issues at RATE_LIMIT + 4 cycles, is per asset, counts
 //          cycles not timestamps, RATE_LIMIT 0 issues back-to-back
+//   C6     the cooldown of the built chip blocks and issues at the same two distances
 //   D1     a BUY needs available cash
 //   D2     the order carries the ticker of an asset no other test trades
 //   D3     a delta of exactly THRESHOLD is not a sell, one more is
@@ -27,7 +29,7 @@
 //          quantity has only high bits set
 //   F1-F2  a held inventory leans the signal but does not move the EMA average
 //
-// Clock is core_clk. The run takes about 9 us of simulated time.
+// Clock is core_clk. The run takes about 0.35 ms of simulated time, most of it in C6.
 //==============================================================================
 
 `timescale 1ns/1ps
@@ -40,6 +42,8 @@ module alpha_engine_core_tb
   localparam int EMA_SHIFT = 4;
   localparam int THRESHOLD = 100;
   localparam int RL        = 40;  // RATE_LIMIT of dut_rl
+
+  localparam int BUILT_RATE_LIMIT = 25_000;  // equals ENGINE_RATE_LIMIT of commontrader_top
 
   localparam logic [63:0] TICKER_AAPL = "AAPL    ";
   localparam logic [63:0] TICKER_MSFT = "MSFT    ";
@@ -93,6 +97,13 @@ module alpha_engine_core_tb
   logic [DEPTH_ADDR_W-1:0] rl_rd_addr;
   logic                    rl_rd_en;
 
+  // Outputs of dut_built
+  logic [TRADE_W-1:0]      built_tdata;
+  logic                    built_tuser;
+  logic                    built_tvalid;
+  logic [DEPTH_ADDR_W-1:0] built_rd_addr;
+  logic                    built_rd_en;
+
   // EMA DUT with a cooldown
   alpha_engine_core #(
     .EMA_SHIFT(EMA_SHIFT), .THRESHOLD(THRESHOLD),
@@ -108,6 +119,23 @@ module alpha_engine_core_tb
     .depth_rd_addr(rl_rd_addr), .depth_rd_en(rl_rd_en), .depth_rd_data(64'd0),
     .m_axis_order_tdata(rl_tdata), .m_axis_order_tuser(rl_tuser),
     .m_axis_order_tvalid(rl_tvalid)
+  );
+
+  // EMA DUT with the cooldown of the built chip
+  alpha_engine_core #(
+    .EMA_SHIFT(EMA_SHIFT), .THRESHOLD(THRESHOLD),
+    .STRATEGY_SEL(0), .PAIR_A(0), .PAIR_B(1), .LOT_SIZE(LOT_SIZE),
+    .RATE_LIMIT(BUILT_RATE_LIMIT)
+  ) dut_built (
+    .core_clk(core_clk), .core_rst_n(core_rst_n),
+    .tob_bid_price(tob_bid_price), .tob_bid_qty(tob_bid_qty),
+    .tob_ask_price(tob_ask_price), .tob_ask_qty(tob_ask_qty),
+    .tob_timestamp(tob_timestamp), .tob_updated(tob_updated),
+    .book_busy(book_busy),
+    .portfolio_state(mock_portfolio_state),
+    .depth_rd_addr(built_rd_addr), .depth_rd_en(built_rd_en), .depth_rd_data(64'd0),
+    .m_axis_order_tdata(built_tdata), .m_axis_order_tuser(built_tuser),
+    .m_axis_order_tvalid(built_tvalid)
   );
 
   // EMA DUT with no cooldown
@@ -154,9 +182,13 @@ module alpha_engine_core_tb
   trade_t rl_order     [0:63];
   logic   rl_dir       [0:63];
   int     rl_count;
+  trade_t built_order  [0:63];
+  logic   built_dir    [0:63];
+  int     built_count;
 
-  int rl_start;   // rl_count at the start of a test
-  int ema_start;  // ema_count at the start of a test
+  int rl_start;     // rl_count at the start of a test
+  int ema_start;    // ema_count at the start of a test
+  int built_start;  // built_count at the start of a test
 
   // Order monitors, one per DUT
   always @(posedge core_clk) begin
@@ -164,6 +196,11 @@ module alpha_engine_core_tb
       rl_order[rl_count] = trade_t'(rl_tdata);
       rl_dir[rl_count]   = rl_tuser;
       rl_count           = rl_count + 1;
+    end
+    if (core_rst_n && built_tvalid) begin
+      built_order[built_count] = trade_t'(built_tdata);
+      built_dir[built_count]   = built_tuser;
+      built_count              = built_count + 1;
     end
     if (core_rst_n && ema_tvalid) begin
       ema_order[ema_count] = trade_t'(ema_tdata);
@@ -250,6 +287,7 @@ module alpha_engine_core_tb
     ema_count    = 0;
     spread_count = 0;
     rl_count     = 0;
+    built_count  = 0;
 
     core_rst_n = 1'b0;
     repeat (5) @(posedge core_clk);
@@ -411,6 +449,20 @@ module alpha_engine_core_tb
       buy_strobe(3, 16'h5000 + 16'(k), (k == 3) ? 100 : 7);
     end
     check_int("C5 RATE_LIMIT=0 back-to-back all issue", ema_count - ema_start, 4);
+
+    // C6. The test of C2 with the cooldown of the built chip. Earlier strobes may have started
+    // it, so it is waited out first.
+    repeat (BUILT_RATE_LIMIT + 4) @(negedge core_clk);
+    built_start = built_count;
+    buy_strobe(3, 16'h5100, BUILT_RATE_LIMIT + 3);
+    buy_strobe(3, 16'h5101, 100);
+    check_int("C6 built cooldown, +3 cycles past it is blocked", built_count - built_start, 1);
+    built_start = built_count;
+    buy_strobe(3, 16'h5102, BUILT_RATE_LIMIT + 4);
+    buy_strobe(3, 16'h5103, 100);
+    check_int("C6 built cooldown, +4 cycles past it is issued", built_count - built_start, 2);
+    expect_order("C6 second order", built_order[built_start + 1], built_dir[built_start + 1],
+                 DIR_BUY, 32'd105, 32'd100, TICKER_GOOG, 16'h5103);
 
     // Phase D. Cash gate. Asset 4 still gives dut_ema a buy signal, mid 100 against a high average.
     $display("\n[D] A BUY needs available_cash > 0");

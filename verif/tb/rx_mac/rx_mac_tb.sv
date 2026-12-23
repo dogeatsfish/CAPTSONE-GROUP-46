@@ -18,8 +18,12 @@
 //            no output, the error flag clears before the next good frame
 //   T16-T17  EtherType with one byte wrong is dropped, preamble pattern with RXDV low is ignored
 //   T18      a wrong SFD after a full preamble gives no frame, and the MAC recovers
+//   T19-T20  a CRC register wrong in any one bit, or any one flipped data bit, ends the frame bad
+//   T21      a reset at any point while the payload streams, then a good frame
+//   T22      a reset released in the middle of a frame streams nothing of it
 //
-// Clock is the 125 MHz RGMII RX clock. The bench ends by itself after about 20 us.
+// Clock is the 125 MHz RGMII RX clock. The bench ends by itself after about 130 us, and a
+// watchdog stops it at 2 ms.
 // See setup/README.md, "Ethernet pin timing".
 //==============================================================================
 
@@ -185,7 +189,9 @@ module tb_rx_mac_core();
     input int          rxer_byte       = -1,        // header or payload byte sent with RXER, -1 for none
     input int          trunc_bytes     = -1,        // header and payload bytes sent with no FCS, -1 for all
     input int          rxer_pre        = -1,        // preamble or SFD byte sent with RXER, -1 for none
-    input logic [7:0]  sfd             = 8'hD5      // the byte sent after the preamble
+    input logic [7:0]  sfd             = 8'hD5,     // the byte sent after the preamble
+    input logic [31:0] fcs_flip        = '0,        // XORed onto the FCS
+    input int          data_flip       = -1         // data bit flipped after the FCS, -1 for none
   );
     byte         frame_data[];
     int          frame_len;
@@ -215,6 +221,12 @@ module tb_rx_mac_core();
     if (corrupt_crc) begin
       fcs = ~fcs;
     end
+    fcs = fcs ^ fcs_flip;
+
+    // Bit k is bit k%8 of byte k/8
+    if (data_flip >= 0) begin
+      frame_data[data_flip / 8] = frame_data[data_flip / 8] ^ byte'(8'h01 << (data_flip % 8));
+    end
 
     send_count = (trunc_bytes >= 0 && trunc_bytes < frame_len) ? trunc_bytes : frame_len;
 
@@ -239,6 +251,30 @@ module tb_rx_mac_core();
       send_byte(fcs[31:24]);
     end
   endtask
+
+  // The FCS change that leaves the CRC register wrong in one bit only. The register after the
+  // four FCS bytes is 32 shifts of the register XOR the FCS, so this runs those shifts backwards.
+  function automatic logic [31:0] fcs_flip_for(input int unsigned residue_bit);
+    logic [31:0] c;
+    logic        top;
+    c = 32'd1 << residue_bit;
+    for (int unsigned step = 0; step < 32; step++) begin
+      top = c[31];
+      c   = top ? (c ^ 32'hEDB88320) : c;
+      c   = {c[30:0], top};
+    end
+    return c;
+  endfunction
+
+  // 32 forward shifts of the reflected CRC register, with no data
+  function automatic logic [31:0] crc_shift32(input logic [31:0] value);
+    logic [31:0] c;
+    c = value;
+    for (int unsigned step = 0; step < 32; step++) begin
+      c = c[0] ? ((c >> 1) ^ 32'hEDB88320) : (c >> 1);
+    end
+    return c;
+  endfunction
 
   int frame_num = 0;  // frames sent through send_frame
 
@@ -513,6 +549,134 @@ module tb_rx_mac_core();
     send_expect_nothing("T-o SFD 0x5D", payload_3, 16'h0800, 0, -1, -1, 8'h5D);  // nibbles swapped
     send_frame(payload_1, 0, 7);
 
+    // T19. The CRC register ends wrong in exactly one bit, for each of the 32 bits
+    $display("\n---> Test 19 (T-p): CRC register wrong in one bit");
+    begin
+      int          wrong_inverse;
+      int          not_bad;
+      logic [31:0] flip;
+      logic [31:0] shifted;
+
+      wrong_inverse = 0;
+      not_bad       = 0;
+      for (int unsigned residue_bit = 0; residue_bit < 32; residue_bit++) begin
+        flip    = fcs_flip_for(residue_bit);
+        shifted = crc_shift32(flip);
+        if (shifted !== (32'd1 << residue_bit)) begin
+          wrong_inverse++;
+        end
+
+        arm_recorder();
+        tx_frame(payload_1, .fcs_flip(flip));
+        send_idle(12);
+        repeat (4) @(posedge rgmii_rx_clk);
+        if (!(tlast_count == 1 && tuser_first == 1)) begin
+          not_bad++;
+          $display("       residue bit %0d not reported bad", residue_bit);
+        end
+      end
+      check_int("T-p FCS flips invert the CRC shift", wrong_inverse, 0);
+      check_int("T-p every one-bit residue ends bad", not_bad, 0);
+    end
+
+    // T20. One data bit flips after the FCS is computed, as a noisy cable makes. The EtherType
+    // bytes 12 and 13 are left out, since a flip there drops the frame.
+    $display("\n---> Test 20 (T-q): one flipped data bit");
+    begin
+      int not_bad;
+      not_bad = 0;
+      for (int unsigned bit_idx = 0; bit_idx < 8 * (14 + 32'(payload_1.size())); bit_idx++) begin
+        if (bit_idx / 8 != 12 && bit_idx / 8 != 13) begin
+          arm_recorder();
+          tx_frame(payload_1, .data_flip(int'(bit_idx)));
+          send_idle(12);
+          repeat (4) @(posedge rgmii_rx_clk);
+          if (!(tlast_count == 1 && tuser_first == 1)) begin
+            not_bad++;
+            $display("       data bit %0d not reported bad", bit_idx);
+          end
+        end
+      end
+      check_int("T-q every flipped data bit ends bad", not_bad, 0);
+    end
+
+    // T21. A reset after each number of header and payload bytes, from the first streamed byte on
+    $display("\n---> Test 21 (T-r): reset while the payload streams");
+    begin
+      int bad_cuts;
+      int streaming_cuts;  // cuts where tvalid was high when the reset hit
+      bit bad;
+
+      bad_cuts       = 0;
+      streaming_cuts = 0;
+      for (int unsigned cut = 19; cut < 14 + 32'(payload_big.size()); cut++) begin
+        bad = 1'b0;
+        tx_frame(payload_big, .trunc_bytes(int'(cut)));
+        if (m_axis_tvalid) begin
+          streaming_cuts++;
+        end
+        rgmii_rst_n  = 0;
+        rgmii_rxd    = 0;
+        rgmii_rx_ctl = 0;
+        @(negedge rgmii_rx_clk);
+        if (m_axis_tvalid !== 1'b0 || m_axis_tlast !== 1'b0 || m_axis_tuser !== 1'b0) begin
+          bad = 1'b1;
+        end
+        repeat (3) @(posedge rgmii_rx_clk);
+        #2;
+        rgmii_rst_n = 1;
+        arm_recorder();
+        repeat (4) @(posedge rgmii_rx_clk);
+        if (rx_idx != 0 || tlast_count != 0) begin
+          bad = 1'b1;
+        end
+
+        tx_frame(payload_2);
+        send_idle(12);
+        repeat (4) @(posedge rgmii_rx_clk);
+        payload_mismatches = 0;
+        for (int unsigned byte_idx = 0; byte_idx < 32'(payload_2.size()); byte_idx++) begin
+          if (byte_idx < 32'(rx_idx) && rx_buf[byte_idx] !== payload_2[byte_idx]) begin
+            payload_mismatches++;
+          end
+        end
+        if (rx_idx != payload_2.size() || payload_mismatches != 0) begin
+          bad = 1'b1;
+        end
+        if (tlast_count != 1 || tuser_first != 0 || tuser_off_count != 0) begin
+          bad = 1'b1;
+        end
+
+        if (bad) begin
+          bad_cuts++;
+          $display("       bad after a reset at cut %0d", cut);
+        end
+      end
+      check_int("T-r every reset leaves the MAC clean", bad_cuts, 0);
+      check_min("T-r resets that hit a streaming frame", streaming_cuts, 30);
+    end
+
+    // T22. The reset is released while the frame is still arriving, as when the link returns
+    // while the host sends
+    $display("\n---> Test 22 (T-s): reset released in the middle of a frame");
+    fork
+      tx_frame(payload_big);
+      begin
+        repeat (20) @(posedge rgmii_rx_clk);
+        #2;
+        rgmii_rst_n = 0;
+        repeat (6) @(posedge rgmii_rx_clk);
+        #2;
+        rgmii_rst_n = 1;
+        arm_recorder();
+      end
+    join
+    send_idle(12);
+    repeat (4) @(posedge rgmii_rx_clk);
+    check_int("T-s no tvalid after the release", rx_idx, 0);
+    check_int("T-s no tlast after the release", tlast_count, 0);
+    send_frame(payload_2, 0, 7);  // the MAC is still healthy
+
     $display("\n=================================================");
     $display("  tb_rx_mac_core : %0d checks, %0d failures", checks, errors);
     if (errors == 0) begin
@@ -521,6 +685,14 @@ module tb_rx_mac_core();
       $display("  RESULT: %0d FAILURE(S)", errors);
     end
     $display("=================================================");
+    $finish;
+  end
+
+  // Watchdog
+  initial begin
+    #2_000_000;
+    $display("  [FAIL] watchdog timeout");
+    $display("  tb_rx_mac_core : %0d checks, %0d failures", checks, errors + 1);
     $finish;
   end
 

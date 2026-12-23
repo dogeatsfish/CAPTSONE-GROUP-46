@@ -42,7 +42,7 @@ jobs:
           - part: risk_gateway_crv
             cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 risk_gateway_crv +NORD=30000
           - part: integration_crv
-            cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 integration_crv +NPKT_A=800 +NPKT_B=200 +NPKT_C=300
+            cmd: python3 verif/run_tb.py --sim verilator --random-seeds 100 -j 4 integration_crv +NPKT_A=800 +NPKT_B=200 +NPKT_C=300 +NRST=80
           - part: mutants
             cmd: python3 verif/mutate.py -j 4
     steps:

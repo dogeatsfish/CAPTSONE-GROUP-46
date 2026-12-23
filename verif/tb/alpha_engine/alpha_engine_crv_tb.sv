@@ -30,6 +30,7 @@
 //
 // Clock is core_clk. A run of the default +NUPD takes about 34,000 cycles.
 // +SEED seeds the run and +NUPD sets the number of updates. The bench prints both.
+// Each seed also draws some of the stimulus weights, the knobs, and the bench prints them.
 //   python verif/run_tb.py alpha_engine_crv +SEED=12345
 // See TODO.md, "Compile API is synthesis-only".
 //==============================================================================
@@ -193,6 +194,32 @@ module alpha_engine_crv_tb
   localparam int WATCHDOG_SPARE_CYCLES = 200_000;   // watchdog cycles beyond the random updates
   localparam int NUM_COVERGROUPS       = 4;         // covergroups in the coverage total
 
+  // The stimulus weights of one seed. The classes below take them as plain members, as xsim
+  // ignores a dist weight when its variable is in another constraint.
+  class knob_draw;
+    rand int unsigned min_gap_weight;     // strobes at the minimum gap, against 50 for short gaps
+    rand int unsigned long_gap_weight;    // strobes after a long gap
+    rand int unsigned several_percent;    // updates that strobe more assets
+    rand int unsigned new_state_percent;  // updates with a new portfolio state
+    rand int unsigned mid_reset_weight;   // updates with a reset, out of 300
+    rand int unsigned jump_weight;        // quotes whose level jumps past THRESHOLD
+    rand int unsigned bid_empty_weight;   // books with an empty bid side
+    rand int unsigned ask_empty_weight;   // books with an empty ask side
+    rand int unsigned crossed_weight;     // crossed books
+
+    // inside is not picked evenly by the Verilator solver, so dist gives each value one weight.
+    // Each knob has its own constraint, as xsim drops a dist weight otherwise.
+    constraint c_min_gap_weight    { min_gap_weight    dist { [10:40] :/ 1 }; }
+    constraint c_long_gap_weight   { long_gap_weight   dist { [10:40] :/ 1 }; }
+    constraint c_several_percent   { several_percent   dist { [5:30] :/ 1 }; }
+    constraint c_new_state_percent { new_state_percent dist { [10:50] :/ 1 }; }
+    constraint c_mid_reset_weight  { mid_reset_weight  dist { [1:4] :/ 1 }; }
+    constraint c_jump_weight       { jump_weight       dist { [2:15] :/ 1 }; }
+    constraint c_bid_empty_weight  { bid_empty_weight  dist { [1:6] :/ 1 }; }
+    constraint c_ask_empty_weight  { ask_empty_weight  dist { [1:6] :/ 1 }; }
+    constraint c_crossed_weight    { crossed_weight    dist { [1:8] :/ 1 }; }
+  endclass
+
   // The random values of one update. xsim ignores a dist weight when its variable is in any other
   // constraint, so each value has its own. Plain random bits come from $urandom instead, which
   // costs no call to Verilator's external solver.
@@ -207,15 +234,26 @@ module alpha_engine_crv_tb
     rand bit          mid_reset;    // a reset of every engine after the strobe
     rand int unsigned reset_delay;  // cycles from the strobe to the reset
 
+    // Weights of this seed, from knob_draw
+    int unsigned min_gap_weight;
+    int unsigned long_gap_weight;
+    int unsigned several_percent;
+    int unsigned new_state_percent;
+    int unsigned mid_reset_weight;
+
     constraint c_asset     { asset     dist { [0:NUM_ASSETS-1] :/ 100 }; }
-    constraint c_several   { several   dist { 1 := 15, 0 := 85 }; }
-    constraint c_gap       { gap       dist { MIN_GAP_CYCLES := 25,
+    constraint c_several   { several   dist { 1 := several_percent,
+                                              0 := 100 - several_percent }; }
+    constraint c_gap       { gap       dist { MIN_GAP_CYCLES := min_gap_weight,
                                               [MIN_GAP_CYCLES+1:BOOK_GAP_CYCLES] :/ 50,
-                                              [BOOK_GAP_CYCLES+1:MAX_GAP_CYCLES] :/ 25 }; }
+                                              [BOOK_GAP_CYCLES+1:MAX_GAP_CYCLES]
+                                                :/ long_gap_weight }; }
     constraint c_busy      { busy      dist { BUSY_NONE := 55, BUSY_ENDED := 20,
                                               BUSY_BLOCKED := 13, BUSY_OTHER := 12 }; }
-    constraint c_new_state { new_state dist { 1 := 25, 0 := 75 }; }
-    constraint c_mid_reset { mid_reset dist { 1 := 1, 0 := 299 }; }
+    constraint c_new_state { new_state dist { 1 := new_state_percent,
+                                              0 := 100 - new_state_percent }; }
+    constraint c_mid_reset { mid_reset dist { 1 := mid_reset_weight,
+                                              0 := 300 - mid_reset_weight }; }
 
     // Busy windows. One that covers a strobe ends before the next strobe.
     constraint c_busy_before { busy_before inside {[1:BOOK_BUSY_CYCLES]}; }
@@ -235,17 +273,25 @@ module alpha_engine_crv_tb
     rand logic [QTY_W-1:0] ask_qty;
     rand shape_e           shape;
 
+    // Weights of this seed, from knob_draw
+    int unsigned jump_weight;
+    int unsigned bid_empty_weight;
+    int unsigned ask_empty_weight;
+    int unsigned crossed_weight;
+
     // The level jumps past THRESHOLD now and then. A rare wide jump most often sends it to an
     // end of the price range.
-    constraint c_jump { jump dist { 0 := 94, [THRESHOLD+1:MAX_JUMP] :/ 5,
+    constraint c_jump { jump dist { 0 := 94, [THRESHOLD+1:MAX_JUMP] :/ jump_weight,
                                     [WIDE_SIGNED:LEVEL_MAX] :/ 1 }; }
 
     // The quotes' distances from the level and from their center, and the book's shape
     constraint c_drift     { drift     inside {[0:MAX_DRIFT]}; }
     constraint c_bid_below { bid_below inside {[0:MAX_HALF_SPREAD]}; }
     constraint c_ask_above { ask_above inside {[0:MAX_HALF_SPREAD]}; }
-    constraint c_shape     { shape     dist { SHAPE_TWO_SIDED := 90, SHAPE_BID_EMPTY := 3,
-                                              SHAPE_ASK_EMPTY := 3, SHAPE_CROSSED := 4 }; }
+    constraint c_shape     { shape     dist { SHAPE_TWO_SIDED := 90,
+                                              SHAPE_BID_EMPTY := bid_empty_weight,
+                                              SHAPE_ASK_EMPTY := ask_empty_weight,
+                                              SHAPE_CROSSED := crossed_weight }; }
 
     // No quantity, less than LOT_SIZE, LOT_SIZE, or more. A rare one is past 16 bits, with a low
     // half below LOT_SIZE or not.
@@ -502,6 +548,7 @@ module alpha_engine_crv_tb
   int unsigned n_depth_bad [NUM_ENGINES]                    = '{default: 0};  // cycles reading depth
 
   // The random objects, created after the seed is set
+  knob_draw   knobs;
   update_draw update_values;
   quote_draw  quote_values;
   state_draw  state_values;
@@ -2218,11 +2265,34 @@ module alpha_engine_crv_tb
     end
   endtask
 
+  // Draws the weights of this seed, prints them and hands them to the draw classes
+  task automatic draw_knobs();
+    if (knobs.randomize() == 0) begin
+      $fatal(1, "knob_draw randomize() failed");
+    end
+    update_values.min_gap_weight    = knobs.min_gap_weight;
+    update_values.long_gap_weight   = knobs.long_gap_weight;
+    update_values.several_percent   = knobs.several_percent;
+    update_values.new_state_percent = knobs.new_state_percent;
+    update_values.mid_reset_weight  = knobs.mid_reset_weight;
+    quote_values.jump_weight        = knobs.jump_weight;
+    quote_values.bid_empty_weight   = knobs.bid_empty_weight;
+    quote_values.ask_empty_weight   = knobs.ask_empty_weight;
+    quote_values.crossed_weight     = knobs.crossed_weight;
+    $display("   gap weights min %0d long %0d, several %0d%%, new state %0d%%, reset %0d/300",
+             knobs.min_gap_weight, knobs.long_gap_weight, knobs.several_percent,
+             knobs.new_state_percent, knobs.mid_reset_weight);
+    $display("   jump weight %0d, empty bid %0d, empty ask %0d, crossed %0d",
+             knobs.jump_weight, knobs.bid_empty_weight, knobs.ask_empty_weight,
+             knobs.crossed_weight);
+  endtask
+
   // Main
   initial begin
     plusarg_found = $value$plusargs("SEED=%d", SEED);
     plusarg_found = $value$plusargs("NUPD=%d", NUPD);
     process::self().srandom(SEED);  // seeds the random objects, which must be created after it
+    knobs         = new();
     update_values = new();
     quote_values  = new();
     state_values  = new();
@@ -2231,6 +2301,7 @@ module alpha_engine_crv_tb
     $display("\n==============================================================");
     $display(" Alpha engine constrained-random bench");
     $display("   seed = %0d, updates = %0d", SEED, NUPD);
+    draw_knobs();
     $display("==============================================================");
 
     // Every book empty, a random price level per asset, no position, the chip's starting cash

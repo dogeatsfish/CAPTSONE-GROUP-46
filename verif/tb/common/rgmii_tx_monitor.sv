@@ -6,11 +6,12 @@
 // RGMII is DDR. The low nibble is on the bus while the clock is high and the high
 // nibble while it is low, so the bus changes on both edges. There is no quiet edge
 // to sample on, so the monitor samples 2 ns into each phase, the middle of a phase
-// at 125 MHz. clk is the clock the DUT's TX path runs on (rgmii_rx_clk in the
-// full-chip benches).
+// at 125 MHz. clk is rgmii_tx_clk, the clock the FPGA sends with its data, because the
+// PHY samples the pins with that clock and a wrong forwarded clock must fail a bench.
 //
 // A frame, with preamble and SFD as the pins carry it, is pushed into frames when
 // TX_CTL drops. The test pops and checks the frames, so this module only writes.
+// Each frame counts the bytes whose TX_CTL was low in the falling phase (TX_ER).
 // n_frames counts every frame seen.
 //==============================================================================
 
@@ -52,6 +53,9 @@ module rgmii_tx_monitor
         cur = new();
       end
       cur.b.push_back({txd, low_nibble});
+      if (!tx_ctl) begin
+        cur.error_bytes++;
+      end
     end else if (cur != null) begin
       cur.t_end = $realtime;
       frames.push_back(cur);

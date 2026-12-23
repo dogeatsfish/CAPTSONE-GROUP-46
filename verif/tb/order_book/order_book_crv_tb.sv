@@ -3,9 +3,13 @@
 //
 // Constrained-random bench of order_book_array against ct_tb_pkg::ref_book.
 //
-// It sends thousands of random updates, 15% of them while the previous one is still in
+// It sends thousands of random updates, some of them while the previous one is still in
 // flight. Stimulus comes from the classes book_kind (weighted choices) and book_body (the
 // fields drawn after). The directed bench order_book_array_tb covers the specific cases.
+//
+// The seed also draws the run's knobs (class book_knobs), such as a price pool that straddles a
+// power of two. Every run has at least one reset with an update in the book, and the book must
+// be empty after it.
 //
 // Checks after every transaction.
 //   C1  every level of the updated asset matches the reference book, both sides
@@ -16,7 +20,8 @@
 //   C8  reduce_miss_count equals the model's count of REDUCE misses
 //   C9  s_axis_tready is low while an update is held against a busy book
 // Checks at the end.
-//   C6  the total of tob_updated pulses equals the top-of-book changes expected
+//   C6  the total of tob_updated pulses equals the top-of-book changes expected, checked
+//       before each reset too
 //   C7  every coverage bin of cg_book was hit. A top-up and a fixed sweep at the end send
 //       directed updates, so no bin depends on the seed.
 //
@@ -37,10 +42,51 @@ module order_book_crv_tb
   int unsigned NTXN = 2000;          // random transactions
   int plusarg_found;  // return of $value$plusargs, which the bench does not need
 
-  localparam int PRICE_TICKS = 24;      // prices per side, more than NUM_LEVELS so books fill
-  localparam int PRICE_BASE  = 10_000;  // price of tick 0
-  localparam int PRICE_STEP  = 10;      // price distance between ticks
-  localparam int MAX_GAP     = 24;      // longest idle gap between updates, in cycles
+  localparam int PRICE_TICKS = 24;  // prices per side, more than NUM_LEVELS so books fill
+  localparam int MAX_GAP     = 24;  // longest idle gap between updates, in cycles
+
+  // Prices of the run, drawn from the seed
+  logic [PRICE_W-1:0] price_base;  // price of tick 0
+  logic [PRICE_W-1:0] price_step;  // price distance between ticks, always even
+
+  // Knobs drawn once per run. The weights are percent, the restart weight is per thousand.
+  class book_knobs;
+    rand int unsigned step;          // price distance between ticks
+    rand int unsigned boundary_bit;  // the price pool straddles 2 to this power
+    rand int unsigned ticks_below;   // ticks of the pool under that power
+    rand int unsigned max_qty;       // largest random quantity
+    rand int unsigned w_add;
+    rand int unsigned w_reduce;
+    rand int unsigned w_b2b;
+    rand int unsigned w_long;
+    rand int unsigned w_overlap;
+    rand int unsigned w_restart;
+
+    // Every knob uses dist, because the solver does not pick evenly from inside
+    constraint c_step    { step dist { 2 := 1, 10 := 1, 4370 := 1, 70_000 := 1, 1 << 24 := 1 }; }
+    constraint c_bit     { boundary_bit dist { [8:31] :/ 1 }; }
+    constraint c_below   { ticks_below dist { [1:PRICE_TICKS-2] :/ 1 }; }
+    constraint c_qty     { max_qty dist { 100 := 1, 5000 := 1, 70_000 := 1, 1 << 22 := 1 }; }
+    constraint c_add     { w_add dist { [45:65] :/ 1 }; }
+    constraint c_reduce  { w_reduce dist { [25:45] :/ 1 }; }
+    constraint c_b2b     { w_b2b dist { [15:50] :/ 1 }; }
+    constraint c_long    { w_long dist { [15:50] :/ 1 }; }
+    constraint c_overlap { w_overlap dist { [5:35] :/ 1 }; }
+    constraint c_restart { w_restart dist { [2:10] :/ 1 }; }
+
+    // Tick 0 of the pool, ticks_below ticks under the drawn power of two, or under the first
+    // higher power that keeps it above 0. Every price stays far below 2 to the 31.
+    function longint base();
+      longint below;     // distance of tick 0 from the boundary
+      longint boundary;  // power of two inside the pool
+      below    = longint'(ticks_below) * longint'(step);
+      boundary = longint'(1) << boundary_bit;
+      while (boundary <= below) begin
+        boundary = boundary << 1;
+      end
+      return boundary - below;
+    endfunction
+  endclass
 
   localparam int BOOK_MAX_BUSY = 8;  // book_busy cycles of an applied update, LOAD to STORE
 
@@ -54,6 +100,13 @@ module order_book_crv_tb
   // Weighted choices only. Nothing else may constrain these variables. They are apart from
   // book_body because xsim ignores a dist weight when its variable is in any other constraint.
   class book_kind;
+    int unsigned w_add     = 0;  // weights of the run, set from book_knobs before randomize()
+    int unsigned w_reduce  = 0;
+    int unsigned w_b2b     = 0;
+    int unsigned w_long    = 0;
+    int unsigned w_overlap = 0;
+    int unsigned w_restart = 0;
+
     rand logic [SYMBOL_W-1:0] sym;
     rand msg_type_e           mt;
     rand bit                  side;
@@ -62,12 +115,13 @@ module order_book_crv_tb
     rand bit                  red_miss;   // REDUCE a random tick, which may not be live
     rand int unsigned         red_mode;   // 0 partial, 1 exact, 2 over
     rand bit                  overlap;    // present the next update while busy
+    rand bit                  restart;    // reset the book in the middle of an update
 
     constraint c_sym { sym dist { [SYMBOL_W'(0):SYMBOL_W'(NUM_ASSETS-1)] :/ 90,
                                   [SYMBOL_W'(NUM_ASSETS):SYMBOL_W'(7)] :/ 10 }; }
-    constraint c_mt  { mt dist { MSG_ADD := 55, MSG_REDUCE := 35,
+    constraint c_mt  { mt dist { MSG_ADD := w_add, MSG_REDUCE := w_reduce,
                                  MSG_DELETE := 5, MSG_RSVD := 5 }; }
-    constraint c_gap { gap_kind dist { GAP_B2B := 30, GAP_SHORT := 35, GAP_LONG := 35 }; }
+    constraint c_gap { gap_kind dist { GAP_B2B := w_b2b, GAP_SHORT := 35, GAP_LONG := w_long }; }
 
     // A uniform pick rarely reaches the bottom level of a full book. The bias makes every
     // seed hit the bottom-level REDUCE bins.
@@ -75,13 +129,15 @@ module order_book_crv_tb
 
     constraint c_miss { red_miss  dist { 1 := 25, 0 := 75 }; }
     constraint c_mode { red_mode  dist { 0 := 50, 1 := 20, 2 := 30 }; }
-    constraint c_ovl  { overlap   dist { 1 := 15, 0 := 85 }; }
+    constraint c_ovl  { overlap   dist { 1 := w_overlap, 0 := 100 - w_overlap }; }
+    constraint c_rst  { restart   dist { 1 := w_restart, 0 := 1000 - w_restart }; }
   endclass
 
   // Fields drawn after book_kind. gap_kind and n_live are set before randomize().
   class book_body;
-    gap_e gap_kind;  // spacing class taken from book_kind
-    int   n_live;    // live levels on the target book
+    gap_e        gap_kind;  // spacing class taken from book_kind
+    int          n_live;    // live levels on the target book
+    int unsigned max_qty;   // largest quantity of the run
 
     rand int unsigned      tick;       // price tick
     rand logic [QTY_W-1:0] qty;
@@ -89,7 +145,7 @@ module order_book_crv_tb
     rand int unsigned      gap;        // idle cycles before the update
 
     constraint c_tick { tick < PRICE_TICKS; }
-    constraint c_qty  { qty inside {[1:5000]}; }
+    constraint c_qty  { qty inside {[1:max_qty]}; }
     constraint c_pick { (n_live >  0) -> live_pick < n_live;
                         (n_live == 0) -> live_pick == 0; }
     constraint c_gap  { (gap_kind == GAP_B2B)   -> gap == 0;
@@ -162,6 +218,8 @@ module order_book_crv_tb
   int unsigned max_busy     = 0;   // longest book_busy seen, in cycles
   int unsigned n_miss_exp   = 0;   // REDUCE misses the model predicts
   int unsigned n_overlap    = 0;   // updates presented against a busy book
+  int unsigned n_reset      = 0;   // resets in the middle of an update
+  bit          restart_due  = 1'b0;  // a reset was drawn and has not run yet
 
   // Count and print one failed check
   task automatic fail(input string msg);
@@ -475,16 +533,21 @@ module order_book_crv_tb
     do_txn(SYMBOL_W'(a), side, price, QTY_W'(1), mt, 0, 1'b0, 1'b0, none);
   endtask
 
+  // Price of a tick
+  function automatic logic [PRICE_W-1:0] tick_price(input int unsigned tick);
+    return price_base + price_step * PRICE_W'(tick);
+  endfunction
+
   // First price tick that is not a live level of book {a, s}
   function automatic logic [PRICE_W-1:0] free_price(input int a, input bit s);
-    logic [PRICE_W-1:0] tick_price;
+    logic [PRICE_W-1:0] candidate;
     for (int tick_idx = 0; tick_idx < PRICE_TICKS; tick_idx++) begin
-      tick_price = PRICE_W'(PRICE_BASE + PRICE_STEP * tick_idx);
-      if (!rb[a][s].has(tick_price)) begin
-        return tick_price;
+      candidate = tick_price(tick_idx);
+      if (!rb[a][s].has(candidate)) begin
+        return candidate;
       end
     end
-    return PRICE_W'(PRICE_BASE);
+    return price_base;
   endfunction
 
   // Coverage top-up. For each x_mt_depth bin the random run missed, such as DELETE into a
@@ -495,7 +558,7 @@ module order_book_crv_tb
       for (int depth_bin_idx = 0; depth_bin_idx < 4; depth_bin_idx++) begin
         if (!mt_depth_hit[msg_idx][depth_bin_idx]) begin
           int                 low_depth, high_depth, best_asset, best_side, best_depth, book_depth;
-          logic [PRICE_W-1:0] tick_price;
+          logic [PRICE_W-1:0] price;
           n_missing++;
           low_depth  = (depth_bin_idx == 0) ? 0 : (depth_bin_idx == 1) ? 1 :
                        (depth_bin_idx == 2) ? 8 : NUM_LEVELS;
@@ -543,17 +606,17 @@ module order_book_crv_tb
           while (rb[best_asset][best_side].depth() < low_depth &&
                  !mt_depth_hit[msg_idx][depth_bin_idx]) begin
             // xsim hangs if free_price() is passed straight to send_directed
-            tick_price = free_price(best_asset, bit'(best_side));
-            send_directed(best_asset, bit'(best_side), MSG_ADD, tick_price);
+            price = free_price(best_asset, bit'(best_side));
+            send_directed(best_asset, bit'(best_side), MSG_ADD, price);
           end
 
           // Send the message itself, a REDUCE of a live level when there is one
           if (!mt_depth_hit[msg_idx][depth_bin_idx]) begin
-            tick_price = free_price(best_asset, bit'(best_side));
+            price = free_price(best_asset, bit'(best_side));
             if (msg_idx == int'(MSG_REDUCE) && rb[best_asset][best_side].depth() > 0) begin
-              tick_price = rb[best_asset][best_side].level(0).level_price;
+              price = rb[best_asset][best_side].level(0).level_price;
             end
-            send_directed(best_asset, bit'(best_side), msg_type_e'(msg_idx), tick_price);
+            send_directed(best_asset, bit'(best_side), msg_type_e'(msg_idx), price);
           end
           if (mt_depth_hit[msg_idx][depth_bin_idx]) begin
             n_filled++;
@@ -580,11 +643,6 @@ module order_book_crv_tb
   // Updates of the sweep and the idle cycles before each, in the order sweep() sends them
   book_update_t sweep_updates [$];
   int unsigned  sweep_gaps    [$];
-
-  // Price of a tick
-  function automatic logic [PRICE_W-1:0] tick_price(input int unsigned tick);
-    return PRICE_W'(PRICE_BASE + PRICE_STEP * tick);
-  endfunction
 
   // Queue one update of the sweep
   function automatic void sweep_step(input int unsigned asset, input logic side,
@@ -647,7 +705,7 @@ module order_book_crv_tb
 
     // On the full book. A price below every level is dropped, and one between the last two
     // levels evicts the last. Then a REDUCE on an upper, a lower and the bottom level.
-    evict_price = tick_price(DROP_TICK + 1) + PRICE_W'(PRICE_STEP / 2);
+    evict_price = tick_price(DROP_TICK + 1) + (price_step >> 1);
     sweep_step(SWEEP_ASSET, SIDE_BID, MSG_ADD,    tick_price(DROP_TICK), SWEEP_QTY, 0);
     sweep_step(SWEEP_ASSET, SIDE_BID, MSG_ADD,    evict_price,           SWEEP_QTY, 0);
     sweep_step(SWEEP_ASSET, SIDE_BID, MSG_REDUCE, tick_price(TOP_TICK - UPPER_LEVEL), 1, 0);
@@ -691,9 +749,10 @@ module order_book_crv_tb
     $display("  coverage total: %0.1f%%", cov.get_inst_coverage());
   endtask
 
-  // The two random objects
-  book_kind k;
-  book_body b;
+  // The random objects
+  book_knobs knobs;
+  book_kind  k;
+  book_body  b;
 
   // Generate one update from the current state of the reference book
   task automatic gen_txn(output book_update_t u, output int gap, output bit ovl);
@@ -711,11 +770,12 @@ module order_book_crv_tb
 
     b.gap_kind = k.gap_kind;
     b.n_live   = n_live;
+    b.max_qty  = knobs.max_qty;
     if (b.randomize() == 0) begin
       $fatal(1, "book_body randomize() failed");
     end
 
-    price = PRICE_W'(PRICE_BASE + PRICE_STEP * b.tick);
+    price = tick_price(b.tick);
     qty   = b.qty;
 
     // A REDUCE normally targets a live level, red_miss picks a random tick that is often not live
@@ -738,6 +798,76 @@ module order_book_crv_tb
     u.timestamp = TIMESTAMP_W'(txn_id);
     gap         = int'(b.gap);
     ovl         = k.overlap;
+    if (k.restart) begin
+      restart_due = 1'b1;
+    end
+  endtask
+
+  // Empty reference books, one per asset and side
+  task automatic new_books();
+    for (int unsigned scan_asset = 0; scan_asset < NUM_ASSETS; scan_asset++) begin
+      for (int unsigned scan_side = 0; scan_side < 2; scan_side++) begin
+        rb[scan_asset][scan_side] = new(bit'(scan_side));
+      end
+    end
+  endtask
+
+  // Reset the book while an update is in it, then check that nothing is left
+  task automatic reset_midway();
+    book_update_t u;
+    int           unused_gap;
+    bit           unused_ovl;
+    int unsigned  wait_cycles;  // from the accept to the reset
+    int unsigned  low_cycles;   // length of the reset
+
+    // C6 for the stretch up to here
+    repeat (2) @(negedge core_clk);
+    checks++;
+    if (strobe_total != n_strobe_exp) begin
+      fail($sformatf("C6 before a reset, %0d tob_updated pulses, expected %0d",
+                     strobe_total, n_strobe_exp));
+    end
+
+    // Present an update, then cut it after a drawn number of cycles
+    gen_txn(u, unused_gap, unused_ovl);
+    s_axis_tdata  = u;
+    s_axis_tvalid = 1'b1;
+    for (int unsigned waited = 0; waited <= 100; waited++) begin
+      @(posedge core_clk);
+      if (s_axis_tready) begin
+        break;
+      end
+      if (waited == 100) begin
+        fail("tready never rose before a reset");
+      end
+    end
+    @(negedge core_clk);
+    s_axis_tvalid = 1'b0;
+    s_axis_tdata  = '0;
+    wait_cycles   = $urandom_range(12, 0);
+    low_cycles    = $urandom_range(3, 1);
+    repeat (wait_cycles) @(negedge core_clk);
+    core_rst_n = 1'b0;
+    repeat (low_cycles) @(negedge core_clk);
+    core_rst_n = 1'b1;
+
+    new_books();
+    n_miss_exp = 0;
+    repeat (4) @(negedge core_clk);
+    for (int unsigned scan_asset = 0; scan_asset < NUM_ASSETS; scan_asset++) begin
+      check_book(scan_asset);
+      check_tob(scan_asset);
+    end
+    checks++;
+    if (reduce_miss_count !== '0 || book_busy !== '0 || s_axis_tready !== 1'b1) begin
+      fail($sformatf("after a reset miss count %0d, book_busy %b, tready %b",
+                     reduce_miss_count, book_busy, s_axis_tready));
+    end
+
+    // The cut update may or may not have strobed
+    n_strobe_exp = strobe_total;
+    n_reset++;
+    restart_due = 1'b0;  // a restart drawn by gen_txn above is served by this one
   endtask
 
   // Main
@@ -748,13 +878,31 @@ module order_book_crv_tb
 
     plusarg_found = $value$plusargs("SEED=%d", SEED);
     plusarg_found = $value$plusargs("NTXN=%d", NTXN);
-    process::self().srandom(SEED);  // seeds k and b, which must be created after it
-    k = new();
-    b = new();
+    process::self().srandom(SEED);  // seeds the random objects, created after it
+    knobs = new();
+    k     = new();
+    b     = new();
+
+    if (knobs.randomize() == 0) begin
+      $fatal(1, "book_knobs randomize() failed");
+    end
+    price_base  = PRICE_W'(knobs.base());
+    price_step  = PRICE_W'(knobs.step);
+    k.w_add     = knobs.w_add;
+    k.w_reduce  = knobs.w_reduce;
+    k.w_b2b     = knobs.w_b2b;
+    k.w_long    = knobs.w_long;
+    k.w_overlap = knobs.w_overlap;
+    k.w_restart = knobs.w_restart;
 
     $display("\n==============================================================");
     $display(" Order Book constrained-random bench");
     $display("   seed = %0d, transactions = %0d", SEED, NTXN);
+    $display("   price_base = %0d, price_step = %0d, max_qty = %0d",
+             price_base, price_step, knobs.max_qty);
+    $display("   weights add %0d, reduce %0d, back to back %0d, long %0d, overlap %0d, restart %0d",
+             knobs.w_add, knobs.w_reduce, knobs.w_b2b, knobs.w_long,
+             knobs.w_overlap, knobs.w_restart);
     $display("==============================================================");
 
     s_axis_tdata  = '0;
@@ -763,11 +911,7 @@ module order_book_crv_tb
     depth_rd_en   = 1'b0;
     core_rst_n    = 1'b0;
 
-    for (int scan_asset = 0; scan_asset < NUM_ASSETS; scan_asset++) begin
-      for (int s = 0; s < 2; s++) begin
-        rb[scan_asset][s] = new(bit'(s));
-      end
-    end
+    new_books();
     for (int outcome_idx = T_ADD_NEW; outcome_idx <= T_BAD_SYMBOL; outcome_idx++) begin
       n_out[txn_out_e'(outcome_idx)] = 0;
     end
@@ -779,6 +923,12 @@ module order_book_crv_tb
     // Random transactions
     have_pend = 1'b0;
     for (txn_id = 1; txn_id <= NTXN; txn_id++) begin
+      // Reset when one was drawn, or at the middle of the run if none has been yet. Never while
+      // an update is held over, and never inside topup() or sweep().
+      if (!have_pend && (restart_due || (n_reset == 0 && txn_id > NTXN / 2))) begin
+        reset_midway();
+      end
+
       if (have_pend) begin
         cur       = pend;  // already held against tready
         cur_gap   = 0;
@@ -827,6 +977,8 @@ module order_book_crv_tb
     $display("    held against busy    %0d", n_overlap);
     $display("    ToB changes          %0d", n_strobe_exp);
     $display("    longest book_busy    %0d cycles", max_busy);
+    $display("    mid-run resets       %0d", n_reset);
+    check_min("resets in the middle of an update", n_reset, 1);
 
     $display("\n  coverage:");
     report_coverage();

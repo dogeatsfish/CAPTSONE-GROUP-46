@@ -24,6 +24,7 @@
 //
 // Clock is core_clk. A run of the default +NORD takes about 210,000 cycles, most of them idle.
 // +SEED seeds the run and +NORD sets the number of random orders. The bench prints both.
+// Each seed also draws some of the stimulus weights, the knobs, and the bench prints them.
 //   python verif/run_tb.py --sim verilator risk_gateway_crv +SEED=12345
 // See TODO.md, "PCIe register file and OUCH ingress".
 //==============================================================================
@@ -111,9 +112,6 @@ module risk_gateway_crv_tb
   localparam int PERCENT             = 100;  // the whole
   localparam int FRAME_SHORT_PERCENT = 30;   // frames and gaps that are short
   localparam int FRAME_LONG_PERCENT  = 20;   // frames and gaps that are long
-  localparam int BAD_FRAME_PERCENT   = 30;   // frames that end bad
-  localparam int BUSY_SHORT_PERCENT  = 60;   // busy stretches that are short
-  localparam int BUSY_LONG_PERCENT   = 10;   // busy stretches that are long
 
   // Sizes and limits of the bench
   localparam int  COVERGROUPS            = 4;        // covergroups in the coverage total
@@ -258,6 +256,32 @@ module risk_gateway_crv_tb
     logic        tready;       // m_axis_tx_tready
   } cycle_inputs_t;
 
+  // The stimulus weights of one seed. order_kind takes its own as plain members, as xsim
+  // ignores a dist weight when its variable is in another constraint.
+  class knob_draw;
+    rand int unsigned back_to_back_weight;  // orders with no idle cycle before them
+    rand int unsigned long_gap_weight;      // orders after a long gap
+    rand int unsigned small_size_weight;    // orders under both caps
+    rand int unsigned listed_weight;        // orders for a blacklisted ticker
+    rand int unsigned kill_weight;          // orders followed by a kill
+    rand int unsigned reset_weight;         // orders followed by a reset
+    rand int unsigned bad_frame_percent;    // frames that end bad
+    rand int unsigned busy_short_percent;   // busy stretches that are short
+    rand int unsigned busy_long_percent;    // busy stretches that are long
+
+    // inside is not picked evenly by the Verilator solver, so dist gives each value one weight.
+    // Each knob has its own constraint, as xsim drops a dist weight otherwise.
+    constraint c_back_to_back_weight { back_to_back_weight dist { [20:45] :/ 1 }; }
+    constraint c_long_gap_weight     { long_gap_weight     dist { [8:20] :/ 1 }; }
+    constraint c_small_size_weight   { small_size_weight   dist { [45:70] :/ 1 }; }
+    constraint c_listed_weight       { listed_weight       dist { [5:20] :/ 1 }; }
+    constraint c_kill_weight         { kill_weight         dist { [2:6] :/ 1 }; }
+    constraint c_reset_weight        { reset_weight        dist { [2:6] :/ 1 }; }
+    constraint c_bad_frame_percent   { bad_frame_percent   dist { [15:45] :/ 1 }; }
+    constraint c_busy_short_percent  { busy_short_percent  dist { [45:70] :/ 1 }; }
+    constraint c_busy_long_percent   { busy_long_percent   dist { [5:20] :/ 1 }; }
+  endclass
+
   // Weighted choices only. Nothing else may constrain these variables. They are apart from
   // order_body because xsim ignores a dist weight when its variable is in any other constraint.
   class order_kind;
@@ -267,16 +291,25 @@ module risk_gateway_crv_tb
     rand after_e  after;
     rand bit      buy;  // tuser
 
-    constraint c_gap    { gap_kind dist { GAP_BACK_TO_BACK := 30, GAP_SHORT := 25,
-                                          GAP_MEDIUM := 25, GAP_LONG := 15, GAP_IDLE := 5 }; }
-    constraint c_size   { size_kind dist { SIZE_SMALL := 57, SIZE_QTY_AT := 5,
+    // Weights of this seed, from knob_draw
+    int unsigned back_to_back_weight;
+    int unsigned long_gap_weight;
+    int unsigned small_size_weight;
+    int unsigned listed_weight;
+    int unsigned kill_weight;
+    int unsigned reset_weight;
+
+    constraint c_gap    { gap_kind dist { GAP_BACK_TO_BACK := back_to_back_weight,
+                                          GAP_SHORT := 25, GAP_MEDIUM := 25,
+                                          GAP_LONG := long_gap_weight, GAP_IDLE := 5 }; }
+    constraint c_size   { size_kind dist { SIZE_SMALL := small_size_weight, SIZE_QTY_AT := 5,
                                            SIZE_QTY_OVER := 10, SIZE_VALUE_AT := 5,
                                            SIZE_VALUE_ONE_OVER := 5, SIZE_VALUE_OVER := 15,
                                            SIZE_VALUE_HIGH_WORD := 3 }; }
-    constraint c_ticker { ticker_kind dist { TICKER_CLEAN := 70, TICKER_LISTED := 15,
+    constraint c_ticker { ticker_kind dist { TICKER_CLEAN := 70, TICKER_LISTED := listed_weight,
                                              TICKER_NEAR := 10, TICKER_UNUSED := 5 }; }
-    constraint c_after  { after dist { AFTER_NONE := 970, AFTER_BURST := 25, AFTER_KILL := 3,
-                                       AFTER_RESET := 2 }; }
+    constraint c_after  { after dist { AFTER_NONE := 970, AFTER_BURST := 25,
+                                       AFTER_KILL := kill_weight, AFTER_RESET := reset_weight }; }
   endclass
 
   // Fields drawn after order_kind. gap_kind and size_kind are set before randomize().
@@ -1106,7 +1139,8 @@ module risk_gateway_crv_tb
     return $urandom_range(medium_max, short_max + 1);
   endfunction
 
-  // The two random objects
+  // The random objects
+  knob_draw  knobs;
   order_kind kind;
   order_body body;
 
@@ -1314,7 +1348,7 @@ module risk_gateway_crv_tb
       open           = 1'b1;
       frame_phase    = FRAME_OPEN;
       frame_left     = frame_len - 1;
-      frame_ends_bad = ($urandom_range(PERCENT - 1) < BAD_FRAME_PERCENT);
+      frame_ends_bad = ($urandom_range(PERCENT - 1) < knobs.bad_frame_percent);
     end
   endtask
 
@@ -1323,7 +1357,7 @@ module risk_gateway_crv_tb
     if (tready_left == 0 && tready_now) begin
       tready_now  = 1'b0;
       tready_left = stretch(1, BUSY_LEN_SHORT, BUSY_LEN_MEDIUM, BUSY_LEN_LONG,
-                            BUSY_SHORT_PERCENT, BUSY_LONG_PERCENT);
+                            knobs.busy_short_percent, knobs.busy_long_percent);
     end else if (tready_left == 0) begin
       tready_now  = 1'b1;
       tready_left = $urandom_range(READY_LEN_MAX, 1);
@@ -1770,6 +1804,24 @@ module risk_gateway_crv_tb
     $display("    queue_drop compares     %0d", n_drop_compares);
   endtask
 
+  // Draws the weights of this seed, prints them and hands order_kind its own
+  task automatic draw_knobs();
+    if (knobs.randomize() == 0) begin
+      $fatal(1, "knob_draw randomize() failed");
+    end
+    kind.back_to_back_weight = knobs.back_to_back_weight;
+    kind.long_gap_weight     = knobs.long_gap_weight;
+    kind.small_size_weight   = knobs.small_size_weight;
+    kind.listed_weight       = knobs.listed_weight;
+    kind.kill_weight         = knobs.kill_weight;
+    kind.reset_weight        = knobs.reset_weight;
+    $display("   weights no gap %0d, long gap %0d, small %0d, listed %0d, kill %0d, reset %0d",
+             knobs.back_to_back_weight, knobs.long_gap_weight, knobs.small_size_weight,
+             knobs.listed_weight, knobs.kill_weight, knobs.reset_weight);
+    $display("   bad frames %0d%%, busy short %0d%%, busy long %0d%%", knobs.bad_frame_percent,
+             knobs.busy_short_percent, knobs.busy_long_percent);
+  endtask
+
   // Main
   initial begin
     cycle_inputs_t inputs;
@@ -1778,7 +1830,8 @@ module risk_gateway_crv_tb
 
     plusarg_found = $value$plusargs("SEED=%d", SEED);
     plusarg_found = $value$plusargs("NORD=%d", NORD);
-    process::self().srandom(SEED);  // seeds kind and body, which must be created after it
+    process::self().srandom(SEED);  // seeds the random objects, which must be created after it
+    knobs = new();
     kind  = new();
     body  = new();
     model = new();
@@ -1786,6 +1839,7 @@ module risk_gateway_crv_tb
     $display("\n==============================================================");
     $display(" Risk gateway constrained-random bench");
     $display("   seed = %0d, orders = %0d", SEED, NORD);
+    draw_knobs();
     $display("==============================================================");
 
     for (int unsigned fate = FATE_PASSED; fate <= FATE_LATE; fate++) begin

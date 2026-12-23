@@ -14,16 +14,18 @@
 // It differs from the board in two ways.
 //   Pacing. Gaps between frames are capped, then the bench idles while the token bucket is
 //   empty or an alpha cooldown runs, until the software's real gap is used up.
-//   Reset. The real reset timers run, about 22 ms before the first frame.
+//   Reset. The real reset timers run, about 27 ms before the first frame.
 // Tests
 //   M1  every ITCH message reaches the order book, one per frame. A stimulus that starts after
 //       record 0 opens with Cancels for orders it never added, and the parser ignores those.
 //   M2  no frame_bad pulses. M3 no back-pressure, no FIFO overflow, no full-queue drop
-//   M4  every OUCH frame decodes cleanly, UserRefNum increases, quantity and latency in range
+//   M4  every OUCH frame decodes cleanly, its quantity and latency bound are met, and it carries
+//       the side, quantity, symbol, price, UserRefNum and latency of the accepted order
 //   M5  OUCH frames equal gateway approvals, no rate-limit drop, no cooldown block after a gap
 //   M6  at least one OUCH order. M7 the decoded orders match golden.txt
+//   M8  no accepted order is left without a frame. M9 the portfolio matches the accepted orders
 //
-// Slowest bench of the set, about 34 ms of simulated time.
+// Slowest bench of the set, about 39 ms of simulated time.
 // See TODO.md, "Symbol identity".
 //==============================================================================
 
@@ -197,7 +199,7 @@ module commontrader_board_mirror_tb
 
   // Egress capture. The monitor collects each OUCH frame from the TX pins.
   rgmii_tx_monitor u_txmon (
-    .clk    (rgmii_rx_clk),
+    .clk    (rgmii_tx_clk),
     .txd    (rgmii_txd),
     .tx_ctl (rgmii_tx_ctl)
   );
@@ -213,7 +215,6 @@ module commontrader_board_mirror_tb
   int          capture_fd;           // capture file
   int          orders_out    = 0;    // OUCH frames seen at the pins
   int          frame_defects = 0;    // OUCH frames with a defect
-  int unsigned last_userref  = 0;    // UserRefNum of the previous OUCH frame
 
   // The gateway holds an order until its frame is judged good. So the latency counted from the
   // parser stamp includes the rest of the frame. The bound is LAT_MAX plus the longest frame's wire time.
@@ -222,9 +223,15 @@ module commontrader_board_mirror_tb
   // Per-order bound from the order's own frame
   lat_tracker lat = new();
 
+  // Each accepted order, compared with its frame at the pins
+  order_scoreboard orders = new(longint'(INITIAL_CASH));
+
   always @(negedge dut.core_clk) begin
     if (dut.core_rst_n) begin
       lat.clk(dut.tx_tvalid, dut.trade_tready, $realtime);
+      if (dut.tx_tvalid && dut.trade_tready) begin
+        orders.accept(trade_t'(dut.tx_tdata), dut.tx_tuser, dut.timestamp_now);
+      end
     end
   end
 
@@ -249,6 +256,7 @@ module commontrader_board_mirror_tb
     string       errs[$];
     string       hex;
     string       lat_msg;
+    string       order_msg;
     int          in_idx;
     while (u_txmon.frames.size() > 0) begin
       captured_frame = u_txmon.frames.pop_front();
@@ -268,11 +276,10 @@ module commontrader_board_mirror_tb
           errs.push_back($sformatf("quantity %0d above LOT_SIZE %0d", order.qty, LOT_SIZE));
         end
         checks++;
-        if (order.userref <= last_userref) begin
-          errs.push_back($sformatf("UserRefNum %0d did not advance past %0d",
-                                   order.userref, last_userref));
+        order_msg = orders.check(order);
+        if (order_msg != "") begin
+          errs.push_back(order_msg);
         end
-        last_userref = order.userref;
         checks++;
         if (int'(order.latency) < LAT_MIN || int'(order.latency) > lat_max_held) begin
           errs.push_back($sformatf("latency %0d ticks outside [%0d, %0d]",
@@ -285,6 +292,7 @@ module commontrader_board_mirror_tb
         end
       end else begin
         lat.skip();
+        orders.skip();
       end
       if (errs.size() != 0) begin
         errors++;
@@ -375,7 +383,7 @@ module commontrader_board_mirror_tb
     return unknown;
   endfunction
 
-  // Main. Loads the files, replays every frame, then runs the checks M1 to M7.
+  // Main. Loads the files, replays every frame, then runs the checks M1 to M9.
   initial begin
     int     offset;
     int     gap;
@@ -385,6 +393,7 @@ module commontrader_board_mirror_tb
     int     golden_bad_count;
     int     no_golden;
     int     unknown_cancels;
+    string  portfolio_msg;
     cooldown_stretch_cyc = 0;
     no_golden = 0;
 
@@ -546,6 +555,11 @@ module commontrader_board_mirror_tb
         $display("  (intended change? regenerate with verif/tools/board_mirror.py golden)");
       end
     end
+
+    // M8 and M9. Every accepted order left as a frame, and the portfolio agrees with them
+    check_int("M8 accepted orders without a frame",      orders.waiting(),           0);
+    portfolio_msg = orders.portfolio_error(dut.portfolio);
+    check("M9 portfolio matches the accepted orders", portfolio_msg == "", portfolio_msg);
 
     $display("\n==============================================================");
     $display("  commontrader_board_mirror_tb : %0d checks, %0d failures", checks, errors);

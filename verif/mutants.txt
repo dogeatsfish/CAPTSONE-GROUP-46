@@ -336,7 +336,7 @@ caught by: P-r a reset clears the order table
 name: top_ready_tied
 bench: integration
 file: rtl/top/commontrader_top.sv
-find: .core_ready    (table_ready),
+find: .core_ready    (core_ready),
 replace: .core_ready    (1'b1),
 caught by: SVA cut_through_parser.a_clear_quiet
 
@@ -859,8 +859,8 @@ caught by: integration T8b each order booked once in the portfolio
 name: top_kill_pol
 bench: integration
 file: rtl/top/commontrader_top.sv
-find: kill_meta <= ~hw_kill_switch_n;
-replace: kill_meta <= hw_kill_switch_n;
+find: kill_meta   <= ~hw_kill_switch_n;
+replace: kill_meta   <= hw_kill_switch_n;
 caught by: integration T8 second order frame emitted (the kill is on from the start)
 
 # top, the TX generator never sees the almost full flag
@@ -1726,3 +1726,248 @@ replace: end else if (frame_open_q) begin
 find: always_ff @(posedge core_clk) begin: Corrupt_Drop_Counter
 replace: always_ff @(posedge core_clk) begin\n    frame_open_q <= rst_n & frame_open;\n  end\n\n  always_ff @(posedge core_clk) begin: Corrupt_Drop_Counter
 caught by: risk_gateway_crv C1 output cycles that differ (D3 push in the good verdict cycle of a one-cycle frame after a bad one)
+
+# ---------------------------------------------------------------- test gap audit
+# the forwarded transmit clock is inverted
+name: tx_clock_inverted
+bench: tx_mac integration
+file: rtl/tx_mac/tx_mac_core.sv
+find: assign rgmii_txc    = gmii_tx_clk;
+replace: assign rgmii_txc    = ~gmii_tx_clk;
+caught by: tx_mac T6 DDR bytes match GMII bytes, integration T3 preamble + SFD
+
+# TX_ER never reaches the pins
+name: tx_error_not_at_pins
+bench: tx_mac
+file: rtl/tx_mac/tx_mac_core.sv
+find: ctl_fall_q    <= gmii_tx_en ^ gmii_tx_er;
+replace: ctl_fall_q    <= gmii_tx_en;
+caught by: tx_mac T7 TX_CTL error on exactly 3 bytes
+
+# only the low half of the CRC residue is compared
+name: rx_fcs_low16
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: (crc_q != CRC_GOOD_RESIDUE)
+replace: (crc_q[15:0] != CRC_GOOD_RESIDUE[15:0])
+caught by: rx_mac T-p every one-bit residue ends bad
+
+# only one bit of the CRC residue is compared
+name: rx_fcs_one_bit
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: (crc_q != CRC_GOOD_RESIDUE)
+replace: (crc_q[1] != CRC_GOOD_RESIDUE[1])
+caught by: rx_mac T-p every one-bit residue ends bad
+
+# reset keeps the state machine where it was
+name: rx_rst_keeps_state
+bench: rx_mac
+file: rtl/rx_mac/rx_mac_core.sv
+find: state          <= IDLE;
+replace: state          <= state;
+caught by: rx_mac T-r every reset leaves the MAC clean
+
+# the read side skips its second synchroniser stage
+name: fifo_read_sync_skipped
+bench: cdc_fifo
+file: rtl/common/cdc_fifo.sv
+find: rq2_wgray <= rq1_wgray;
+replace: rq2_wgray <= wgray;
+caught by: SVA cdc_fifo.a_read_sync
+
+# the write side skips its second synchroniser stage
+name: fifo_write_sync_skipped
+bench: cdc_fifo
+file: rtl/common/cdc_fifo.sv
+find: wq2_rgray <= wq1_rgray;
+replace: wq2_rgray <= rgray;
+caught by: SVA cdc_fifo.a_write_sync
+
+# frames are let in before the kill key was read
+name: top_ready_no_kill
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: assign core_ready   = table_ready && kill_settled_q;
+replace: assign core_ready   = table_ready;
+caught by: integration T16 LED2 lit as soon as packets can arrive
+
+# nothing settles with the key released, so core_ready never rises and the chip never comes up
+name: kill_first_count_skipped
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: if (kill_sync != kill_debounced_q || !kill_settled_q) begin
+replace: if (kill_sync != kill_debounced_q) begin
+caught by: integration T1 power-up: resets released
+
+# the first read of the kill key after a reset takes one sample
+name: kill_first_read_once
+bench: integration
+file: rtl/top/commontrader_top.sv
+find: if (!kill_settled_q && kill_sync != kill_sync_q) begin
+replace: if (1'b0) begin
+caught by: integration T16b LED2 lit after a glitch of the held key
+
+# the high byte of the UDP port is not compared
+name: pr_port_high_ignored
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: filter_ok <= filter_ok && (s_axis_tdata == ITCH_UDP_PORT[15:8]);
+replace: filter_ok <= filter_ok;
+caught by: parser P-a no update (port high byte wrong)
+
+# the IPv4 version and header length byte is not checked
+name: pr_version_ignored
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: filter_ok   <= (s_axis_tdata == IPV4_VER_IHL);
+replace: filter_ok   <= (s_axis_tdata == IPV4_VER_IHL) || 1'b1;
+caught by: parser P-a no update (IPv4 byte 0 is 0x46)
+
+# the ingest FSM keeps its state through a reset
+name: pr_rst_keeps_state
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: state           <= IDLE;\n      pkt_idx         <= 16'd0;
+replace: state           <= state;\n      pkt_idx         <= 16'd0;
+caught by: parser P-s cuts after which a clean packet failed
+
+# frame_open keeps its value through a reset
+name: pr_rst_keeps_open
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: frame_open      <= 1'b0;\n      frame_good
+replace: frame_open      <= frame_open;\n      frame_good
+caught by: parser P-s cuts that left state behind
+
+# the higher compare sees only 16 bits of the price
+name: ob_higher_low16
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: (update_price_q > side_copy[level].price);
+replace: (update_price_q[15:0] > side_copy[level].price[15:0]);
+caught by: order_book T23 bid steps that went wrong
+
+# the lower compare sees only 16 bits of the price
+name: ob_lower_low16
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: (update_price_q < side_copy[level].price);
+replace: (update_price_q[15:0] < side_copy[level].price[15:0]);
+caught by: order_book T23 ask steps that went wrong
+
+# the difference loses its top bit
+name: ob_diff_low31
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: diff_qty_q[level]   <= side_copy[level].quantity - update_qty_q;
+replace: diff_qty_q[level]   <= QTY_W'(31'(side_copy[level].quantity - update_qty_q));
+caught by: order_book T23 wrong difference at bit 31
+
+# the same price compare sees only 16 bits
+name: ob_same_price_low16
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: (side_copy[level].price == update_price_q);
+replace: (side_copy[level].price[15:0] == update_price_q[15:0]);
+caught by: order_book T23 bid and ask steps
+
+# the sum keeps only 20 bits
+name: ob_sum_low20
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: sum_qty_q[level]    <= side_copy[level].quantity + update_qty_q;
+replace: sum_qty_q[level]    <= QTY_W'(20'(side_copy[level].quantity + update_qty_q));
+caught by: order_book T23 bid and ask steps
+
+# the difference keeps only 20 bits
+name: ob_diff_low20
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: diff_qty_q[level]   <= side_copy[level].quantity - update_qty_q;
+replace: diff_qty_q[level]   <= QTY_W'(20'(side_copy[level].quantity - update_qty_q));
+caught by: order_book T23 bid and ask steps
+
+# the empty test sees only 16 bits of the quantities
+name: ob_will_empty_low16
+bench: order_book
+file: rtl/order_book/order_book_array.sv
+find: (side_copy[level].quantity <= update_qty_q);
+replace: (side_copy[level].quantity[15:0] <= update_qty_q[15:0]);
+caught by: order_book T23 bid and ask steps
+
+# the resolve FSM keeps a resolve in progress through a reset
+name: pr_rst_keeps_resolve
+bench: parser
+file: rtl/parser/cut_through_parser.sv
+find: res_state        <= R_CLEAR;
+replace: res_state        <= (res_state == R_IDLE) ? R_CLEAR : res_state;
+caught by: parser P-s resets that left state behind
+
+# the frame's price follows the bus while the header goes out
+name: tx_price_late
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: if (byte_idx_q == HDR_LAST_IDX) begin
+replace: if (s_axis_trade_tvalid) begin frame_price_q <= trade.price; end\n          if (byte_idx_q == HDR_LAST_IDX) begin
+caught by: T5 golden byte mismatches
+
+# the header checksum takes only 12 bits of the identification
+name: tx_checksum_ident_12bit
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: 18'(ip_ident_q)
+replace: 18'(ip_ident_q[11:0])
+caught by: T6 golden byte mismatches and IP checksum valid
+
+# UserRefNum counts in 12 bits
+name: tx_ref_12bit
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: user_ref_num_q <= user_ref_num_q + 32'd1;
+replace: user_ref_num_q <= {user_ref_num_q[31:12], 12'(user_ref_num_q[11:0] + 12'd1)};
+caught by: T6 golden byte mismatches
+
+# latency counted from the first cycle the trade waited
+name: tx_latency_from_offer
+bench: tx_gen
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: logic [15:0]          ip_ident_q;      // IPv4 Identification, one more per frame
+replace: logic [15:0]          ip_ident_q;      // IPv4 Identification, one more per frame\n  logic                 waiting_q;\n  logic [15:0]          offer_time_q;
+find: frame_latency_q  <= timestamp_now - trade.timestamp;
+replace: frame_latency_q  <= (waiting_q ? offer_time_q : timestamp_now) - trade.timestamp;
+find: // Checksum pipeline\n  always_ff
+replace: always_ff @(posedge core_clk or negedge core_rst_n) begin\n    if (!core_rst_n) begin\n      waiting_q    <= 1'b0;\n      offer_time_q <= 16'd0;\n    end else if (s_axis_trade_tvalid && !s_axis_trade_tready) begin\n      if (!waiting_q) begin\n        offer_time_q <= timestamp_now;\n      end\n      waiting_q <= 1'b1;\n    end else begin\n      waiting_q <= 1'b0;\n    end\n  end\n\n  // Checksum pipeline\n  always_ff
+caught by: T3 and T5 golden byte mismatches
+
+# a sell takes its quantity from the bus, not from the pipeline
+name: ps_quantity_from_bus
+bench: portfolio_state
+file: rtl/portfolio_state/portfolio_state.sv
+find: p4_pos - signed'(p_quantity[4])
+replace: p4_pos - signed'(trade_in.quantity)
+caught by: T3 Net Position == 150
+
+# the cooldown counter is at most 14 bits, which holds the short RATE_LIMITs only
+name: a_cooldown_14bit
+bench: alpha_engine
+file: rtl/alpha_engine/alpha_engine_core.sv
+find: localparam int COOLDOWN_W = (RATE_LIMIT > 0) ? $clog2(RATE_LIMIT + 1) : 1;
+replace: localparam int COOLDOWN_W = (RATE_LIMIT > 16383) ? 14 : (RATE_LIMIT > 0) ? $clog2(RATE_LIMIT + 1) : 1;
+caught by: C6 built cooldown, +3 cycles past it is blocked
+
+# The TX generator takes a trade now and then and sends no frame
+name: tx_frame_lost
+bench: integration_crv
+file: rtl/tx_gen/outbound_tx_generator.sv
+find: state      <= BUILD_HEADER;
+replace: state      <= (user_ref_num_q[4:0] == 5'd7) ? IDLE : BUILD_HEADER;
+caught by: integration_crv F (egress frame order fields) and F8
+
+# A core reset leaves the chip marked as used
+name: core_used_no_reset
+bench: integration_crv
+file: rtl/top/commontrader_top.sv
+find: core_used_q <= 1'b0;
+replace: core_used_q <= core_used_q;
+caught by: integration_crv R4 LED2 after the RESTART_LINK_IDLE that follows a reset key

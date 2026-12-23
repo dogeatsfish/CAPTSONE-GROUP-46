@@ -25,8 +25,9 @@
 //   T20      updates for assets 5 and up are dropped, whatever bits of symbol_id are set
 //   T21      reduce_miss_count saturates at 0xFFFF, a reset clears it and empties the book
 //   T22      a reset of one cycle empties the book at any point of an update
+//   T23      prices and quantities that differ only above a given bit, for bits 1 to 31
 //
-// Clock is core_clk. The run takes about 2.1 ms, nearly all of it T21, and a watchdog stops it
+// Clock is core_clk. The run takes about 2.2 ms, nearly all of it T21, and a watchdog stops it
 // at 6 ms.
 // See TODO.md, "Bigger order book and engine".
 //==============================================================================
@@ -285,6 +286,87 @@ module order_book_array_tb
       expect_tob_bid(asset, start_price, start_qty);
     end else begin
       expect_tob_ask(asset, start_price, start_qty);
+    end
+  endtask
+
+  // Level of asset 0 is not {price, qty}
+  function automatic bit level_wrong(input logic side, input int level,
+                                     input logic [31:0] price, input logic [31:0] qty);
+    return dut.book[0][side][level] !== make_level(price, qty);
+  endfunction
+
+  // For each bit, uses prices and quantities that a compare, sum or difference cut at that bit
+  // gets wrong. The side of asset 0 must start empty. bad counts the steps that went wrong.
+  task automatic bit_walk(input logic side, output int bad);
+    localparam logic [31:0] LOW_PRICE = 32'd5;
+    localparam logic [31:0] LOW_QTY   = 32'd5;
+    logic [31:0] high_price;
+    logic [31:0] step_qty;
+    logic [31:0] worse_price;   // sent first, so the second ADD needs a true compare to pass it
+    logic [31:0] better_price;
+    int          high_level;    // level of high_price, the better price is at level 0
+    int          low_level;     // level of LOW_PRICE
+    int          misses;
+    bit          high_wrong;
+    bit          low_wrong;
+    bit          not_empty;
+    bit          miss_counted;
+
+    bad        = 0;
+    high_level = (side == SIDE_BID) ? 0 : 1;
+    low_level  = 1 - high_level;
+    misses     = int'(reduce_miss_count);
+    for (int unsigned bit_index = 1; bit_index < 32; bit_index++) begin
+      step_qty     = 32'd1 << bit_index;
+      high_price   = LOW_PRICE + step_qty;
+      worse_price  = (side == SIDE_BID) ? LOW_PRICE : high_price;
+      better_price = (side == SIDE_BID) ? high_price : LOW_PRICE;
+
+      send(0, side, worse_price,  LOW_QTY, MSG_ADD, 16'hF400);
+      send(0, side, better_price, LOW_QTY, MSG_ADD, 16'hF401);
+      high_wrong = level_wrong(side, high_level, high_price, LOW_QTY);
+      low_wrong  = level_wrong(side, low_level, LOW_PRICE, LOW_QTY);
+      if (high_wrong || low_wrong) begin
+        bad++;
+        $display("  [FAIL] T23 bit %0d side %0d: the two prices did not take two levels",
+                 bit_index, side);
+      end
+
+      send(0, side, high_price, step_qty, MSG_ADD, 16'hF402);
+      if (level_wrong(side, high_level, high_price, LOW_QTY + step_qty)) begin
+        bad++;
+        $display("  [FAIL] T23 bit %0d side %0d: wrong sum", bit_index, side);
+      end
+
+      // The low bits of the level equal this REDUCE, so a cut compare would remove the level
+      send(0, side, high_price, LOW_QTY, MSG_REDUCE, 16'hF403);
+      if (level_wrong(side, high_level, high_price, step_qty)) begin
+        bad++;
+        $display("  [FAIL] T23 bit %0d side %0d: wrong difference", bit_index, side);
+      end
+
+      send(0, side, high_price, 32'd1, MSG_REDUCE, 16'hF404);
+      if (level_wrong(side, high_level, high_price, step_qty - 32'd1)) begin
+        bad++;
+        $display("  [FAIL] T23 bit %0d side %0d: wrong borrow", bit_index, side);
+      end
+
+      send(0, side, high_price, 32'd1, MSG_ADD, 16'hF405);
+      if (level_wrong(side, high_level, high_price, step_qty)) begin
+        bad++;
+        $display("  [FAIL] T23 bit %0d side %0d: wrong carry", bit_index, side);
+      end
+
+      send(0, side, high_price, step_qty, MSG_REDUCE, 16'hF406);
+      send(0, side, LOW_PRICE,  LOW_QTY,  MSG_REDUCE, 16'hF407);
+      not_empty    = level_wrong(side, 0, 32'd0, 32'd0) || level_wrong(side, 1, 32'd0, 32'd0);
+      miss_counted = int'(reduce_miss_count) != misses;
+      if (not_empty || miss_counted) begin
+        bad++;
+        $display("  [FAIL] T23 bit %0d side %0d: not empty, or a miss was counted",
+                 bit_index, side);
+        misses = int'(reduce_miss_count);
+      end
     end
   endtask
 
@@ -637,6 +719,20 @@ module order_book_array_tb
     end
     send(2, SIDE_BID, 32'd80, 32'd3, MSG_ADD, 16'hF304);
     expect_tob_bid(2, 32'd80, 32'd3);
+
+    // T23. Every bit of the price compares, the quantity compare, the sum and the difference.
+    // Asset 0 has been empty since the last reset of T22.
+    $display("\n[T23] Prices and quantities that differ only above each bit");
+    check_int("T23 asset0 bid side empty", int'(level_wrong(SIDE_BID, 0, 32'd0, 32'd0)), 0);
+    check_int("T23 asset0 ask side empty", int'(level_wrong(SIDE_ASK, 0, 32'd0, 32'd0)), 0);
+    begin
+      int bad_bid;
+      int bad_ask;
+      bit_walk(SIDE_BID, bad_bid);
+      bit_walk(SIDE_ASK, bad_ask);
+      check_int("T23 bid steps that went wrong", bad_bid, 0);
+      check_int("T23 ask steps that went wrong", bad_ask, 0);
+    end
 
     // Summary
     $display("\n==================================================");

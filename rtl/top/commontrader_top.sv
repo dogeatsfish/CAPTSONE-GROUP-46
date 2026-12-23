@@ -105,7 +105,8 @@ module commontrader_top
   logic board_clk;
   logic core_used_q;   // the chip was in use since its last reset
   logic trading_hold;  // on board_clk, a link drop while in use keeps trading off
-  logic table_ready;   // the parser's order table is clear, so frames may arrive
+  logic table_ready;   // the parser's order table is clear
+  logic core_ready;    // the table is clear and the kill key was read, so frames may arrive
 
 `ifdef SYNTHESIS
   logic board_clk_ibuf;
@@ -161,7 +162,7 @@ module commontrader_top
     .sys_rst_n     (sys_rst_n),
     .rgmii_rx_clk  (rgmii_rx_clk_bufg),
     .core_used     (core_used_q),
-    .core_ready    (table_ready),
+    .core_ready    (core_ready),
     .core_clk      (core_clk),
     .core_rst_n    (core_rst_n),
     .phy_rst_n     (phy_rst_n),
@@ -181,21 +182,24 @@ module commontrader_top
     .wrapped       (ts_wrapped)
   );
 
-  // Kill switch synchroniser and debounce. The unclocked, active-low pin is synchronised and
-  // inverted. A new level must hold for 5 ms (5 us with fast timers) before it takes effect.
-  // trading_hold is synchronised here too, and either one stops trading.
+  // Kill switch synchroniser and debounce. A new level of the active-low pin must hold for 5 ms
+  // (5 us with fast timers). Frames stay out until the first level after a core reset has held
+  // that long, so a key held through a reset blocks the first order. trading_hold stops it too.
   localparam int KILL_DEBOUNCE_CYCLES = FAST_TIMERS ? CORE_CLK_HZ / 200_000 : CORE_CLK_HZ / 200;
   localparam int KILL_DEBOUNCE_W      = $clog2(KILL_DEBOUNCE_CYCLES + 1);
 
   logic                       kill_meta;              // first synchroniser stage
   logic                       kill_sync;              // second synchroniser stage
+  logic                       kill_sync_q;            // kill_sync one cycle ago
   logic                       kill_debounced_q;       // the kill the design uses
   logic [KILL_DEBOUNCE_W-1:0] kill_debounce_count_q;  // cycles the new level has held
+  logic                       kill_settled_q;         // the key was read since the core reset
   (* ASYNC_REG = "TRUE" *) logic trading_hold_meta;   // first synchroniser stage
   (* ASYNC_REG = "TRUE" *) logic trading_hold_sync;   // second synchroniser stage
   logic                       stop_trading;           // the gateway's kill input
 
   assign stop_trading = kill_debounced_q | trading_hold_sync;
+  assign core_ready   = table_ready && kill_settled_q;
 
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
@@ -203,19 +207,25 @@ module commontrader_top
       trading_hold_sync     <= 1'b0;
       kill_meta             <= 1'b0;
       kill_sync             <= 1'b0;
+      kill_sync_q           <= 1'b0;
       kill_debounced_q      <= 1'b0;
       kill_debounce_count_q <= '0;
+      kill_settled_q        <= 1'b0;
     end else begin
       trading_hold_meta <= trading_hold;
       trading_hold_sync <= trading_hold_meta;
 
-      kill_meta <= ~hw_kill_switch_n;
-      kill_sync <= kill_meta;
+      kill_meta   <= ~hw_kill_switch_n;
+      kill_sync   <= kill_meta;
+      kill_sync_q <= kill_sync;
 
-      if (kill_sync != kill_debounced_q) begin
+      if (!kill_settled_q && kill_sync != kill_sync_q) begin
+        kill_debounce_count_q <= '0;  // the first level must hold for the whole count too
+      end else if (kill_sync != kill_debounced_q || !kill_settled_q) begin
         kill_debounce_count_q <= kill_debounce_count_q + 1'b1;
         if (kill_debounce_count_q == KILL_DEBOUNCE_W'(KILL_DEBOUNCE_CYCLES)) begin
           kill_debounced_q      <= kill_sync;
+          kill_settled_q        <= 1'b1;
           kill_debounce_count_q <= '0;
         end
       end else begin

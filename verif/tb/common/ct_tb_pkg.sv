@@ -12,6 +12,8 @@
 //   check_egress_frame, which decodes one captured frame and reports each bad field.
 //   egress_frame, the object rgmii_tx_monitor hands to the test.
 //   lat_tracker, the per-order latency bound.
+//   order_scoreboard, which follows each accepted order to its frame and keeps the cash
+//   and positions those orders leave.
 //
 // ref_book does not copy the comparator of order_book_array. It works on a plain
 // sorted list, so a mistake in the RTL search cannot be copied into the model.
@@ -299,8 +301,9 @@ package ct_tb_pkg;
 
   // One captured frame
   class egress_frame;
-    logic [7:0] b[$];   // every byte from the preamble to the FCS
-    realtime    t_end;  // time the last byte left the pins
+    logic [7:0] b[$];         // every byte from the preamble to the FCS
+    realtime    t_end;        // time the last byte left the pins
+    int         error_bytes;  // bytes sent with TX_ER
   endclass
 
   // The fields a bench reads from a decoded egress frame
@@ -314,8 +317,8 @@ package ct_tb_pkg;
     logic [15:0] latency;
   } ouch_enter_t;
 
-  // Decodes one frame and checks each field with a fixed or required value. The bench checks the
-  // quantity limit, UserRefNum and latency. Returns the number of checks, one errs line per failure.
+  // Decodes one frame and checks each field with a fixed or required value. The bench and
+  // order_scoreboard check the rest. Returns the number of checks, one errs line per failure.
   function automatic int check_egress_frame(input  egress_frame  fr,
                                             input  logic [47:0]  exp_dst_mac,
                                             output ouch_enter_t  o,
@@ -470,6 +473,12 @@ package ct_tb_pkg;
       errs.push_back("OUCH appendage length not 0");
     end
 
+    // No byte may carry TX_ER
+    n++;
+    if (fr.error_bytes != 0) begin
+      errs.push_back($sformatf("%0d bytes with TX_ER", fr.error_bytes));
+    end
+
     // FCS. The CRC runs over the Ethernet header, the payload and the FCS itself.
     n++;
     crc = 32'hFFFF_FFFF;
@@ -488,7 +497,8 @@ package ct_tb_pkg;
   localparam int      LAT_TX_SPAN      = 210;    // TX Generator accept to accept. Largest need 208.
   localparam realtime LAT_OWN_START_NS = 400.0;  // an update needs over 700 ns of its frame first
 
-  // Latency bound of each order, from the parser stamp of its update to its TX Generator accept
+  // Latency bound of each order, from the parser stamp of its update to its TX Generator accept.
+  // It bounds the wait, and order_scoreboard checks the exact value of the trailer.
   //   latency <= max(LAT_MAX,
   //                  [it waits for the verdict of its whole frame]
   //                    ticks(stamp to end of its frame at the RX pins) + LAT_END_C,
@@ -589,6 +599,120 @@ package ct_tb_pkg;
     function string report();
       return $sformatf("per-order latency: %0d orders not free-flowing; frame-end allowance needed %0d (LAT_END_C %0d), TX accept span needed %0d (LAT_TX_SPAN %0d)",
                        bound_count, end_need_max, LAT_END_C, span_need_max, LAT_TX_SPAN);
+    endfunction
+  endclass
+
+  // Follows each order from the TX Generator accept to its frame at the pins, and keeps the
+  // cash and positions these orders must leave
+  class order_scoreboard;
+    ouch_enter_t expected[$];            // accepted orders whose frame is still to come
+    int unsigned accepted_count = 0;     // orders accepted since the last restart
+    longint      start_cash;             // cash after a reset
+    longint      cash;                   // cash the accepted orders leave
+    int          position [NUM_ASSETS];  // net position the accepted orders leave
+
+    function new(longint initial_cash);
+      start_cash = initial_cash;
+      restart();
+    endfunction
+
+    // After a chip reset. Forgets the orders, with cash and positions as at the start.
+    function void restart();
+      expected       = {};
+      accepted_count = 0;
+      cash           = start_cash;
+      for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
+        position[asset] = 0;
+      end
+    endfunction
+
+    // Called for each TX Generator accept. timestamp_now is the value the DUT samples then.
+    function void accept(trade_t trade, bit is_buy, logic [TIMESTAMP_W-1:0] timestamp_now);
+      ouch_enter_t            order;
+      logic [TIMESTAMP_W-1:0] age;
+      int                     asset;  // -1 for an unknown ticker
+      longint                 value;
+      order         = '{default: '0};
+      age           = timestamp_now - trade.timestamp;
+      order.side    = is_buy ? 8'h42 : 8'h53;
+      order.qty     = trade.quantity;
+      order.symbol  = trade.ticker;
+      order.price   = 64'(trade.price);
+      accepted_count++;
+      order.userref = accepted_count;
+      order.latency = 16'(age);
+      expected.push_back(order);
+
+      asset = asset_of(trade.ticker);
+      if (asset >= 0) begin
+        value = longint'(trade.price) * longint'(trade.quantity);
+        if (is_buy) begin
+          position[asset] += int'(trade.quantity);
+          cash            -= value;
+        end else begin
+          position[asset] -= int'(trade.quantity);
+          cash            += value;
+        end
+      end
+    endfunction
+
+    // Compares a decoded frame with the oldest order. Returns "" or every field that differs.
+    function string check(ouch_enter_t order);
+      ouch_enter_t want;
+      string       msg;
+      if (expected.size() == 0) begin
+        return "no accepted order for this frame";
+      end
+      want = expected.pop_front();
+      msg  = "";
+      if (order.side !== want.side) begin
+        msg = {msg, $sformatf(" side %02h, expected %02h.", order.side, want.side)};
+      end
+      if (order.qty !== want.qty) begin
+        msg = {msg, $sformatf(" quantity %0d, expected %0d.", order.qty, want.qty)};
+      end
+      if (order.symbol !== want.symbol) begin
+        msg = {msg, $sformatf(" symbol %016h, expected %016h.", order.symbol, want.symbol)};
+      end
+      if (order.price !== want.price) begin
+        msg = {msg, $sformatf(" price %0d, expected %0d.", order.price, want.price)};
+      end
+      if (order.userref !== want.userref) begin
+        msg = {msg, $sformatf(" UserRefNum %0d, expected %0d.", order.userref, want.userref)};
+      end
+      if (order.latency !== want.latency) begin
+        msg = {msg, $sformatf(" latency %0d, expected %0d.", order.latency, want.latency)};
+      end
+      if (msg != "") begin
+        msg = {"order differs from the accepted one.", msg};
+      end
+      return msg;
+    endfunction
+
+    // Called for a frame that did not decode. It drops that order.
+    function void skip();
+      if (expected.size() != 0) begin
+        void'(expected.pop_front());
+      end
+    endfunction
+
+    // Accepted orders without a frame
+    function int waiting();
+      return expected.size();
+    endfunction
+
+    // "" or the first difference in cash or a net position
+    function string portfolio_error(portfolio_state_t portfolio);
+      if (portfolio.available_cash !== cash) begin
+        return $sformatf("cash %0d, expected %0d", portfolio.available_cash, cash);
+      end
+      for (int unsigned asset = 0; asset < NUM_ASSETS; asset++) begin
+        if (portfolio.assets[asset].net_position !== position[asset]) begin
+          return $sformatf("asset %0d position %0d, expected %0d", asset,
+                           portfolio.assets[asset].net_position, position[asset]);
+        end
+      end
+      return "";
     endfunction
   endclass
 

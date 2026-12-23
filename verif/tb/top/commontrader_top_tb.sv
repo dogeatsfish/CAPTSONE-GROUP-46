@@ -11,12 +11,12 @@
 // Tests
 //   T1   reset and idle, no spurious TX and the telemetry is clear
 //   T2   two ITCH Adds produce exactly one OUCH order
-//   T3   the egress frame, field by field, and its FCS (T4)
+//   T3   the egress frame, field by field, with no TX_ER byte, and its FCS (T4)
 //   T5   the FS-12 latency trailer is non-zero and plausible. T6 no overflow or back-pressure
 //   T7   an ITCH locate past the last asset is discarded. T8 UserRefNum rises by one
 //   T8b  almost full holds two orders, each is booked once. A mid move of 800 trades
 //   T9   bad FCS (T9, T9c) or bad UDP checksum (T9b) drops the order, good FCS (T9d) sends it
-//   T11  latency probe, per stage ([LAT] lines). Runs before T10
+//   T11  latency probe, per stage ([LAT] lines), with bounds on the stages. Runs before T10
 //   T12  status LEDs the other tests never light, TX FIFO overflow, order drop and heartbeat
 //   T13  16-bit counters stop at 65535, timestamp wrap, bad-frame LED falls. Runs before T10
 //   T10  kill switch (FS-10) suppresses the outbound path
@@ -24,8 +24,10 @@
 //        then the chip trades as it did after power-up
 //   T15  a link drop after the chip was in use (T15b a packet, T15d the kill key) keeps trading
 //        off until the reset key (T15c). A drop before that (T15a) does not
+//   T16  a kill key held through a reset blocks orders as soon as packets can arrive, also
+//        when it bounces (T16b)
 //
-// It runs about 0.35 ms of simulated time. With SYNTH=1 the real reset and kill timers apply
+// It runs about 0.5 ms of simulated time. With SYNTH=1 the real reset and kill timers apply
 // and it takes far longer (not measured). A watchdog stops it at 200 ms.
 // See TODO.md, "Latency measurement on the board" and "Speed up the chip".
 //==============================================================================
@@ -323,37 +325,46 @@ module commontrader_top_tb
     repeat (12) @(posedge rgmii_rx_clk);  // inter-frame gap
   endtask
 
-  // RGMII egress monitor. It rebuilds bytes from the DDR pins and captures each complete
-  // frame. A byte is real when tx_en is high on the rising edge.
+  // RGMII egress monitor. Rebuilds each frame from the pins on the transmit clock, as the PHY does.
+  // TX_CTL is high on the rising edge of a byte, and low on its falling edge when it has TX_ER.
   logic [7:0] captured_frame [0:511];  // last completed frame
   int         captured_len;            // its length in bytes
+  int         captured_error_bytes;    // its bytes with TX_ER
   int         tx_frame_count;          // frames completed so far
 
   logic [7:0] assembling [0:511];  // frame being received
   int         assembling_len;      // its length so far
   logic       assembling_active;   // a frame is open
+  int         assembling_errors;   // bytes with TX_ER so far
 
   initial begin
-    captured_len      = 0;
-    tx_frame_count    = 0;
-    assembling_len    = 0;
-    assembling_active = 1'b0;
+    captured_len         = 0;
+    captured_error_bytes = 0;
+    tx_frame_count       = 0;
+    assembling_len       = 0;
+    assembling_active    = 1'b0;
+    assembling_errors    = 0;
 
     forever begin
       logic [3:0] low_nibble;
       logic [3:0] high_nibble;
       logic       tx_en;
+      logic       ctl_fall;
 
-      @(posedge rgmii_rx_clk);
+      @(posedge rgmii_tx_clk);
       #1;
       low_nibble = rgmii_txd;
       tx_en      = rgmii_tx_ctl;
 
-      @(negedge rgmii_rx_clk);
+      @(negedge rgmii_tx_clk);
       #1;
       high_nibble = rgmii_txd;
+      ctl_fall    = rgmii_tx_ctl;
 
       if (tx_en) begin
+        if (!ctl_fall) begin
+          assembling_errors++;
+        end
         if (assembling_len < 512) begin
           assembling[assembling_len] = {high_nibble, low_nibble};
           assembling_len++;
@@ -363,10 +374,12 @@ module commontrader_top_tb
         for (int i = 0; i < assembling_len; i++) begin
           captured_frame[i] = assembling[i];
         end
-        captured_len = assembling_len;
+        captured_len         = assembling_len;
+        captured_error_bytes = assembling_errors;
         tx_frame_count++;
         assembling_len    = 0;
         assembling_active = 1'b0;
+        assembling_errors = 0;
       end
     end
   end
@@ -488,6 +501,7 @@ module commontrader_top_tb
     bit          preamble_ok;
 
     check_int({label, " frame length"}, captured_len, FRAME_LEN);
+    check_int({label, " no byte with TX_ER"}, captured_error_bytes, 0);
 
     preamble_ok = 1'b1;
     for (int i = 0; i < 7; i++) begin
@@ -550,6 +564,19 @@ module commontrader_top_tb
   //   tFO   first preamble nibble of the order frame, on the TX pins (TX_CTL up)
   localparam int LAT_REPS = 10;  // two rounds of the 5 RX start phases
   localparam int LAT_EVS  = 11;  // events per repetition
+
+  // Bounds on the stages outside the core, in ns. A FIFO crossing varies by up to one read clock
+  // period with the phase between the clocks. A synchroniser stage less or more is out of bounds.
+  localparam real RX_MAC_MIN_NS     = 11.9;   // 2->3, a fixed number of RX cycles after the pins
+  localparam real RX_MAC_MAX_NS     = 12.1;
+  localparam real RX_FIFO_MIN_NS    = 16.8;   // 3->4, one RX clock, then the third core edge
+  localparam real RX_FIFO_MAX_NS    = 21.4;
+  localparam real TX_FIFO_MIN_NS    = 20.4;   // 9->10, one core clock, then the third TX edge
+  localparam real TX_FIFO_MAX_NS    = 28.5;
+  localparam real TX_MAC_MIN_NS     = 15.9;   // 10->11, a fixed number of TX cycles
+  localparam real TX_MAC_MAX_NS     = 16.1;
+  localparam real ACTIONABLE_MIN_NS = 203.9;  // 1->11, tIND to tFO, the sum of all stages
+  localparam real ACTIONABLE_MAX_NS = 220.1;
 
   real lat_time     [1:LAT_EVS];        // events of the repetition in flight
   real lat_rep_time [0:LAT_REPS*16-1];  // all repetitions, indexed rep * 16 + event
@@ -669,6 +696,18 @@ module commontrader_top_tb
     check_int({name, " max cycles"}, $rtoi(max_ns / CORE_PERIOD_NS + 0.5), exp);
   endtask
 
+  // Every repetition of this stage must lie within the bounds
+  task automatic lat_check_ns(input string name, input int a, input int b,
+                              input real low_ns, input real high_ns);
+    real min_ns;
+    real median_ns;
+    real max_ns;
+    lat_stats(a, b, min_ns, median_ns, max_ns);
+    $display("[LAT] %s min %0.1f ns, max %0.1f ns, bounds %0.1f to %0.1f ns",
+             name, min_ns, max_ns, low_ns, high_ns);
+    check_int({name, " within bounds"}, int'(min_ns >= low_ns && max_ns <= high_ns), 1);
+  endtask
+
   // Sends one-message frames, each a higher bid on asset 0. The mid stays far above the EMA, so
   // the engine sells every time. With no engine cooldown, the gateway token bucket is checked.
   task automatic run_latency_probe();
@@ -777,6 +816,16 @@ module commontrader_top_tb
     lat_check_cycles("T11 alpha (6->7)",   6, 7, 4);
     lat_check_cycles("T11 gateway (7->8)", 7, 8, 6);
 
+    // The other stages cross clocks or sit in the MACs. The real primitives have their own
+    // delays, so the bounds hold for the behavioural models only.
+`ifndef SYNTHESIS
+    lat_check_ns("T11 RX MAC (2->3)",    2,  3, RX_MAC_MIN_NS,     RX_MAC_MAX_NS);
+    lat_check_ns("T11 RX FIFO (3->4)",   3,  4, RX_FIFO_MIN_NS,    RX_FIFO_MAX_NS);
+    lat_check_ns("T11 TX FIFO (9->10)",  9, 10, TX_FIFO_MIN_NS,    TX_FIFO_MAX_NS);
+    lat_check_ns("T11 TX MAC (10->11)", 10, 11, TX_MAC_MIN_NS,     TX_MAC_MAX_NS);
+    lat_check_ns("T11 ACTIONABLE (1->11)", 1, 11, ACTIONABLE_MIN_NS, ACTIONABLE_MAX_NS);
+`endif
+
     lat_stats(1, 11, act_min, act_median, act_max);
     spread = act_max - act_min;
     $display("[LAT] ACTIONABLE spread (max - min) %0.1f ns, bound 56.0 ns", spread);
@@ -810,6 +859,13 @@ module commontrader_top_tb
       end
     end
     check_int({label, ": resets released"}, int'(up), 1);
+
+    // Nothing after this can work on a chip that stays in reset
+    if (!up) begin
+      $display("  commontrader_top_tb : %0d checks, %0d failures", checks, errors);
+      $display("  RESULT: the chip did not leave reset");
+      $finish;
+    end
     repeat (10) @(posedge dut.core_clk);
   endtask
 
@@ -837,9 +893,34 @@ module commontrader_top_tb
     @(negedge dut.core_clk);
     sys_rst_n = 1'b0;
     #(RESET_HOLD_NS);
-    check_int("T15 reset key: PHY reset pin low", int'(eth_phy_rst_n), 0);
+    check_int("reset key: PHY reset pin low", int'(eth_phy_rst_n), 0);
     sys_rst_n = 1'b1;
-    wait_link_up("T15 reset key");
+    wait_link_up("reset key");
+  endtask
+
+  // Lets go of the held kill key for a moment, just as the first count after a reset would end
+  localparam int GLITCH_CYCLES = 20;  // core cycles from the glitch to the end of the count
+
+  task automatic glitch_kill_key();
+    bit in_reset;
+    bit reached;
+    int glitch_count;  // count at which the key is let go
+    in_reset     = 1'b0;
+    reached      = 1'b0;
+    glitch_count = dut.KILL_DEBOUNCE_CYCLES - GLITCH_CYCLES;
+    for (int unsigned waited = 0; waited < LINK_TIMEOUT_NS / 5; waited++) begin
+      @(posedge sys_clk_p);
+      if (!dut.core_rst_n) begin
+        in_reset = 1'b1;
+      end else if (in_reset && int'(dut.kill_debounce_count_q) >= glitch_count) begin
+        reached = 1'b1;
+        break;
+      end
+    end
+    check_int("T16b glitch hit the end of the first count", int'(reached), 1);
+    hw_kill_switch_n = 1'b1;
+    repeat (2 * GLITCH_CYCLES) @(posedge dut.core_clk);
+    hw_kill_switch_n = 1'b0;
   endtask
 
   // One packet with two bids on asset 4, sent to an empty book. The first primes the average with
@@ -917,9 +998,8 @@ module commontrader_top_tb
     #10_000;                  // the reset key is held 10 us, over the 5 us SIM_FAST_TIMERS debounce
     sys_rst_n = 1'b1;
 
-    // phy_rst_n for the RX and TX MACs is released after core_rst_n, so wait for both
-    wait(dut.core_rst_n && dut.phy_rst_n);
-    @(posedge dut.core_clk);
+    // phy_rst_n for the RX and TX MACs is released after core_rst_n, so this waits for both
+    wait_link_up("T1 power-up");
 
     // T1. After reset no frame is sent and the telemetry is clear
     $display("\n[T1] Reset and idle");
@@ -1305,9 +1385,7 @@ module commontrader_top_tb
     check_int("T14 PHY reset pin low",  int'(eth_phy_rst_n),     0);
     check_int("T14 core reset asserted", int'(dut.core_rst_n),    0);
     sys_rst_n = 1'b1;
-    wait (eth_phy_rst_n);
-    wait (dut.core_rst_n && dut.phy_rst_n);
-    @(posedge dut.core_clk);
+    wait_link_up("T14 reset key");
     check_int("T14 drop count cleared",       int'(order_drop_count),         0);
     check_int("T14 bad-frame count cleared",  int'(dut.rx_bad_frame_count),   0);
     check_int("T14 timestamp wrapped flag cleared", int'(ts_wrapped),         0);
@@ -1381,6 +1459,50 @@ module commontrader_top_tb
     repeat (1500) @(posedge rgmii_rx_clk);
     check_int("T15d alpha engine produced an order", (order_count > order_before) ? 1 : 0, 1);
     check_int("T15d no order frame left", tx_frame_count - frames_before, 0);
+
+    // T16. The kill key is held through a reset. Packets can arrive as soon as the resets are
+    // released, so the kill must act by then.
+    $display("\n[T16] Kill key held through a reset");
+    hw_kill_switch_n = 1'b0;
+    press_reset();
+    check_int("T16 LED2 lit as soon as packets can arrive", int'(led_kill_n), 0);
+    frames_before = tx_frame_count;
+    order_before  = order_count;
+    move_market();
+    repeat (1500) @(posedge rgmii_rx_clk);
+    check_int("T16 alpha engine produced an order", (order_count > order_before) ? 1 : 0, 1);
+    check_int("T16 no order frame left", tx_frame_count - frames_before, 0);
+
+    // Releasing the key does not restart trading, since the gateway keeps the kill until reset
+    hw_kill_switch_n = 1'b1;
+    #(2 * KILL_DEBOUNCE_NS);
+    check_int("T16 LED2 off after the key is released", int'(led_kill_n), 1);
+    frames_before = tx_frame_count;
+    order_before  = order_count;
+    move_market();
+    repeat (1500) @(posedge rgmii_rx_clk);
+    check_int("T16 alpha engine produced an order after the release",
+              (order_count > order_before) ? 1 : 0, 1);
+    check_int("T16 no order frame left after the release", tx_frame_count - frames_before, 0);
+
+    // T16b. A key that bounces as the first count ends still counts as held
+    hw_kill_switch_n = 1'b0;
+    fork
+      press_reset();
+      glitch_kill_key();
+    join
+    check_int("T16b LED2 lit after a glitch of the held key", int'(led_kill_n), 0);
+    hw_kill_switch_n = 1'b1;
+
+    // A reset with the key released trades again
+    press_reset();
+    frames_before = tx_frame_count;
+    move_market();
+    wait_tx_frame(2000, got);
+    repeat (1500) @(posedge rgmii_rx_clk);
+    check_int("T16 one order frame after a reset with the key released",
+              tx_frame_count - frames_before, 1);
+    check_int("T16 first UserRefNum", int'(captured32(OUCH_OFF+1)), 1);
 
     $display("\n==============================================================");
     $display("  commontrader_top_tb : %0d checks, %0d failures", checks, errors);
